@@ -42,7 +42,7 @@ public sealed class Engine : IAsyncDisposable
             await using var db = await host.Services.GetRequiredService<IDbContextFactory<RunnerDb>>().CreateDbContextAsync();
             if (!worker) await db.Database.EnsureCreatedAsync();
             if (worker) await host.StartAsync();
-            Effective["pollMinimumMs"] = options.PollMilliseconds; Effective["idlePollCapSeconds"] = options.MaxIdlePollSeconds;
+            Effective["pollMinimumMs"] = options.PollMilliseconds; Effective["busyPollMs"] = options.BusyPollMilliseconds; Effective["idlePollCapSeconds"] = options.MaxIdlePollSeconds;
             Effective["jobHeartbeatSeconds"] = options.HeartbeatSeconds; Effective["nodeHeartbeatSeconds"] = options.NodeHeartbeatSeconds;
             Effective["schedulerSeconds"] = options.SchedulerSeconds; Effective["retentionSeconds"] = options.MaintenanceSeconds;
             Effective["execution"] = "in-process IJobHandler, regular Runner engine journal/leases; no HTTP/auth/audit or plugin-process fork";
@@ -87,11 +87,10 @@ public sealed class Engine : IAsyncDisposable
         if (config.Engine == "runner")
         {
             await using var db = await host!.Services.GetRequiredService<IDbContextFactory<RunnerDb>>().CreateDbContextAsync();
-            await using var tx = await db.Database.BeginTransactionAsync();
-            await Admission.LockAsync(db, default);
-            if (!await Admission.HasCapacityAsync(db, 1, 100000, default)) throw new InvalidOperationException("Benchmark queue capacity reached");
             var job = new Job { Type = "benchmark", Payload = JsonSerializer.Serialize(item), CreatedUtc = new(item.EnqueuedTicks, DateTimeKind.Utc), AvailableUtc = DateTime.UtcNow };
-            Admission.SetOrder(job); db.Jobs.Add(job); await db.SaveChangesAsync(); await tx.CommitAsync();
+            Admission.SetOrder(job);
+            // Same admission-locked enqueue the API uses for submissions without an idempotency key.
+            if (!await PlainJobCommands.EnqueueAsync(db, job, 100000, default)) throw new InvalidOperationException("Benchmark queue capacity reached");
             // Producer is a separate process from workers; no framework receives a cross-process local wake hint.
         }
         else if (config.Engine == "hangfire") new BackgroundJobClient(storage!).Enqueue<HangfireJob>(j => j.Execute(item.Id, item.EnqueuedTicks, item.DelayMs));
