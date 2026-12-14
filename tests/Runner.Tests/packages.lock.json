@@ -493,6 +493,12 @@
           "Runner.Engine": "[1.0.0, )"
         }
       },
+      "runner.integration": {
+        "type": "Project",
+        "dependencies": {
+          "Runner.Flows": "[1.0.0, )"
+        }
+      },
       "Runner.PluginSdk": {
         "type": "Project"
       }

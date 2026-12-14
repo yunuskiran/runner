@@ -189,7 +189,7 @@ function applyPermissions() {
   if(!sessionRoles)return;
   const admin=sessionRoles.includes('Admin'),operator=sessionRoles.includes('Operator');
   for(const form of document.querySelectorAll('form')) {
-    const needed=['package-install','register-function','flow-form'].includes(form.id)?admin:operator;
+    const needed=['package-install','register-function','flow-form','integration-form'].includes(form.id)?admin:operator;
     if(!needed)for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;
   }
   for(const selector of ['[data-action="cancel"]','[data-action="retry"]','[data-alert]','#package-run','#package-schedule','#run-function'])

@@ -99,7 +99,7 @@ public sealed class RunnerSecurity
         if (context.User.Identity?.IsAuthenticated != true) { context.Response.StatusCode = 401; return; }
         var path = context.Request.Path.Value ?? "";
         var write = context.Request.Method is not ("GET" or "HEAD");
-        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && new[] { "/api/packages", "/api/functions", "/api/nodes", "/api/flows" }
+        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && new[] { "/api/packages", "/api/functions", "/api/nodes", "/api/flows", "/api/integrations" }
             .Any(x => path.StartsWith(x, StringComparison.Ordinal))) ? "Admin" : write && path != "/api/logout" ? "Operator" : "Viewer";
         var allowed = path == "/api/logout" || context.User.IsInRole(role);
         if (!write && allowed) { await next(context); return; }
