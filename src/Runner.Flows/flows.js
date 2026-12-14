@@ -161,15 +161,30 @@
     const where = find(a); if (!where) return [];
     const refs = ['input', 'run.id'];
     if (where.ancestors.some(x => x.type === 'foreach')) refs.push('item', 'index');
-    for (const x of walk(model.actions)) {
-      if (x.action === a) break;
-      if (where.ancestors.includes(x.action)) continue;
-      const n = x.action.name;
-      if (x.action.type === 'http') refs.push(`actions.${n}.body`, `actions.${n}.status`);
-      else if (x.action.type === 'foreach') refs.push(`actions.${n}.count`);
-      else if (x.action.type === 'database' || x.action.type === 'compose') refs.push(`actions.${n}`);
+    // Only earlier siblings of the step and of each enclosing step are in scope. Steps nested in an earlier loop live
+    // in per-item scopes, and steps in a condition branch may not have run, so they are not offered.
+    const levels = [];
+    for (const node of [a, ...[...where.ancestors].reverse()]) {
+      const list = find(node).list, level = [];
+      for (const x of list.slice(0, list.indexOf(node))) {
+        const n = x.name;
+        if (x.type === 'http') level.push(`actions.${n}.body`, `actions.${n}.status`);
+        else if (x.type === 'foreach') level.push(`actions.${n}.count`);
+        else if (x.type === 'database' || x.type === 'compose') level.push(`actions.${n}`);
+      }
+      levels.unshift(level);
     }
-    return refs;
+    return refs.concat(...levels);
+  }
+
+  // Renaming a step rewrites {{actions.<old>…}} references in every step, so existing expressions keep working.
+  function renameReferences(from, to) {
+    const pattern = new RegExp(`(\\{\\{\\s*(?:(?:length|string)\\(\\s*)?actions\\.)${from}(?=[.\\[}\\s)])`, 'g');
+    const rewrite = v => typeof v === 'string' ? v.replace(pattern, `$1${to}`)
+      : Array.isArray(v) ? v.map(rewrite)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, rewrite(x)])) : v;
+    for (const {action} of walk(model.actions))
+      for (const key of Object.keys(action)) if (!['name', 'type', 'actions', 'else'].includes(key)) action[key] = rewrite(action[key]);
   }
 
   function renderProps() {
@@ -246,6 +261,7 @@
       const error = !namePattern.test(el.value) ? 'Use a letter followed by letters, digits or _ (max 64).' : clash ? 'Another step already uses this name.' : '';
       $('fd-name-error').hidden = !error; $('fd-name-error').textContent = error;
       if (error) return;
+      if (el.value !== selected.name) renameReferences(selected.name, el.value);
     }
     if (el.dataset.prop === 'commandText' && el.value.includes('{{')) { status('SQL text is static: put values in Parameters and reference them as @name.', true); }
     setProp(selected, el.dataset.prop, readField(el));
