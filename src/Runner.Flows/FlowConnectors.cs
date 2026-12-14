@@ -42,6 +42,8 @@ public sealed class SmtpMailSender : IFlowMailSender
     public async Task SendAsync(SmtpConnection connection, MailMessage message, CancellationToken ct)
     {
         using var client = new SmtpClient(connection.Host, connection.Port) { EnableSsl = connection.EnableSsl, DeliveryMethod = SmtpDeliveryMethod.Network };
+        // Never send SMTP credentials in clear text: a connection with a user name must use TLS.
+        if (!string.IsNullOrEmpty(connection.UserName) && !connection.EnableSsl) throw new JobExecutionException("flow_smtp_credentials_require_tls");
         if (!string.IsNullOrEmpty(connection.UserName)) client.Credentials = new NetworkCredential(connection.UserName, connection.Password);
         await client.SendMailAsync(message, ct);
     }
@@ -52,7 +54,7 @@ public sealed class FlowConnectors(IHttpClientFactory http, IOptions<FlowOptions
     public const string HttpClientName = "runner.flows";
 
     public bool HasHttp(string name) => options.Value.Http.TryGetValue(name, out var c) && Uri.TryCreate(c.BaseUrl, UriKind.Absolute, out var u) && u.Scheme is "https" or "http";
-    public bool HasSmtp(string name) => options.Value.Smtp.TryGetValue(name, out var c) && c.Host.Length > 0 && MailAddress.TryCreate(c.From, out _);
+    public bool HasSmtp(string name) => options.Value.Smtp.TryGetValue(name, out var c) && c.Host.Length > 0 && MailAddress.TryCreate(c.From, out _) && (c.EnableSsl || string.IsNullOrEmpty(c.UserName));
     public IEnumerable<object> Describe() =>
         options.Value.Http.Select(x => (object)new { name = x.Key, kind = "http", ready = HasHttp(x.Key) })
             .Concat(options.Value.Smtp.Select(x => (object)new { name = x.Key, kind = "smtp", ready = HasSmtp(x.Key) }));
