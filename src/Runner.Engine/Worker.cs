@@ -137,7 +137,9 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             await using var scope = scopes.CreateAsyncScope();
             if (!catalog.Types.TryGetValue(job.Type, out var type)) throw new InvalidOperationException("Unknown handler");
             var handler = (IJobHandler)scope.ServiceProvider.GetRequiredService(type);
-            await handler.ExecuteAsync(new JobContext(job.Id, job.Payload, job.Attempts) { WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct), ReportResult = json =>
+            await handler.ExecuteAsync(new JobContext(job.Id, job.Payload, job.Attempts) { WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct),
+                LoadCheckpointsAsync = ct => store.LoadCheckpointsAsync(job.Id, ct),
+                SaveCheckpointAsync = (key, value, ct) => store.SaveCheckpointAsync(job, key, value, ct), ReportResult = json =>
             {
                 if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidOperationException("Job result exceeds 64 KiB");
                 using var parsed = System.Text.Json.JsonDocument.Parse(json);

@@ -19,4 +19,11 @@ public sealed record JobContext(Guid JobId, string Payload, int Attempt)
     public Func<string, string, CancellationToken, Task>? WriteLogAsync { get; init; }
     /// <summary>Optional JSON result sink, bounded to 64 KiB by the worker.</summary>
     public Action<string>? ReportResult { get; init; }
+    /// <summary>Optional: checkpoints committed by earlier attempts of this job (key → JSON). Null when unavailable.</summary>
+    public Func<CancellationToken, Task<IReadOnlyDictionary<string, string>>>? LoadCheckpointsAsync { get; init; }
+    /// <summary>
+    /// Optional: durably records a JSON value under a key (≤ 400 chars, ≤ 256 KiB) while this attempt owns its lease.
+    /// The first committed value for a key wins. Throws <see cref="OperationCanceledException"/> after lease loss.
+    /// </summary>
+    public Func<string, string, CancellationToken, Task>? SaveCheckpointAsync { get; init; }
 }

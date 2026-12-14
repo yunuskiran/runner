@@ -224,6 +224,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         await db.Alerts.Where(x => alerts.Contains(x.Id)).ExecuteDeleteAsync(ct);
         var jobs = await db.Jobs.Where(x => x.WorkflowId == null && x.FinishedUtc < cutoff && (x.State == JobState.Succeeded || x.State == JobState.Cancelled))
             .OrderBy(x => x.FinishedUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
+        await db.Checkpoints.Where(x => jobs.Contains(x.JobId)).ExecuteDeleteAsync(ct);
         await db.Jobs.Where(x => jobs.Contains(x.Id)).ExecuteDeleteAsync(ct);
         return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || jobs.Length == 1000;
     }
@@ -246,6 +247,42 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         // Bound business log volume per attempt. Lifecycle entries remain independent.
         if (await db.JobLogs.CountAsync(x => x.LeaseToken == job.LeaseToken, ct) >= 200) return;
         ExecutionJournal.AddLog(db, job, message, UtcNow, level);
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+    }
+
+    public const int MaxCheckpointKeyLength = 400, MaxCheckpointBytes = 256 * 1024, MaxCheckpointsPerJob = 100000;
+
+    /// <summary>Loads every checkpoint the job's earlier attempts committed. Reads need no lease: values are immutable.</summary>
+    public async Task<IReadOnlyDictionary<string, string>> LoadCheckpointsAsync(Guid jobId, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId).Take(MaxCheckpointsPerJob)
+            .ToDictionaryAsync(x => x.Key, x => x.ValueJson, StringComparer.Ordinal, ct);
+    }
+
+    /// <summary>
+    /// Commits one checkpoint only while this attempt still owns a valid lease (same fencing as job logs). The first
+    /// committed value for a key wins; a concurrent stale writer cannot overwrite it.
+    /// </summary>
+    public async Task SaveCheckpointAsync(Job job, string key, string valueJson, CancellationToken ct)
+    {
+        if (key.Length is 0 or > MaxCheckpointKeyLength) throw new ArgumentException("Checkpoint key must be 1–400 characters", nameof(key));
+        if (System.Text.Encoding.UTF8.GetByteCount(valueJson) > MaxCheckpointBytes) throw new ArgumentException("Checkpoint value exceeds 256 KiB", nameof(valueJson));
+        using (System.Text.Json.JsonDocument.Parse(valueJson)) { }
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (job.PackageId is not null)
+        {
+            await PackageConcurrency.LockAsync(db, job.PackageId, ct);
+            if (!await PackageConcurrency.OwnsLeaseAsync(db, job.PackageId, job.LeaseToken!.Value, UtcNow, ct))
+                throw new OperationCanceledException("Plugin lease is no longer owned");
+        }
+        var owned = await db.Jobs.Where(x => x.Id == job.Id && x.State == JobState.Running && x.LeaseToken == job.LeaseToken &&
+            x.LeaseUntilUtc > UtcNow && !x.CancellationRequested)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Worker, x => x.Worker), ct);
+        if (owned != 1) throw new OperationCanceledException("Job lease is no longer owned");
+        if (await db.Checkpoints.AnyAsync(x => x.JobId == job.Id && x.Key == key, ct)) return;
+        db.Checkpoints.Add(new JobCheckpoint { JobId = job.Id, Key = key, ValueJson = valueJson, LeaseToken = job.LeaseToken!.Value, CreatedUtc = UtcNow });
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
     }
 
