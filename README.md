@@ -1,6 +1,6 @@
 # Runner
 
-A plugin-based durable worker with an operations dashboard, built with .NET 10 and the latest C# for cloud and on-premises deployments. Runs without Quartz, Hangfire, or Redis. Workers keep durable job state in the database and coordinate through it.
+A plugin-based durable worker with an operations dashboard, built with .NET 11 and the latest C# for cloud and on-premises deployments. Runs without Quartz, Hangfire, or Redis. Workers keep durable job state in the database and coordinate through it.
 
 **Status:** a tested foundation with cluster operations, isolated package/script execution and dependency workflows. Complete deployment-specific capacity, security and recovery validation before production rollout; local integration evidence is recorded in [validation](docs/validation.md).
 
@@ -45,7 +45,7 @@ Real screenshots captured from the running application. The function registry is
 
 ## Quick start
 
-Requirements: the .NET 10 SDK specified in `global.json`, Bash, and OpenSSL. Node.js is not required.
+Requirements: the .NET 11 SDK specified in `global.json`, Bash, and OpenSSL. Node.js is not required.
 
 ```bash
 dotnet restore Runner.sln --locked-mode
@@ -158,7 +158,7 @@ After the SDK is available in your feed, a plugin project references it:
 <PackageReference Include="Runner.PluginSdk" Version="0.1.0" PrivateAssets="all" />
 ```
 
-Publish the plugin library with .NET 10, then upload its DLL/dependency output through the dashboard. The SDK NuGet package is for authoring plugins; dashboard package versions are the immutable deployed plugin bundles. Include private runtime dependencies and `.deps.json` when uploading those bundles. The SDK package itself is not an executable plugin entry point.
+Publish the plugin library with .NET 11, then upload its DLL/dependency output through the dashboard. The SDK NuGet package is for authoring plugins; dashboard package versions are the immutable deployed plugin bundles. Include private runtime dependencies and `.deps.json` when uploading those bundles. The SDK package itself is not an executable plugin entry point.
 
 **No package has been published to nuget.org or any external feed.** The package ID is configurable with `RUNNER_PLUGIN_PACKAGE_ID`; feed ownership/name availability and the release license must be reviewed before publication. A feed endpoint and API key can be supplied later. To publish a prepared artifact explicitly:
 
@@ -177,12 +177,12 @@ The entry point must implement **`IRunnerPlugin`** from `Runner.Contracts`. Inst
 
 ### Author a package
 
-Create a .NET 10 class library and reference the host contract. Use `Runner.SamplePlugin.csproj` and `EchoPlugin.cs` as the working example. A project reference should exclude the contract from runtime output:
+Create a .NET 11 class library and reference the host contract. Use `Runner.SamplePlugin.csproj` and `EchoPlugin.cs` as the working example. A project reference should exclude the contract from runtime output:
 
 ```xml
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <LangVersion>latest</LangVersion>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
@@ -267,7 +267,7 @@ It applies earlier upgrades as needed, adds package versions/channels/history an
 
 ## Legacy configured handlers
 
-Create a .NET 10 class library that references `Runner.Contracts`:
+Create a .NET 11 class library that references `Runner.Contracts`:
 
 ```csharp
 public sealed class InvoiceHandler : IJobHandler

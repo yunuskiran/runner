@@ -12,7 +12,7 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.environ.get('SMOKE_MSSQL') and os.environ.get('SMOKE_POSTGRES'):raise ValueError('Select one smoke storage provider')
     if os.environ.get('SMOKE_MSSQL'):env.update(Storage__Provider='Mssql',Storage__ConnectionString=os.environ['SMOKE_MSSQL'])
     if os.environ.get('SMOKE_POSTGRES'):env.update(Storage__Provider='Postgres',Storage__ConnectionString=os.environ['SMOKE_POSTGRES'])
-    host=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',root/'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')).resolve()
+    host=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',root/'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')).resolve()
     cwd=host.parent if 'SMOKE_HOST_DLL' in os.environ else root/'src/Runner.Host'
     with open(tmp+'/host.log','w+') as log:
         proc=subprocess.Popen([dotnet,str(host)],cwd=cwd,env=env,stdout=log,stderr=log)
@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     data=r.read();return r.status,json.loads(data) if data else None
             except urllib.error.HTTPError as e:
                 data=e.read();return e.code,json.loads(data) if data else None
-        fixture=root/'src/Runner.SamplePlugin/bin/Release/net10.0'
+        fixture=root/'src/Runner.SamplePlugin/bin/Release/net11.0'
         files={f.name:f.read_bytes() for f in fixture.iterdir() if f.is_file() and f.name.startswith('Runner.SamplePlugin.')}
         files['assets/example.txt']=b'large upload asset\n'*16000
         package='smoke.echo.'+secrets.token_hex(4)

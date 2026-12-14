@@ -10,8 +10,8 @@ assert symbols.is_file()
 with zipfile.ZipFile(symbols) as archive:assert any(n.endswith('Runner.Contracts.pdb') for n in archive.namelist())
 with zipfile.ZipFile(package) as archive:
     names=set(archive.namelist())
-    assert 'lib/net10.0/Runner.Contracts.dll' in names
-    assert 'lib/net10.0/Runner.Contracts.xml' in names
+    assert 'lib/net11.0/Runner.Contracts.dll' in names
+    assert 'lib/net11.0/Runner.Contracts.xml' in names
     assert f'buildTransitive/{package_id}.targets' in names
     assert 'README.md' in names
     nuspec=archive.read(package_id+'.nuspec').decode()

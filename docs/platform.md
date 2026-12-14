@@ -169,7 +169,7 @@ dotnet restore tools/Runner.Recovery --locked-mode
 dotnet build tools/Runner.Recovery -c Release --no-restore
 # RECOVERY_PROVIDER=Postgres or Mssql; RECOVERY_CONNECTION supplied securely.
 # RECOVERY_CONTAINER names a disposable test container containing native tools/files.
-dotnet tools/Runner.Recovery/bin/Release/net10.0/Runner.Recovery.dll
+dotnet tools/Runner.Recovery/bin/Release/net11.0/Runner.Recovery.dll
 ```
 
 The fault drill requires Linux `/proc` to verify child termination and a loopback-accessible real DB; it cuts connections to one node while its peer retains access. The recovery drill uses the local Docker socket and native `pg_dump/pg_restore` or SQL Server BACKUP/CHECKSUM/RESTORE into **different generated databases**. It does not restore over deployment databases. The load drill includes API/audit/test traffic and asserts fewer than 3.5 EF commands/second across two idle nodes with default timings, independently of their eight slots each. These are development-environment checks, not a production soak, physical multi-site partition test, independent security review, or certified RTO/RPO/capacity target. Review [validation evidence](validation.md) for what actually ran.

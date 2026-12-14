@@ -157,7 +157,7 @@ public static class SchemaUpgrade
     }
 
     private static Task<int> RecordVersionAsync(RunnerDb db, int version, CancellationToken ct) => db.Database.IsSqlServer()
-        ? db.Database.ExecuteSqlInterpolatedAsync($"IF NOT EXISTS (SELECT 1 FROM [dbo].[__RunnerSchema] WITH (UPDLOCK, HOLDLOCK) WHERE [Version] = {version}) INSERT INTO [dbo].[__RunnerSchema] ([Version]) VALUES ({version})", ct)
-        : db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO \"__RunnerSchema\" (\"Version\") VALUES ({version}) ON CONFLICT (\"Version\") DO NOTHING", ct);
+        ? db.Database.ExecuteSqlAsync($"IF NOT EXISTS (SELECT 1 FROM [dbo].[__RunnerSchema] WITH (UPDLOCK, HOLDLOCK) WHERE [Version] = {version}) INSERT INTO [dbo].[__RunnerSchema] ([Version]) VALUES ({version})", ct)
+        : db.Database.ExecuteSqlAsync($"INSERT INTO \"__RunnerSchema\" (\"Version\") VALUES ({version}) ON CONFLICT (\"Version\") DO NOTHING", ct);
 
 }

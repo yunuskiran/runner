@@ -33,7 +33,7 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
   const probe=http.createServer();const hostPort=await listen(probe);await new Promise(resolve=>probe.close(resolve));const base='http://127.0.0.1:'+hostPort;
   const env={...process.env,ASPNETCORE_ENVIRONMENT:'Development',ASPNETCORE_URLS:base,Storage__Initialize:'true',Storage__Provider:'Sqlite',Storage__ConnectionString:'Data Source='+path.join(tmp,'runner.db'),Security__ApiKey:crypto.randomBytes(32).toString('hex'),Security__KeyDirectory:path.join(tmp,'keys'),Security__Oidc__Authority:issuer,Security__Oidc__ClientId:'runner-test',Runner__WorkerEnabled:'false'};
   const log=fs.openSync(path.join(tmp,'host.log'),'w');
-  processHost=spawn(process.env.DOTNET_COMMAND||'dotnet',[path.join(root,'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')],{cwd:path.join(root,'src/Runner.Host'),env,stdio:['ignore',log,log]});
+  processHost=spawn(process.env.DOTNET_COMMAND||'dotnet',[path.join(root,'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')],{cwd:path.join(root,'src/Runner.Host'),env,stdio:['ignore',log,log]});
   for(let i=0;i<150;i++){try{if((await fetch(base+'/health/ready')).ok)break;}catch{}if(i===149)throw Error('OIDC test host not ready');await delay(200);}
   browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'/usr/bin/chromium',headless:true,args:['--no-sandbox']});
   for(const [providerRole,expected,allowed] of [['runner-viewer','Viewer',false],['runner-operator','Operator',true],['runner-admin','Admin',true],['unmapped-role',null,false]]){
@@ -49,7 +49,7 @@ const delay=ms=>new Promise(resolve=>setTimeout(resolve,ms));
     await context.close();
   }
   processHost.kill('SIGTERM');await new Promise(resolve=>processHost.once('exit',resolve));
-  processHost=spawn(process.env.DOTNET_COMMAND||'dotnet',[path.join(root,'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')],{cwd:path.join(root,'src/Runner.Host'),env:{...env,Security__SessionVersion:'2'},stdio:['ignore',log,log]});
+  processHost=spawn(process.env.DOTNET_COMMAND||'dotnet',[path.join(root,'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')],{cwd:path.join(root,'src/Runner.Host'),env:{...env,Security__SessionVersion:'2'},stdio:['ignore',log,log]});
   for(let i=0;i<150;i++){try{if((await fetch(base+'/health/ready')).ok)break;}catch{}if(i===149)throw Error('Revocation restart not ready');await delay(200);}
   const stale=await browser.newContext();await stale.addCookies(staleCookies);
   if((await stale.request.get(base+'/api/session')).status()!==401)throw Error('Old session survived SessionVersion rotation');

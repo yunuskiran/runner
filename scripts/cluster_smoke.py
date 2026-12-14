@@ -2,7 +2,7 @@
 """Two independent worker hosts share a DB: sequential/parallel plugins and crash takeover."""
 import os,pathlib,socket,tempfile,subprocess,secrets,time,json,urllib.request,urllib.error,datetime
 root=pathlib.Path(__file__).resolve().parents[1];dotnet=os.environ.get('DOTNET_COMMAND','dotnet')
-host=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',root/'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')).resolve()
+host=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',root/'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')).resolve()
 cwd=host.parent if 'SMOKE_HOST_DLL' in os.environ else root/'src/Runner.Host'
 key=secrets.token_hex(32)
 def free_port():

@@ -51,17 +51,17 @@ public static class ExecutionJournal
     {
         // Calculate against the durable start time in the same conditional write: no read round trip,
         // no local elapsed-time guess, and no overflow for attempts recovered after a long outage.
-        if (db.Database.IsSqlServer()) return db.Database.ExecuteSqlInterpolatedAsync($"""
+        if (db.Database.IsSqlServer()) return db.Database.ExecuteSqlAsync($"""
             UPDATE [dbo].[Attempts] SET [Outcome]={outcome}, [ErrorCode]={error}, [FinishedUtc]={now},
               [DurationMilliseconds]=CASE WHEN [StartedUtc]>{now} THEN 0 ELSE DATEDIFF_BIG(microsecond,[StartedUtc],{now})/1000.0 END
             WHERE [Id]={token} AND [Outcome]='Running'
             """, ct);
-        if (db.Database.IsNpgsql()) return db.Database.ExecuteSqlInterpolatedAsync($"""
+        if (db.Database.IsNpgsql()) return db.Database.ExecuteSqlAsync($"""
             UPDATE "Attempts" SET "Outcome"={outcome}, "ErrorCode"={error}, "FinishedUtc"={now},
               "DurationMilliseconds"=GREATEST(0,EXTRACT(EPOCH FROM ({now}-"StartedUtc"))*1000)
             WHERE "Id"={token} AND "Outcome"='Running'
             """, ct);
-        return db.Database.ExecuteSqlInterpolatedAsync($"""
+        return db.Database.ExecuteSqlAsync($"""
             UPDATE "Attempts" SET "Outcome"={outcome}, "ErrorCode"={error}, "FinishedUtc"={now},
               "DurationMilliseconds"=MAX(0,(julianday({now})-julianday("StartedUtc"))*86400000)
             WHERE "Id"={token} AND "Outcome"='Running'

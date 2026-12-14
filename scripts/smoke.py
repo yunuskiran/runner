@@ -37,7 +37,7 @@ with tempfile.TemporaryDirectory() as tmp:
         for provider,variable,name in [('Postgres','TEST_DATABASE_POSTGRES','postgres'),('Mssql','TEST_DATABASE_MSSQL','mssql')]:
             if os.environ.get(variable):env.update({f'Operations__Connections__{name}__Provider':provider,f'Operations__Connections__{name}__ConnectionString':os.environ[variable]})
     log = open(tmp+'/host.log', 'w+')
-    host = pathlib.Path(os.environ.get('SMOKE_HOST_DLL', root/'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')).resolve()
+    host = pathlib.Path(os.environ.get('SMOKE_HOST_DLL', root/'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')).resolve()
     working = host.parent if 'SMOKE_HOST_DLL' in os.environ else root/'src/Runner.Host'
     proc = subprocess.Popen([dotnet, str(host)], cwd=working, env=env, stdout=log, stderr=log)
     def request(path, method='GET', body=None, auth=True, headers=None, opener=None):
