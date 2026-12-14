@@ -56,7 +56,7 @@ A run is an ordinary job: `{"type":"runner.integration","payload":{"integration"
   - a relative `path`
   - `queryString` (where `{{watermark}}` is replaced and URL-encoded)
   - `itemsPath` (where the row array sits in the response)
-  - optional page-number `pagination`, which runs until an empty page or `maxPages`
+  - optional page-number `pagination`, which runs until an empty page. If page `maxPages` + 1 still has rows, the run fails with `source_page_limit_reached` and the watermark does not move, because a source that is not sorted by the watermark would otherwise lose the unread rows; raise `maxPages` or narrow the query
 
 ### Targets
 
@@ -64,7 +64,7 @@ A run is an ordinary job: `{"type":"runner.integration","payload":{"integration"
   - PostgreSQL uses `ON CONFLICT`.
   - SQL Server uses `MERGE WITH (HOLDLOCK)`.
 
-  Each batch is one multi-row parameterized statement in its own transaction. Batches are sized to stay under provider parameter limits. Rows that repeat a key within a batch keep the last version.
+  Each batch is one multi-row parameterized statement in its own transaction. Batches are sized to stay under provider parameter limits. Rows that repeat a key within a batch keep the last version. If the target's collation still treats two keys of a batch as one (for example `A1` and `a1` in a case-insensitive column), that batch is written one row per statement in the same transaction, so the later row wins.
 - **HTTP target:** a JSON array of mapped rows is POSTed per batch.
 
 ### Mappings
@@ -78,7 +78,7 @@ It can also apply `trim`, `upper` or `lower` and convert to `String`, `Int32`, `
 
 ## Guarantees and limits
 
-- **One run at a time.** Each integration name has a database run lease, shared by all versions, so a slow run and the next cron tick never load the same range together. The lease lasts for the job timeout plus 60 s. If a worker dies, the next run waits for the lease to expire and then takes over.
+- **One run at a time.** Each integration name has a database run lease, shared by all versions, so a slow run and the next cron tick never load the same range together. The running attempt renews the 60 s lease every 20 s. A new attempt that finds the lease held waits up to 75 s (at most half the job timeout) for it to be released or to expire, so a retry after a worker crash takes over instead of failing; after that it fails with `integration_already_running`.
 - **Watermark commits last.** The watermark is the highest value of `watermark.column` that was read. It is saved only after every batch has committed, fenced by the run token, and never moves backwards.
 - **Failed runs reload.** A failed run restarts from the previous watermark, so loads are **at least once**:
   - Upsert targets converge on the same rows.

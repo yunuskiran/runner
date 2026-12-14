@@ -85,12 +85,14 @@ internal sealed class FakeIntegrationApi : HttpMessageHandler, IHttpClientFactor
     public readonly List<(int Id, string Name, string Changed)> Items = [];
     public readonly List<JsonArray> Batches = [];
     public readonly List<string> Requests = [];
+    public TimeSpan Delay { get; init; }
     public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         lock (Requests) Requests.Add(request.Method + " " + request.RequestUri!.PathAndQuery);
         if (request.Method == HttpMethod.Post)
         {
+            await Task.Delay(Delay, ct);
             var batch = (JsonArray)JsonNode.Parse(await request.Content!.ReadAsStringAsync(ct))!;
             lock (Batches) Batches.Add(batch);
             return new HttpResponseMessage(HttpStatusCode.Accepted);
@@ -117,11 +119,49 @@ public sealed partial class StoreTests
          "watermark":{"column":"changed","type":"DateTime","initial":"2024-01-01T00:00:00Z"}}
         """;
 
-    private IntegrationRunner IntegrationHarness(FakeIntegrationApi api, OperationOptions? operations = null)
+    private IntegrationRunner IntegrationHarness(FakeIntegrationApi api, OperationOptions? operations = null, TimeSpan? acquireWait = null,
+        TimeSpan? lease = null, TimeSpan? renew = null)
     {
         var flows = Options.Create(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://source.example.com/" } } });
         return new IntegrationRunner(factory, Options.Create(operations ?? new OperationOptions()), new FlowConnectors(api, flows, new FakeMail()),
-            Options.Create(new RunnerOptions { JobTimeoutSeconds = 60 }));
+            Options.Create(new RunnerOptions { JobTimeoutSeconds = 60 }))
+        { AcquireWait = acquireWait ?? TimeSpan.Zero, LeaseDuration = lease ?? TimeSpan.FromSeconds(60), RenewInterval = renew ?? TimeSpan.FromSeconds(20) };
+    }
+
+    [Fact] public async Task A_retry_waits_for_a_crashed_holders_lease_and_takes_over()
+    {
+        var api = new FakeIntegrationApi();
+        api.Items.Add((1, "a", "2024-02-01T00:00:00Z"));
+        await using (var db = factory.CreateDbContext())
+        {
+            // A worker died mid-run: its lease is still valid for a moment and is never renewed again.
+            db.Add(new IntegrationState { Name = "items", RunToken = Guid.NewGuid(), RunLeaseUtc = DateTime.UtcNow.AddSeconds(1.5) });
+            await db.SaveChangesAsync();
+        }
+        var result = await IntegrationHarness(api, acquireWait: TimeSpan.FromSeconds(10)).RunAsync("items", IntegrationParser.Parse(ApiToApi), new JobContext(Guid.NewGuid(), "{}", 2), default);
+        Assert.Equal(1L, result.RowsWritten);
+        Assert.Null((await IntegrationStateOf("items")).RunToken);
+    }
+
+    [Fact] public async Task A_long_run_renews_its_lease_and_commits_the_watermark()
+    {
+        var api = new FakeIntegrationApi { Delay = TimeSpan.FromMilliseconds(700) };
+        api.Items.AddRange([(1, "a", "2024-02-01T00:00:00Z"), (2, "b", "2024-02-02T00:00:00Z"), (3, "c", "2024-02-03T00:00:00Z")]);
+        // Two batches take about 1.4 s, longer than the 1 s lease: only renewal keeps the run's token valid for the commit.
+        var runner = IntegrationHarness(api, lease: TimeSpan.FromSeconds(1), renew: TimeSpan.FromMilliseconds(200));
+        var result = await runner.RunAsync("items", IntegrationParser.Parse(ApiToApi), new JobContext(Guid.NewGuid(), "{}", 1), default);
+        Assert.Equal(3L, result.RowsWritten);
+        Assert.Equal("2024-02-03T00:00:00.0000000Z", (await IntegrationStateOf("items")).Watermark);
+    }
+
+    [Fact] public async Task A_source_with_more_pages_than_maxPages_fails_without_moving_the_watermark()
+    {
+        var api = new FakeIntegrationApi();
+        for (var i = 1; i <= 5; i++) api.Items.Add((i, "n" + i, $"2024-02-0{i}T00:00:00Z"));
+        var limited = ApiToApi.Replace("\"maxPages\":50", "\"maxPages\":2", StringComparison.Ordinal);
+        var error = await Assert.ThrowsAsync<JobExecutionException>(() => IntegrationHarness(api).RunAsync("items", IntegrationParser.Parse(limited), new JobContext(Guid.NewGuid(), "{}", 1), default));
+        Assert.Equal("source_page_limit_reached", error.Code);
+        Assert.Null((await IntegrationStateOf("items")).Watermark);
     }
 
     private async Task<IntegrationState> IntegrationStateOf(string name)
@@ -215,6 +255,47 @@ public sealed partial class StoreTests
 
     [DatabaseFact("TEST_DATABASE_POSTGRES")] public Task Integration_database_to_database_on_PostgreSQL() => DatabaseIntegration("Postgres", "TEST_DATABASE_POSTGRES");
     [DatabaseFact("TEST_DATABASE_MSSQL")] public Task Integration_database_to_database_on_SQL_Server() => DatabaseIntegration("Mssql", "TEST_DATABASE_MSSQL");
+
+    [DatabaseFact("TEST_DATABASE_POSTGRES")] public Task Upsert_handles_keys_equal_only_under_the_target_collation_on_PostgreSQL() => CaseInsensitiveUpsert("Postgres", "TEST_DATABASE_POSTGRES");
+    [DatabaseFact("TEST_DATABASE_MSSQL")] public Task Upsert_handles_keys_equal_only_under_the_target_collation_on_SQL_Server() => CaseInsensitiveUpsert("Mssql", "TEST_DATABASE_MSSQL");
+
+    private async Task CaseInsensitiveUpsert(string provider, string variable)
+    {
+        var connection = new DatabaseConnection { Provider = provider, ConnectionString = Environment.GetEnvironmentVariable(variable)! };
+        var operations = new OperationOptions { Connections = new() { ["db"] = connection } };
+        var suffix = Guid.NewGuid().ToString("N")[..10];
+        string source = "itg_ci_src_" + suffix, target = "itg_ci_dst_" + suffix, collation = "itg_ci_" + suffix;
+        var mssql = provider == "Mssql";
+        async Task<object?> Exec(string sql, bool scalar = false)
+        {
+            await using var c = DatabaseCommands.CreateConnection(connection); await c.OpenAsync();
+            await using var command = c.CreateCommand(); command.CommandText = sql;
+            return scalar ? await command.ExecuteScalarAsync() : await command.ExecuteNonQueryAsync();
+        }
+        if (!mssql) await Exec($"CREATE COLLATION {collation} (provider = icu, locale = 'und-u-ks-level2', deterministic = false)");
+        var key = mssql ? "varchar(20) COLLATE Latin1_General_100_CI_AS" : $"varchar(20) COLLATE {collation}";
+        await Exec($"CREATE TABLE {source} (seq int, code varchar(20), name varchar(20))");
+        await Exec($"CREATE TABLE {target} (code {key} PRIMARY KEY, name varchar(20) NOT NULL)");
+        try
+        {
+            // 'A1' and 'a1' differ ordinally, so the batch keeps both, but the target treats them as one key.
+            await Exec($"INSERT INTO {source} VALUES (1,'A1','first'),(2,'a1','second'),(3,'B2','other')");
+            var definition = IntegrationParser.Parse($$$"""
+                {"source":{"type":"database","connection":"db","query":"SELECT code, name FROM {{{source}}} ORDER BY seq"},
+                 "target":{"type":"database","connection":"db","table":"{{{target}}}","mode":"upsert","keys":["code"]},
+                 "mappings":[{"target":"code","source":"code"},{"target":"name","source":"name"}],"batchSize":10}
+                """);
+            var result = await IntegrationHarness(new FakeIntegrationApi(), operations).RunAsync("ci", definition, new JobContext(Guid.NewGuid(), "{}", 1), default);
+            Assert.Equal(3L, result.RowsWritten);
+            Assert.Equal(2, System.Convert.ToInt32(await Exec($"SELECT COUNT(*) FROM {target}", scalar: true)));
+            Assert.Equal("second", await Exec($"SELECT name FROM {target} WHERE code = 'a1'", scalar: true));
+        }
+        finally
+        {
+            await Exec($"DROP TABLE {source}"); await Exec($"DROP TABLE {target}");
+            if (!mssql) await Exec($"DROP COLLATION {collation}");
+        }
+    }
 
     private async Task DatabaseIntegration(string provider, string variable)
     {
