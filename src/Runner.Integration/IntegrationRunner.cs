@@ -56,11 +56,38 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
 {
     private DateTime Now => clock?.UtcNow ?? DateTime.UtcNow;
 
+    /// <summary>Run lease length. The running attempt renews it every <see cref="RenewInterval"/>, so a crashed holder frees the name quickly.</summary>
+    public TimeSpan LeaseDuration { get; init; } = TimeSpan.FromSeconds(60);
+    public TimeSpan RenewInterval { get; init; } = TimeSpan.FromSeconds(20);
+    /// <summary>How long a new attempt waits for a held lease (for example one left by a crashed worker) before it fails.</summary>
+    public TimeSpan AcquireWait { get; init; } = TimeSpan.FromSeconds(75);
+
     public async Task<IntegrationRunResult> RunAsync(string name, IntegrationDocument document, JobContext context, CancellationToken ct)
     {
         var token = Guid.NewGuid();
-        if (!await AcquireAsync(name, token, ct)) throw new JobExecutionException("integration_already_running");
+        if (!await AcquireWithinAsync(name, token, ct)) throw new JobExecutionException("integration_already_running");
+        using var running = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var lost = false;
+        var heartbeat = RenewAsync(name, token, () => { lost = true; running.Cancel(); }, running.Token);
         try
+        {
+            return await LoadAsync(name, token, document, context, running.Token);
+        }
+        catch (OperationCanceledException) when (lost && !ct.IsCancellationRequested)
+        {
+            throw new JobExecutionException("integration_run_lease_lost");
+        }
+        finally
+        {
+            await running.CancelAsync();
+            try { await heartbeat; } catch (OperationCanceledException) { /* stopped with the run */ }
+            using var release = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            await ReleaseAsync(name, token, release.Token);
+        }
+    }
+
+    private async Task<IntegrationRunResult> LoadAsync(string name, Guid token, IntegrationDocument document, JobContext context, CancellationToken ct)
+    {
         {
             var state = await ReadStateAsync(name, ct);
             object? watermark = null;
@@ -84,19 +111,46 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
             if (context.WriteLogAsync is { } log) await log("Information", $"Integration {name}: read {read}, wrote {written} in {batches} batches; watermark {mark ?? "(none)"}", ct);
             return new(read, written, batches, mark);
         }
-        finally
-        {
-            using var release = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            await ReleaseAsync(name, token, release.Token);
-        }
     }
 
     // ---- run lease and watermark state (Runner database) ----
 
+    private async Task<bool> AcquireWithinAsync(string name, Guid token, CancellationToken ct)
+    {
+        // Never wait longer than half the job timeout, so the attempt still has time to load.
+        var wait = TimeSpan.FromSeconds(Math.Min(AcquireWait.TotalSeconds, runner.Value.JobTimeoutSeconds / 2.0));
+        var deadline = Now + wait;
+        while (true)
+        {
+            if (await AcquireAsync(name, token, ct)) return true;
+            var remaining = deadline - Now;
+            if (remaining <= TimeSpan.Zero) return false;
+            await Task.Delay(remaining < TimeSpan.FromSeconds(2) ? remaining : TimeSpan.FromSeconds(2), ct);
+        }
+    }
+
+    /// <summary>Extends the run lease while this attempt holds it; reports loss so the attempt stops before committing.</summary>
+    private async Task RenewAsync(string name, Guid token, Action lost, CancellationToken ct)
+    {
+        while (true)
+        {
+            await Task.Delay(RenewInterval, ct);
+            try
+            {
+                await using var db = await factory.CreateDbContextAsync(ct);
+                var now = Now;
+                if (await db.Set<IntegrationState>().Where(x => x.Name == name && x.RunToken == token && x.RunLeaseUtc > now)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.RunLeaseUtc, now + LeaseDuration), ct) == 1) continue;
+                lost(); return;
+            }
+            catch (DbException) { /* transient: the remaining lease covers the next try */ }
+        }
+    }
+
     private async Task<bool> AcquireAsync(string name, Guid token, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        var now = Now; var until = now.AddSeconds(runner.Value.JobTimeoutSeconds + 60);
+        var now = Now; var until = now + LeaseDuration;
         if (await db.Set<IntegrationState>().Where(x => x.Name == name && (x.RunToken == null || x.RunLeaseUtc <= now))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.RunToken, token).SetProperty(x => x.RunLeaseUtc, until), ct) == 1) return true;
         if (await db.Set<IntegrationState>().AnyAsync(x => x.Name == name, ct)) return false;
@@ -182,7 +236,9 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
         var mark = watermark is null ? "" : Watermarks.Format(watermark);
         string Fill(string text, bool path = false) => text.Replace("{{watermark}}", path ? Uri.EscapeDataString(mark) : mark, StringComparison.Ordinal);
         var pagination = source.Pagination;
-        for (var page = 0; page < (pagination?.MaxPages ?? 1); page++)
+        // One page past maxPages is requested only to prove the source is exhausted: silently stopping would commit a
+        // watermark past rows that were never read.
+        for (var page = 0; page < (pagination is null ? 1 : pagination.MaxPages + 1); page++)
         {
             var query = (source.QueryString ?? []).ToDictionary(x => x.Key, x => Fill(x.Value), StringComparer.Ordinal);
             if (pagination is not null)
@@ -195,6 +251,7 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
             var items = source.ItemsPath is null ? response["body"] : JsonPath(response["body"], source.ItemsPath);
             if (items is not JsonArray array) throw new JobExecutionException("source_items_not_array");
             if (array.Count == 0) yield break;
+            if (page == pagination?.MaxPages) throw new JobExecutionException("source_page_limit_reached");
             foreach (var item in array) { var row = item; yield return path => JsonValueOf(JsonPath(row, path)); }
             if (pagination is null) yield break;
         }
@@ -300,11 +357,27 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
                 rows = rows.Select((r, i) => (r, i)).GroupBy(x => string.Join("\u001f", keyIndexes.Select(k => Watermarks.Format(x.r[k] ?? "\0null"))))
                     .Select(g => g.Last()).OrderBy(x => x.i).Select(x => x.r).ToList();
             }
-            await using var db = DatabaseCommands.CreateConnection(connection);
             try
             {
-                await db.OpenAsync(ct);
-                await using var tx = await db.BeginTransactionAsync(ct);
+                try { await ExecuteAsync([rows], ct); }
+                // The target's collation can equate keys the ordinal dedup above kept apart ('A1' vs 'a1' in a
+                // case-insensitive column): write that batch one row per statement, still in one transaction.
+                catch (DbException e) when (d.Target.Mode == "upsert" && SameRowTwice(e)) { await ExecuteAsync(rows.Select(r => new List<object?[]> { r }), ct); }
+                return rows.Count;
+            }
+            catch (DbException) { throw new JobExecutionException("target_write_failed"); }
+        }
+
+        private static bool SameRowTwice(DbException e) =>
+            e is Microsoft.Data.SqlClient.SqlException { Number: 8672 or 2627 or 2601 } || e is Npgsql.PostgresException { SqlState: "21000" };
+
+        private async Task ExecuteAsync(IEnumerable<List<object?[]>> statements, CancellationToken ct)
+        {
+            await using var db = DatabaseCommands.CreateConnection(connection);
+            await db.OpenAsync(ct);
+            await using var tx = await db.BeginTransactionAsync(ct);
+            foreach (var rows in statements)
+            {
                 await using var command = db.CreateCommand();
                 command.Transaction = tx; command.CommandTimeout = 300;
                 command.CommandText = IntegrationSql.Build(d, mssql, rows.Count);
@@ -316,10 +389,8 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
                         command.Parameters.Add(p);
                     }
                 await command.ExecuteNonQueryAsync(ct);
-                await tx.CommitAsync(ct);
-                return rows.Count;
             }
-            catch (DbException) { throw new JobExecutionException("target_write_failed"); }
+            await tx.CommitAsync(ct);
         }
     }
 }
