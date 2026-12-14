@@ -1,5 +1,3 @@
-using Runner.Flows;
-using Runner.Integration;
 using OpenTelemetry.Logs;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -22,6 +20,7 @@ using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using OpenTelemetry.Metrics;
 
+HostModules.RegisterChildRunners();
 if (args.Contains("--execute-child")) { Environment.ExitCode = await ChildExecution.RunAsync(); return; }
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddProblemDetails();
@@ -36,9 +35,6 @@ builder.Services.AddOptions<OperationOptions>().BindConfiguration("Operations").
     o.Connections.All(c => c.Value.Provider is "Mssql" or "Postgres" && !string.IsNullOrWhiteSpace(c.Value.ConnectionString)),
     "Configured connections must specify Mssql or Postgres and a connection string").ValidateOnStart();
 builder.Services.AddSingleton<DatabaseCommands>(); builder.Services.AddSingleton<ApplicationCommands>();
-builder.Services.AddScoped<DatabaseJobHandler>(); builder.Services.AddScoped<ProcessJobHandler>();
-builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<DatabaseJobHandler>());
-builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<ProcessJobHandler>());
 builder.Services.AddOptions<AlertOptions>().BindConfiguration("Alerts").Validate(o => string.IsNullOrEmpty(o.WebhookUrl) ||
     (Uri.TryCreate(o.WebhookUrl, UriKind.Absolute, out var url) && (url.Scheme == "https" ||
         (builder.Environment.IsDevelopment() && url.Scheme == "http" && url.IsLoopback))), "Webhook must be HTTPS (loopback HTTP allowed only in Development)").ValidateOnStart();
@@ -73,20 +69,12 @@ builder.Services.AddSingleton<ReadinessProbe>(); builder.Services.AddSingleton<D
 builder.Services.AddOptions<ExecutionOptions>().BindConfiguration("Execution").Configure(o => o.ExecutorAssembly = System.Reflection.Assembly.GetExecutingAssembly().Location)
     .Validate(o => o.Isolation is "Process" or "InProcess", "Execution:Isolation must be Process or InProcess").ValidateOnStart();
 builder.Services.AddSingleton<IsolatedExecutor>();
-builder.Services.Configure<ScriptingOptions>(builder.Configuration.GetSection("Scripting"));
-builder.Services.AddSingleton<ScriptCompiler>();
-if (builder.Configuration.GetValue<bool>("Scripting:Enabled"))
-{
-    builder.Services.AddScoped<ScriptFunctionHandler>();
-    builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<ScriptFunctionHandler>());
-}
 builder.Services.Configure<PackageOptions>(builder.Configuration.GetSection("Packages"));
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(o => o.MultipartBodyLengthLimit = 64 * 1024 * 1024);
 builder.Services.AddSingleton<PackageManager>();
 builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
-builder.Services.AddRunnerFlows(builder.Configuration);
-builder.Services.AddRunnerIntegration();
+HostModules.Register(builder);
 builder.Services.AddSingleton<JobStore>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
 PluginLoader.AddPlugins(builder.Services, (builder.Configuration.GetSection("Plugins").Get<string[]>() ?? [])
@@ -211,16 +199,12 @@ app.MapPost("/login", async (HttpContext c, IAntiforgery af) =>
 }).RequireRateLimiting("login");
 app.MapGet("/style.css", () => Results.File(Path.Combine(app.Environment.WebRootPath, "style.css"), "text/css"));
 app.MapGet("/app.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "app.js"), "text/javascript")).RequireAuthorization();
-app.MapGet("/flows.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "flows.js"), "text/javascript")).RequireAuthorization();
-app.MapGet("/integrations.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "integrations.js"), "text/javascript")).RequireAuthorization();
 app.MapGet("/", () => Results.File(Path.Combine(app.Environment.WebRootPath, "index.html"), "text/html")).RequireAuthorization();
 var api = app.MapGroup("/api").RequireAuthorization();
-api.MapFunctions();
 api.MapOperations();
 api.MapPackages();
 api.MapPlatform();
-api.MapFlows();
-api.MapIntegrations();
+HostModules.Map(app, api);
 api.MapPost("/logout", async (HttpContext c) => { await c.SignOutAsync(); return Results.NoContent(); });
 api.MapGet("/handlers", (HandlerCatalog c) => c.Types.Keys.Order());
 api.MapGet("/stats", async (DashboardCache cache, CancellationToken ct) =>
@@ -241,14 +225,13 @@ api.MapGet("/jobs/{id:guid}", async (Guid id, CancellationToken ct) =>
     var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
     return job is null ? Results.NotFound() : Results.Ok(job);
 });
-api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, DatabaseCommands database, ApplicationCommands apps, PackageManager packages, CancellationToken ct) =>
+api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
-    if (!ValidInput(input.Type, input.Payload, catalog) || !OperationEndpoints.ValidPayload(input.Type, input.Payload, database, apps) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
+    if (!ValidInput(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
         input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || input.IdempotencyKey?.StartsWith("schedule:", StringComparison.Ordinal) == true)
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
     await using var db = await factory.CreateDbContextAsync(ct);
-    if (!await FunctionEndpoints.ValidPayloadAsync(input.Type, input.Payload, db, ct)) return Results.BadRequest(new { error = "Invalid or disabled function version / arguments" });
-    if (await ModulePayloadErrorAsync(input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });
+    if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });
     PluginRequest? plugin = null;
     try { if (input.Type == PackageJobHandler.JobType) plugin = await packages.PinAsync(input.Payload, ct); }
     catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }
@@ -300,12 +283,11 @@ api.MapPost("/jobs/{id:guid}/retry", async (Guid id, CancellationToken ct) =>
 });
 api.MapGet("/schedules", async (CancellationToken ct) =>
 { await using var db = await factory.CreateDbContextAsync(ct); return await db.Schedules.AsNoTracking().OrderBy(x => x.NextUtc).Take(100).ToListAsync(ct); });
-api.MapPost("/schedules", async (SubmitSchedule input, HandlerCatalog catalog, DatabaseCommands database, ApplicationCommands apps, PackageManager packages, CancellationToken ct) =>
+api.MapPost("/schedules", async (SubmitSchedule input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
-    if (!ValidInput(input.Type, input.Payload, catalog) || !OperationEndpoints.ValidPayload(input.Type, input.Payload, database, apps) ) return Results.BadRequest();
+    if (!ValidInput(input.Type, input.Payload, catalog)) return Results.BadRequest();
     await using var db = await factory.CreateDbContextAsync(ct);
-    if (!await FunctionEndpoints.ValidPayloadAsync(input.Type, input.Payload, db, ct)) return Results.BadRequest();
-    if (await ModulePayloadErrorAsync(input.Type, input.Payload, db, ct) is { } scheduleError) return Results.BadRequest(new { error = scheduleError });
+    if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } scheduleError) return Results.BadRequest(new { error = scheduleError });
     PluginRequest? plugin = null;
     try { if (input.Type == PackageJobHandler.JobType) plugin = await packages.PinAsync(input.Payload, ct); }
     catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }
@@ -321,12 +303,6 @@ api.MapDelete("/schedules/{id:guid}", async (Guid id, CancellationToken ct) =>
 _ = app.Services.GetRequiredService<HandlerCatalog>();
 await app.RunAsync();
 
-async Task<string?> ModulePayloadErrorAsync(string type, JsonElement payload, RunnerDb db, CancellationToken ct)
-{
-    foreach (var validator in app.Services.GetServices<IJobPayloadValidator>().Where(v => v.Handles(type)))
-        if (await validator.ValidateAsync(type, payload, db, ct) is { } error) return error;
-    return null;
-}
 static bool ValidInput(string? type, JsonElement payload, HandlerCatalog catalog) => type is not null && catalog.Types.ContainsKey(type) &&
     payload.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(payload.GetRawText()) <= 65536;
 public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0);

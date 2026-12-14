@@ -18,6 +18,11 @@ public sealed class FlowsModule : IRunnerModule
 {
     public const int SchemaVersion = 8;
     public string Name => "flows";
+    public string Title => "Flows";
+    public void ConfigureServices(IServiceCollection services, IConfiguration configuration) => services.AddRunnerFlows(configuration);
+    public void MapEndpoints(RouteGroupBuilder api) => api.MapFlows();
+    public IReadOnlyList<string> AdminWritePrefixes => ["/api/flows"];
+    public ModuleDashboard Dashboard => new(typeof(FlowsModule).Assembly, "Runner.Flows.flows.js");
     public void ConfigureModel(ModelBuilder builder)
     {
         var flow = builder.Entity<FlowRecord>();
@@ -75,17 +80,24 @@ public static class FlowsRegistration
 {
     public static IServiceCollection AddRunnerFlows(this IServiceCollection services, IConfiguration configuration)
     {
-        RunnerModules.Register(new FlowsModule());
+        services.AddFlowConnectors(configuration);
+        services.AddSingleton<FlowRunner>();
+        services.AddScoped<FlowJobHandler>();
+        services.AddScoped<IJobHandler>(s => s.GetRequiredService<FlowJobHandler>());
+        services.AddSingleton<IJobPayloadValidator, FlowPayloadValidator>();
+        return services;
+    }
+
+    /// <summary>Named HTTP/SMTP connections shared by flows and data integration; safe to call more than once.</summary>
+    public static IServiceCollection AddFlowConnectors(this IServiceCollection services, IConfiguration configuration)
+    {
+        if (services.Any(x => x.ServiceType == typeof(FlowConnectors))) return services;
         services.Configure<FlowOptions>(configuration.GetSection("Flows"));
         // Redirects are not followed: a connection's base address is the only host a flow can reach.
         services.AddHttpClient(FlowConnectors.HttpClientName).ConfigurePrimaryHttpMessageHandler(() =>
             new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) });
         services.AddSingleton<IFlowMailSender, SmtpMailSender>();
         services.AddSingleton<FlowConnectors>();
-        services.AddSingleton<FlowRunner>();
-        services.AddScoped<FlowJobHandler>();
-        services.AddScoped<IJobHandler>(s => s.GetRequiredService<FlowJobHandler>());
-        services.AddSingleton<IJobPayloadValidator, FlowPayloadValidator>();
         return services;
     }
 

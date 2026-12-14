@@ -36,7 +36,7 @@ public static class SchemaUpgrade
             await db.Database.ExecuteSqlRawAsync(await reader.ReadToEndAsync(ct), ct);
         }
         // Verify the full new shape before recording success, including on freshly initialized databases.
-        await db.Functions.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
+        // The Functions table is owned by the scripting module (version 10), which verifies it; core verifies its own column.
         await db.Jobs.AsNoTracking().OrderBy(x => x.Id).Select(x => x.ResultJson).Take(1).ToListAsync(ct);
         await RecordVersionAsync(db, 2, ct);
         await transaction.CommitAsync(ct);

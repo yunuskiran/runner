@@ -93,14 +93,16 @@ public sealed class RunnerSecurity
         builder.Services.AddAuthorization();
     }
 
+    /// <summary>Core Admin-only write paths plus those each registered module declares.</summary>
+    private static string[] AdminWritePrefixes => [.. new[] { "/api/packages", "/api/nodes" }, .. RunnerModules.All.SelectMany(x => x.AdminWritePrefixes)];
+
     public static async Task EnforceAndAuditAsync(HttpContext context, RequestDelegate next)
     {
         if (!context.Request.Path.StartsWithSegments("/api")) { await next(context); return; }
         if (context.User.Identity?.IsAuthenticated != true) { context.Response.StatusCode = 401; return; }
         var path = context.Request.Path.Value ?? "";
         var write = context.Request.Method is not ("GET" or "HEAD");
-        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && new[] { "/api/packages", "/api/functions", "/api/nodes", "/api/flows", "/api/integrations" }
-            .Any(x => path.StartsWith(x, StringComparison.Ordinal))) ? "Admin" : write && path != "/api/logout" ? "Operator" : "Viewer";
+        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && AdminWritePrefixes.Any(x => path.StartsWith(x, StringComparison.Ordinal))) ? "Admin" : write && path != "/api/logout" ? "Operator" : "Viewer";
         var allowed = path == "/api/logout" || context.User.IsInRole(role);
         if (!write && allowed) { await next(context); return; }
         var factory = context.RequestServices.GetRequiredService<IDbContextFactory<RunnerDb>>();

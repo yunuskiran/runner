@@ -9,7 +9,8 @@ using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using Runner.Contracts;
-namespace Runner.Engine;
+using Runner.Engine;
+namespace Runner.Scripting;
 
 public sealed class FunctionDefinition
 {
@@ -70,7 +71,7 @@ public sealed class ScriptCompiler : IDisposable
             ct.ThrowIfCancellationRequested();
             if (cache.TryGetValue<ScriptRunner<object?>>(key, out var existing)) return existing!;
             var options = ScriptOptions.Default
-                .WithReferences(typeof(object).Assembly, typeof(JsonElement).Assembly, typeof(ScriptGlobals).Assembly,
+                .WithReferences(typeof(object).Assembly, typeof(JsonElement).Assembly, typeof(ScriptGlobals).Assembly, typeof(DatabaseCommands).Assembly,
                     typeof(Task).Assembly, typeof(Enumerable).Assembly)
                 .WithImports("System", "System.Linq", "System.Text.Json", "System.Threading", "System.Threading.Tasks")
                 .WithFilePath("function.csx");
@@ -102,7 +103,7 @@ public sealed class ScriptFunctionHandler(IDbContextFactory<RunnerDb> factory, S
         var arguments = payload.RootElement.GetProperty("arguments");
         if (arguments.ValueKind != JsonValueKind.Object) throw new InvalidOperationException("Arguments must be a JSON object");
         await using var db = await factory.CreateDbContextAsync(ct);
-        var definition = await db.Functions.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct)
+        var definition = await db.Set<FunctionDefinition>().AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct)
             ?? throw new InvalidOperationException("Function version not found");
         if (!definition.Enabled) throw new InvalidOperationException("Function version is disabled");
         if (ScriptCompiler.Hash(definition.Source) != definition.SourceHash) throw new InvalidOperationException("Function source hash mismatch");
@@ -116,4 +117,16 @@ public sealed class ScriptFunctionHandler(IDbContextFactory<RunnerDb> factory, S
         ct.ThrowIfCancellationRequested();
         context.ReportResult?.Invoke(JsonSerializer.Serialize(result));
     }
+}
+
+public sealed class FunctionApplications(ApplicationCommands commands, JobContext context)
+{
+    public Task<ProcessResult> RunAsync(string application, string[]? arguments = null, CancellationToken cancellationToken = default) =>
+        commands.ExecuteAsync(new ProcessRequest(application, arguments), context, cancellationToken);
+}
+
+public sealed class FunctionLog(JobContext context)
+{
+    public Task InfoAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Information", message, ct) ?? Task.CompletedTask;
+    public Task WarningAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Warning", message, ct) ?? Task.CompletedTask;
 }

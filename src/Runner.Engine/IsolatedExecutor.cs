@@ -126,8 +126,14 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
     }
 }
 
+/// <summary>Runs module-provided source (for example a C# script) inside the isolated child and returns its JSON-serializable result.</summary>
+public delegate Task<object?> ChildSourceRunner(ChildRequest request, IServiceProvider services, JobContext context, CancellationToken ct);
+
 public static class ChildExecution
 {
+    /// <summary>Set once at process start by the module that owns source execution, before <see cref="RunAsync"/>.</summary>
+    public static ChildSourceRunner? SourceRunner { get; set; }
+
     public static async Task<int> RunAsync()
     {
         // Start before the web host: this process never constructs RunnerDb or authenticates an operator.
@@ -182,12 +188,11 @@ public static class ChildExecution
         await using var provider = services.BuildServiceProvider();
         try
         {
-            if (request.Source is { } source)
+            if (request.Source is not null)
             {
-                using var compiler = new ScriptCompiler(); using var payload = JsonDocument.Parse(request.Payload);
-                var runner = compiler.Compile(source, cancellation.Token);
-                var result = await runner(new ScriptGlobals(request.JobId, request.Attempt, payload.RootElement.GetProperty("arguments"), cancellation.Token)
-                { Db = provider.GetRequiredService<DatabaseCommands>(), Apps = new FunctionApplications(provider.GetRequiredService<ApplicationCommands>(), context), Log = new FunctionLog(context) }, cancellation.Token);
+                // Source execution (for example Roslyn scripting) is provided by a module registered before the child starts.
+                var runner = ChildExecution.SourceRunner ?? throw new JobExecutionException("executor_source_runner_unavailable");
+                var result = await runner(request, provider, context, cancellation.Token);
                 context.ReportResult(JsonSerializer.Serialize(result));
             }
             else
