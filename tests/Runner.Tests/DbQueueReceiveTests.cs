@@ -12,11 +12,11 @@ public sealed partial class StoreTests
         return (new DbQueueReceiver(factory, work), new DbQueueStore(factory, work), new JobStore(factory, participants: [new DbQueueParticipant(work)]));
     }
 
-    private async Task Publish(string queue, string id, DateTime? visible = null, DateTime? expires = null)
+    private async Task Publish(string queue, string id, DateTime? visible = null, DateTime? expires = null, string? session = null)
     {
         await using var db = factory.CreateDbContext();
         db.Add(new DbQueueMessage { QueueName = queue, MessageId = id, Body = $"\"{id}\"", State = DbQueueStates.Ready,
-            EnqueuedUtc = now.AddSeconds(-1), VisibleUtc = visible ?? now.AddSeconds(-1), ExpiresUtc = expires });
+            EnqueuedUtc = now.AddSeconds(-1), VisibleUtc = visible ?? now.AddSeconds(-1), ExpiresUtc = expires, SessionId = session });
         await db.SaveChangesAsync();
     }
 

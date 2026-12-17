@@ -18,6 +18,7 @@ public sealed class DbQueueModule : IRunnerModule
         services.AddSingleton<DbQueueWork>();
         services.AddSingleton<DbQueueStore>();
         services.AddSingleton<DbQueueReceiver>();
+        services.AddSingleton<DbQueueSessions>();
         services.AddSingleton<IJobCompletionParticipant, DbQueueParticipant>();
         services.AddHostedService<DbQueueBackground>();
     }
