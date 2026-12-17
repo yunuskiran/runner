@@ -420,6 +420,12 @@
           "xunit.extensibility.core": "[2.9.3]"
         }
       },
+      "runner.dbqueue": {
+        "type": "Project",
+        "dependencies": {
+          "Runner.Engine": "[1.0.0, )"
+        }
+      },
       "runner.engine": {
         "type": "Project",
         "dependencies": {

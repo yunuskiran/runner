@@ -10,12 +10,12 @@ public sealed class ModuleBoundaryTests
     {
         var references = typeof(RunnerDb).Assembly.GetReferencedAssemblies().Select(x => x.Name!).ToArray();
         Assert.DoesNotContain(references, x => x.StartsWith("Microsoft.CodeAnalysis", StringComparison.Ordinal));
-        Assert.DoesNotContain(references, x => x is "Runner.Scripting" or "Runner.Operations" or "Runner.Flows" or "Runner.Integration");
+        Assert.DoesNotContain(references, x => x is "Runner.Scripting" or "Runner.Operations" or "Runner.Flows" or "Runner.Integration" or "Runner.DbQueue");
     }
 
     [Fact] public void Module_versions_names_and_dashboards_are_consistent()
     {
-        IRunnerModule[] modules = [new OperationsModule(), new ScriptingModule(), new Runner.Flows.FlowsModule(), new Runner.Integration.IntegrationModule()];
+        IRunnerModule[] modules = [new OperationsModule(), new ScriptingModule(), new Runner.Flows.FlowsModule(), new Runner.Integration.IntegrationModule(), new Runner.DbQueue.DbQueueModule()];
         Assert.Equal(modules.Length, modules.Select(x => x.Name).Distinct().Count());
         var versions = modules.SelectMany(x => x.Upgrades).Select(x => x.Version).ToArray();
         Assert.Equal(versions.Length, versions.Distinct().Count());

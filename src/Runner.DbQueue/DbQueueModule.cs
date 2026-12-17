@@ -1,0 +1,64 @@
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Runner.Engine;
+namespace Runner.DbQueue;
+
+/// <summary>DbQueue: a Service Bus–style queue in the Runner database, fed through a transactional outbox.</summary>
+public sealed class DbQueueModule : IRunnerModule
+{
+    public const int SchemaVersion = 11;
+    public string Name => "dbqueue";
+    public string Title => "Queues";
+    public IReadOnlyList<string> AdminWritePrefixes => ["/api/queues"];
+    public ModuleDashboard Dashboard => new(typeof(DbQueueModule).Assembly, "Runner.DbQueue.queues.js");
+
+    public void ConfigureServices(IServiceCollection services, IConfiguration configuration) { }
+
+    public void ConfigureModel(ModelBuilder builder)
+    {
+        var queue = builder.Entity<DbQueueEntity>();
+        queue.ToTable("DbQueues"); queue.HasKey(x => x.Name);
+        queue.Property(x => x.Name).HasMaxLength(120); queue.Property(x => x.Kind).HasMaxLength(16);
+
+        var subscription = builder.Entity<DbQueueSubscription>();
+        subscription.ToTable("DbQueueSubscriptions");
+        subscription.HasIndex(x => new { x.QueueName, x.Name }).IsUnique();
+        subscription.Property(x => x.QueueName).HasMaxLength(120); subscription.Property(x => x.Name).HasMaxLength(120);
+        subscription.Property(x => x.TargetKind).HasMaxLength(16); subscription.Property(x => x.JobType).HasMaxLength(200);
+        subscription.Property(x => x.PackageId).HasMaxLength(200); subscription.Property(x => x.FlowName).HasMaxLength(120);
+
+        var message = builder.Entity<DbQueueMessage>();
+        message.ToTable("DbQueueMessages"); message.HasKey(x => x.SequenceNumber);
+        message.Property(x => x.SequenceNumber).ValueGeneratedOnAdd();
+        message.HasIndex(x => x.Id).IsUnique();
+        message.HasIndex(x => new { x.QueueName, x.SubscriptionId, x.State, x.VisibleUtc });
+        message.HasIndex(x => x.SourceJobId); message.HasIndex(x => x.LockOwnerJobId);
+        message.Property(x => x.QueueName).HasMaxLength(120); message.Property(x => x.MessageId).HasMaxLength(128);
+        message.Property(x => x.CorrelationId).HasMaxLength(128); message.Property(x => x.SessionId).HasMaxLength(128);
+        message.Property(x => x.State).HasMaxLength(16); message.Property(x => x.DeadLetterReason).HasMaxLength(256);
+        message.Property(x => x.SettleAction).HasMaxLength(16); message.Property(x => x.SettleReason).HasMaxLength(256);
+
+        var session = builder.Entity<DbQueueSessionRow>();
+        session.ToTable("DbQueueSessions"); session.HasKey(x => new { x.QueueName, x.SubscriptionId, x.SessionId });
+        session.Property(x => x.QueueName).HasMaxLength(120); session.Property(x => x.SubscriptionId).HasMaxLength(32);
+        session.Property(x => x.SessionId).HasMaxLength(128);
+
+        var duplicate = builder.Entity<DbQueueDuplicate>();
+        duplicate.ToTable("DbQueueDuplicates"); duplicate.HasKey(x => new { x.QueueName, x.MessageId });
+        duplicate.HasIndex(x => x.ExpiresUtc);
+        duplicate.Property(x => x.QueueName).HasMaxLength(120); duplicate.Property(x => x.MessageId).HasMaxLength(128);
+    }
+
+    public IReadOnlyList<ModuleUpgrade> Upgrades { get; } =
+    [
+        new(SchemaVersion, "DbQueues", typeof(DbQueueModule).Assembly, "Runner.DbQueue.Migrations.011-dbqueue", async (db, ct) =>
+        {
+            await db.Set<DbQueueEntity>().AsNoTracking().Take(1).ToListAsync(ct);
+            await db.Set<DbQueueSubscription>().AsNoTracking().Take(1).ToListAsync(ct);
+            await db.Set<DbQueueMessage>().AsNoTracking().Take(1).ToListAsync(ct);
+            await db.Set<DbQueueSessionRow>().AsNoTracking().Take(1).ToListAsync(ct);
+            await db.Set<DbQueueDuplicate>().AsNoTracking().Take(1).ToListAsync(ct);
+        })
+    ];
+}
