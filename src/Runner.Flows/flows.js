@@ -1,7 +1,22 @@
 // Automation flows screen. Loaded after app.js and reuses its $, esc, api, act, status and sessionRoles.
+// The visual designer edits the same definition object the JSON view shows; the server validates either way.
 (() => {
-  mountModule('flows', '⟴ Flows', "<section id=\"flows\" class=\"panel\"><div class=\"section-title\"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, conditions, database commands and mail · each run is a durable, checkpointed job</p></div><button id=\"flows-refresh\" class=\"secondary\" type=\"button\">Refresh</button></div>\n<p>Connections this server can use: <span id=\"flow-connections\">Loading…</span></p>\n<div class=\"function-grid\"><form id=\"flow-form\"><div class=\"form-row\"><label>Flow name<input id=\"flow-name\" value=\"orders.sync\" pattern=\"[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}\" maxlength=\"120\" required></label><label>New version<input id=\"flow-version\" type=\"number\" min=\"1\" max=\"1000000\" value=\"1\" required></label></div><label>Start from a template<select id=\"flow-template\"></select></label><label>Definition · JSON<textarea id=\"flow-definition\" class=\"code-editor\" rows=\"18\" spellcheck=\"false\" required></textarea></label><div class=\"form-row\"><button id=\"flow-validate\" type=\"button\" class=\"secondary\">Validate</button><button id=\"flow-register\">Register version →</button></div><pre id=\"flow-diagnostics\" role=\"status\"></pre></form>\n<div class=\"function-run\"><h3>Run or schedule a version</h3><p>Action types: http, database, mail, compose, condition, foreach, fail. Use <code>{{input.x}}</code>, <code>{{item}}</code>, <code>{{index}}</code> and <code>{{actions.name.body}}</code> in settings. SQL text is static; pass values through <code>parameters</code>.</p><label>Selected flow<input id=\"selected-flow\" readonly placeholder=\"Register or select a version\"></label><label>Input · JSON object<textarea id=\"flow-input\" rows=\"4\" spellcheck=\"false\">{}</textarea></label><label>Max attempts<input id=\"flow-attempts\" type=\"number\" min=\"1\" max=\"100\" value=\"3\"></label><button id=\"flow-run\" type=\"button\" disabled>Run now →</button><h3>Schedule</h3><div class=\"form-row\"><label>Cron · five fields<input id=\"flow-cron\" maxlength=\"120\" placeholder=\"0 6 * * *\"></label><label>Time zone<input id=\"flow-timezone\" maxlength=\"120\" value=\"UTC\"></label></div><label>Interval · seconds, used when cron is empty<input id=\"flow-interval\" type=\"number\" min=\"10\" max=\"31536000\" value=\"3600\"></label><button id=\"flow-schedule\" type=\"button\" disabled>Add schedule</button><p>Versions are immutable and pinned when a run is queued. Completed HTTP, database and mail steps are checkpointed, so a retried run skips them; external side effects are still at least once.</p></div></div>\n<div class=\"table-wrap\"><table><thead><tr><th>FLOW</th><th>VERSION</th><th>STATE / DEFINITION HASH</th><th>ACTIONS</th></tr></thead><tbody id=\"flow-rows\"></tbody></table></div><div class=\"pager\"><button id=\"flows-prev\" class=\"secondary\" type=\"button\">← Previous</button><span id=\"flows-page\"></span><button id=\"flows-next\" class=\"secondary\" type=\"button\">Next →</button></div></section>");
-  let flowPage = 0, selectedFlow = null;
+  mountModule('flows', '⟴ Flows', `<section id="flows" class="panel">
+<div class="section-title"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, conditions, database commands and mail · each run is a durable, checkpointed job</p></div><button id="flows-refresh" class="secondary" type="button">Refresh</button></div>
+<p>Connections this server can use: <span id="flow-connections">Loading…</span></p>
+<div class="fd-toolbar"><label>Start from a template<select id="flow-template"></select></label>
+<div class="fd-modes" role="tablist" aria-label="Editor"><button id="flow-mode-designer" class="secondary active" type="button" role="tab" aria-selected="true">Designer</button><button id="flow-mode-json" class="secondary" type="button" role="tab" aria-selected="false">JSON</button></div></div>
+<div id="flow-designer" class="fd">
+<div class="fd-palette" id="fd-palette" aria-label="Actions"><h3>Actions</h3><p>Drag onto the canvas, or click to add after the selected step.</p></div>
+<div class="fd-canvas" id="fd-canvas" aria-label="Flow steps"></div>
+<div class="fd-props" id="fd-props" aria-live="polite"></div>
+</div>
+<div id="flow-json" hidden><label>Definition · JSON<textarea id="flow-definition" class="code-editor" rows="18" spellcheck="false"></textarea></label></div>
+<div class="function-grid"><form id="flow-form"><div class="form-row"><label>Flow name<input id="flow-name" value="orders.sync" pattern="[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}" maxlength="120" required></label><label>New version<input id="flow-version" type="number" min="1" max="1000000" value="1" required></label></div><div class="form-row"><button id="flow-validate" type="button" class="secondary">Validate</button><button id="flow-register">Register version →</button></div><pre id="flow-diagnostics" role="status"></pre></form>
+<div class="function-run"><h3>Run or schedule a version</h3><label>Selected flow<input id="selected-flow" readonly placeholder="Register or select a version"></label><label>Input · JSON object<textarea id="flow-input" rows="4" spellcheck="false">{}</textarea></label><label>Max attempts<input id="flow-attempts" type="number" min="1" max="100" value="3"></label><button id="flow-run" type="button" disabled>Run now →</button><h3>Schedule</h3><div class="form-row"><label>Cron · five fields<input id="flow-cron" maxlength="120" placeholder="0 6 * * *"></label><label>Time zone<input id="flow-timezone" maxlength="120" value="UTC"></label></div><label>Interval · seconds, used when cron is empty<input id="flow-interval" type="number" min="10" max="31536000" value="3600"></label><button id="flow-schedule" type="button" disabled>Add schedule</button><p>Versions are immutable and pinned when a run is queued. Completed HTTP, database and mail steps are checkpointed, so a retried run skips them; external side effects are still at least once.</p></div></div>
+<div class="table-wrap"><table><thead><tr><th>FLOW</th><th>VERSION</th><th>STATE / DEFINITION HASH</th><th>ACTIONS</th></tr></thead><tbody id="flow-rows"></tbody></table></div><div class="pager"><button id="flows-prev" class="secondary" type="button">← Previous</button><span id="flows-page"></span><button id="flows-next" class="secondary" type="button">Next →</button></div></section>`);
+
+  let flowPage = 0, selectedFlow = null, connections = [], mode = 'designer';
   const templates = {
     'orders-sync': {
       title: 'List → foreach → detail → DB → mail',
@@ -26,36 +41,393 @@
          else: [{name: 'summary', type: 'compose', value: {name: '{{actions.lookup.body.name}}', id: '{{input.customerId}}'}}]}
       ]}
     },
-    'blank': {title: 'Empty flow', definition: {actions: [{name: 'hello', type: 'compose', value: '{{input}}'}]}}
+    'blank': {title: 'Empty flow', definition: {actions: []}}
   };
+
+  // ---- Action catalog -------------------------------------------------------------------------------------------
+  const types = {
+    http: {icon: '⇄', label: 'HTTP call', hint: 'Call an endpoint of a named connection', create: () => ({connection: firstConnection('http'), method: 'GET', path: '/'})},
+    database: {icon: '⛁', label: 'Database', hint: 'Run static SQL with parameters', create: () => ({connection: firstConnection('database'), mode: 'execute', commandText: '', parameters: {}})},
+    mail: {icon: '✉', label: 'Send mail', hint: 'Send a mail through an SMTP connection', create: () => ({connection: firstConnection('smtp'), to: [], subject: '', body: ''})},
+    foreach: {icon: '↻', label: 'For each', hint: 'Repeat steps for every item of a list', create: () => ({items: '', concurrency: 1, actions: []})},
+    condition: {icon: '◇', label: 'Condition', hint: 'Branch on a comparison', create: () => ({if: {left: '', op: 'equals', right: ''}, actions: [], else: []})},
+    compose: {icon: '{ }', label: 'Compose', hint: 'Build a value for later steps', create: () => ({value: ''})},
+    fail: {icon: '■', label: 'Stop with error', hint: 'Fail the run with a code', create: () => ({code: 'stopped'})}
+  };
+  const connectionKind = {http: 'http', database: 'database', mail: 'smtp'};
+  const ops = ['equals', 'notEquals', 'greaterThan', 'lessThan', 'contains', 'exists', 'notExists'];
+  const maxDepth = 4, maxActions = 200, namePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+  function firstConnection(kind) { return connections.find(c => c.kind === kind)?.name ?? ''; }
+
+  // ---- Model -----------------------------------------------------------------------------------------------------
+  let model = {actions: []}, selected = null, dragging = null, lastField = null;
+  const ids = new WeakMap(); let nextId = 1;
+  const idOf = a => { if (!ids.has(a)) ids.set(a, 'a' + nextId++); return ids.get(a); };
+  const children = a => a.type === 'foreach' ? [a.actions ??= []] : a.type === 'condition' ? [a.actions ??= [], a.else ??= []] : [];
+  function* walk(list, ancestors = []) { for (const a of list) { yield {action: a, list, ancestors}; for (const c of children(a)) yield* walk(c, [...ancestors, a]); } }
+  const find = a => { for (const x of walk(model.actions)) if (x.action === a) return x; return null; };
+  const count = () => [...walk(model.actions)].length;
+  const nesting = a => { const c = children(a); return c.length ? 1 + Math.max(0, ...c.flat().map(nesting)) : 0; };
+  const contains = (a, list) => children(a).some(c => c === list || c.some(x => contains(x, list)));
+  function uniqueName(type) {
+    const used = new Set([...walk(model.actions)].map(x => x.action.name));
+    let i = 1; while (used.has(type + i)) i++; return type + i;
+  }
+  // The stored definition drops empty condition branches; foreach keeps its (validated) list.
+  function clean(list) {
+    return list.map(a => {
+      const copy = {...a};
+      for (const key of ['actions', 'else']) {
+        if (!Array.isArray(a[key])) continue;
+        if (a.type === 'condition' && a[key].length === 0) delete copy[key]; else copy[key] = clean(a[key]);
+      }
+      return copy;
+    });
+  }
+  const exportDefinition = () => { const d = {...model, actions: clean(model.actions)}; return d; };
+  // Text fields accept JSON (numbers, true/false, objects); anything that is not JSON is kept as text.
+  const smart = text => { try { return JSON.parse(text); } catch { return text; } };
+  const show = v => {
+    if (v === undefined) return '';
+    if (typeof v === 'string') { try { if (typeof JSON.parse(v) !== 'string') return JSON.stringify(v); } catch { } return v; }
+    return JSON.stringify(v, null, typeof v === 'object' && v !== null ? 2 : 0);
+  };
+  const canEdit = () => Array.isArray(sessionRoles) && sessionRoles.includes('Admin');
+
+  function summary(a) {
+    switch (a.type) {
+      case 'http': return `${a.method || 'GET'} ${a.connection || '?'} ${a.path || ''}`;
+      case 'database': return `${a.mode || 'execute'} · ${a.connection || '?'} · ${(a.commandText || '').slice(0, 48) || 'no SQL yet'}`;
+      case 'mail': return `${a.connection || '?'} → ${(a.to || []).join(', ') || 'no recipients'}`;
+      case 'foreach': return `${a.items || 'no list yet'} · ${a.concurrency || 1} at a time`;
+      case 'condition': return `${a.if?.left || '?'} ${a.if?.op || ''} ${['exists', 'notExists'].includes(a.if?.op) ? '' : show(a.if?.right)}`;
+      case 'compose': return show(a.value).slice(0, 60) || 'empty value';
+      case 'fail': return 'code ' + (a.code || '?');
+      default: return '';
+    }
+  }
+
+  // ---- Canvas rendering ------------------------------------------------------------------------------------------
+  let lists = []; const depthOf = new Map();
+  function slot(list, index, empty) {
+    return `<div class="fd-slot${empty ? ' fd-empty' : ''}" data-list="${lists.indexOf(list)}" data-index="${index}">${empty ? 'Drop a step here' : ''}</div>`;
+  }
+  function renderList(list, depth) {
+    lists.push(list); depthOf.set(list, depth);
+    if (!list.length) return slot(list, 0, true);
+    return slot(list, 0) + list.map((a, i) => card(a, depth) + slot(list, i + 1)).join('');
+  }
+  function card(a, depth) {
+    const t = types[a.type] ?? {icon: '?', label: a.type}, edit = canEdit(), id = idOf(a);
+    let body = '';
+    if (a.type === 'foreach') body = `<div class="fd-branch"><div class="fd-branch-title">For each item in <code>${esc(a.items || '…')}</code> · use <code>{{item}}</code></div>${renderList(a.actions ??= [], depth + 1)}</div>`;
+    if (a.type === 'condition') body = `<div class="fd-branches"><div class="fd-branch"><div class="fd-branch-title">If true</div>${renderList(a.actions ??= [], depth + 1)}</div><div class="fd-branch fd-else"><div class="fd-branch-title">Otherwise</div>${renderList(a.else ??= [], depth + 1)}</div></div>`;
+    const tools = edit ? `<span class="fd-tools"><button type="button" class="text" data-fd="up" title="Move up" aria-label="Move ${esc(a.name)} up">↑</button><button type="button" class="text" data-fd="down" title="Move down" aria-label="Move ${esc(a.name)} down">↓</button><button type="button" class="text" data-fd="remove" title="Delete" aria-label="Delete ${esc(a.name)}">✕</button></span>` : '';
+    return `<div class="fd-card fd-t-${esc(a.type)}${a === selected ? ' selected' : ''}" data-card="${id}" draggable="${edit}" tabindex="0" role="button" aria-label="${esc(t.label)} ${esc(a.name)}">
+<div class="fd-card-head"><span class="fd-icon">${t.icon}</span><div class="fd-card-text"><strong>${esc(a.name)}</strong><small>${esc(t.label)} · ${esc(summary(a))}</small></div>${tools}</div>${body}</div>`;
+  }
+  const cardIndex = new Map();
+  function renderCanvas() {
+    lists = []; depthOf.clear(); cardIndex.clear();
+    for (const x of walk(model.actions)) cardIndex.set(idOf(x.action), x.action);
+    $('fd-canvas').innerHTML = `<div class="fd-trigger"><span class="fd-icon">▶</span><div><strong>When the flow runs</strong><small>Run now or on a schedule · the run input is available as {{input}}</small></div></div>${renderList(model.actions, 1)}<div class="fd-end">End · ${count()} of ${maxActions} steps</div>`;
+    $('fd-palette').classList.toggle('fd-readonly', !canEdit());
+  }
+  function changed() { renderCanvas(); if (mode === 'json') $('flow-definition').value = JSON.stringify(exportDefinition(), null, 2); }
+
+  // ---- Properties panel ------------------------------------------------------------------------------------------
+  const field = (label, prop, value, kind = 'text', extra = '') =>
+    `<label>${label}<input data-prop="${prop}" data-kind="${kind}" value="${esc(value)}" ${extra}></label>`;
+  const area = (label, prop, value, kind = 'text', rows = 3) =>
+    `<label>${label}<textarea data-prop="${prop}" data-kind="${kind}" rows="${rows}" spellcheck="false">${esc(value)}</textarea></label>`;
+  const select = (label, prop, value, options) =>
+    `<label>${label}<select data-prop="${prop}" data-kind="text">${options.map(o => `<option value="${esc(o.value)}"${o.value === value ? ' selected' : ''}>${esc(o.text)}</option>`).join('')}</select></label>`;
+  const check = (label, prop, value) =>
+    `<label class="fd-check"><input type="checkbox" data-prop="${prop}" data-kind="bool"${value ? ' checked' : ''}> ${label}</label>`;
+  function connectionSelect(a) {
+    const kind = connectionKind[a.type], names = connections.filter(c => c.kind === kind).map(c => c.name);
+    if (a.connection && !names.includes(a.connection)) names.unshift(a.connection);
+    const options = names.map(n => ({value: n, text: n + (connections.some(c => c.kind === kind && c.name === n) ? '' : ' · not configured on this server')}));
+    if (!options.length) return `<p class="fd-warn">No ${esc(kind)} connection is configured. Add one in server configuration; secrets stay there, never in the flow.</p>${field('Connection name', 'connection', a.connection || '')}`;
+    return select('Connection', 'connection', a.connection || '', options);
+  }
+  function keyValues(label, prop, obj) {
+    const rows = Object.entries(obj || {}).map(([k, v]) => kvRow(k, show(v))).join('');
+    return `<div class="fd-kv" data-kv="${prop}"><span class="fd-kv-label">${label}</span><div class="fd-kv-rows">${rows}</div><button type="button" class="text" data-kv-add>+ Add</button></div>`;
+  }
+  const kvRow = (k, v) => `<div class="fd-kv-row"><input data-k placeholder="name" value="${esc(k)}" aria-label="Name"><input data-v placeholder="value or {{…}}" value="${esc(v)}" aria-label="Value"><button type="button" class="text" data-kv-remove aria-label="Remove">✕</button></div>`;
+
+  function references(a) {
+    const where = find(a); if (!where) return [];
+    const refs = ['input', 'run.id'];
+    if (where.ancestors.some(x => x.type === 'foreach')) refs.push('item', 'index');
+    // Only earlier siblings of the step and of each enclosing step are in scope. Steps nested in an earlier loop live
+    // in per-item scopes, and steps in a condition branch may not have run, so they are not offered.
+    const levels = [];
+    for (const node of [a, ...[...where.ancestors].reverse()]) {
+      const list = find(node).list, level = [];
+      for (const x of list.slice(0, list.indexOf(node))) {
+        const n = x.name;
+        if (x.type === 'http') level.push(`actions.${n}.body`, `actions.${n}.status`);
+        else if (x.type === 'foreach') level.push(`actions.${n}.count`);
+        else if (x.type === 'database' || x.type === 'compose') level.push(`actions.${n}`);
+      }
+      levels.unshift(level);
+    }
+    return refs.concat(...levels);
+  }
+
+  // Renaming a step rewrites {{actions.<old>…}} references in every step, so existing expressions keep working.
+  function renameReferences(from, to) {
+    const pattern = new RegExp(`(\\{\\{\\s*(?:(?:length|string)\\(\\s*)?actions\\.)${from}(?=[.\\[}\\s)])`, 'g');
+    const rewrite = v => typeof v === 'string' ? v.replace(pattern, `$1${to}`)
+      : Array.isArray(v) ? v.map(rewrite)
+      : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, rewrite(x)])) : v;
+    for (const {action} of walk(model.actions))
+      for (const key of Object.keys(action)) if (!['name', 'type', 'actions', 'else'].includes(key)) action[key] = rewrite(action[key]);
+  }
+
+  function renderProps() {
+    const a = selected, panel = $('fd-props');
+    if (!a || !find(a)) {
+      selected = null;
+      panel.innerHTML = `<h3>Settings</h3><p>Select a step to edit it. Drag steps from the palette onto the canvas, drop them inside <strong>For each</strong> or <strong>Condition</strong> to nest them, and drag cards to reorder.</p><p>The JSON definition is generated for you; the JSON tab shows it.</p>`;
+      return;
+    }
+    const t = types[a.type];
+    let html = `<h3>${t.icon} ${esc(t.label)}</h3><p>${esc(t.hint)}</p>${field('Step name', 'name', a.name, 'text', 'maxlength="64" required pattern="[A-Za-z][A-Za-z0-9_]{0,63}"')}<p class="fd-warn" id="fd-name-error" hidden></p>`;
+    switch (a.type) {
+      case 'http':
+        html += connectionSelect(a) + `<div class="form-row">${select('Method', 'method', a.method || 'GET', ['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map(m => ({value: m, text: m})))}${field('Path under the connection', 'path', a.path || '')}</div>`
+          + keyValues('Query string', 'query', a.query);
+        if (['POST', 'PUT', 'PATCH'].includes(a.method)) html += area('Body · JSON or text', 'body', show(a.body), 'smart', 5);
+        html += check('Fail the run on a non-success status', 'failOnStatus', a.failOnStatus !== false);
+        break;
+      case 'database':
+        html += connectionSelect(a) + select('Mode', 'mode', a.mode || 'execute', [{value: 'execute', text: 'Execute · rows affected'}, {value: 'query', text: 'Query · rows'}, {value: 'scalar', text: 'Scalar · one value'}])
+          + area('SQL · static text, use @parameters for values', 'commandText', a.commandText || '', 'text', 5) + keyValues('Parameters', 'parameters', a.parameters);
+        break;
+      case 'mail':
+        html += connectionSelect(a) + field('To · comma separated', 'to', (a.to || []).join(', '), 'list') + field('Cc · comma separated', 'cc', (a.cc || []).join(', '), 'list')
+          + field('Subject', 'subject', a.subject || '') + area('Body', 'body', a.body || '', 'text', 5) + check('HTML body', 'html', a.html === true);
+        break;
+      case 'foreach':
+        html += field('List to loop over', 'items', a.items || '', 'text', 'placeholder="{{actions.list.body.items}}"') + field('Items at a time · 1–20', 'concurrency', a.concurrency ?? 1, 'number', 'type="number" min="1" max="20"');
+        break;
+      case 'condition': {
+        const c = a.if ??= {op: 'equals'};
+        html += field('Value', 'if.left', show(c.left), 'smart') + select('Comparison', 'if.op', c.op || 'equals', ops.map(o => ({value: o, text: o})));
+        if (!['exists', 'notExists'].includes(c.op)) html += field('Compared with', 'if.right', show(c.right), 'smart');
+        break;
+      }
+      case 'compose': html += area('Value · JSON or text', 'value', show(a.value), 'smart', 6); break;
+      case 'fail': html += field('Error code', 'code', a.code || '', 'text', 'pattern="[A-Za-z][A-Za-z0-9_]{0,63}"'); break;
+    }
+    const refs = references(a);
+    html += `<div class="fd-refs"><span>Insert a value into the focused field</span><div>${refs.map(r => `<button type="button" class="fd-ref" data-ref="${esc(r)}">${esc(r)}</button>`).join('')}</div></div>`;
+    panel.innerHTML = html;
+    if (!canEdit()) for (const c of panel.querySelectorAll('input,select,textarea,button')) c.disabled = true;
+    lastField = null;
+  }
+
+  function setProp(a, path, value) {
+    const keys = path.split('.'); let target = a;
+    for (const k of keys.slice(0, -1)) target = target[k] ??= {};
+    const last = keys.at(-1);
+    if (value === undefined || value === '' && ['cc', 'body', 'html'].includes(last)) delete target[last]; else target[last] = value;
+  }
+  function readField(el) {
+    switch (el.dataset.kind) {
+      case 'bool': return el.checked;
+      case 'number': return el.value === '' ? undefined : Number(el.value);
+      case 'list': { const items = el.value.split(',').map(x => x.trim()).filter(Boolean); return items.length ? items : (el.dataset.prop === 'to' ? [] : undefined); }
+      case 'smart': return smart(el.value);
+      default: return el.value;
+    }
+  }
+  function readKeyValues(box) {
+    const obj = {};
+    for (const row of box.querySelectorAll('.fd-kv-row')) { const k = row.querySelector('[data-k]').value.trim(); if (k) obj[k] = smart(row.querySelector('[data-v]').value); }
+    setProp(selected, box.dataset.kv, Object.keys(obj).length ? obj : undefined);
+  }
+  $('fd-props').addEventListener('focusin', e => { if (e.target.matches('input:not([type=checkbox]),textarea')) lastField = e.target; });
+  $('fd-props').addEventListener('input', e => {
+    if (!selected || !canEdit()) return;
+    const box = e.target.closest('[data-kv]');
+    if (box) { readKeyValues(box); changed(); return; }
+    const el = e.target.closest('[data-prop]'); if (!el) return;
+    if (el.dataset.prop === 'name') {
+      const clash = [...walk(model.actions)].some(x => x.action !== selected && x.action.name === el.value);
+      const error = !namePattern.test(el.value) ? 'Use a letter followed by letters, digits or _ (max 64).' : clash ? 'Another step already uses this name.' : '';
+      $('fd-name-error').hidden = !error; $('fd-name-error').textContent = error;
+      if (error) return;
+      if (el.value !== selected.name) renameReferences(selected.name, el.value);
+    }
+    if (el.dataset.prop === 'commandText' && el.value.includes('{{')) { status('SQL text is static: put values in Parameters and reference them as @name.', true); }
+    setProp(selected, el.dataset.prop, readField(el));
+    changed();
+  });
+  // Selects and checkboxes can change which fields apply (method → body, op → right), so they re-render the panel.
+  $('fd-props').addEventListener('change', e => {
+    if (e.target.matches('select,[type=checkbox]') && selected && canEdit()) { setProp(selected, e.target.dataset.prop, readField(e.target)); changed(); renderProps(); }
+  });
+  $('fd-props').addEventListener('click', e => {
+    if (!selected || !canEdit()) return;
+    if (e.target.closest('[data-kv-add]')) { e.target.closest('[data-kv]').querySelector('.fd-kv-rows').insertAdjacentHTML('beforeend', kvRow('', '')); return; }
+    const remove = e.target.closest('[data-kv-remove]');
+    if (remove) { const box = remove.closest('[data-kv]'); remove.parentElement.remove(); readKeyValues(box); changed(); return; }
+    const ref = e.target.closest('[data-ref]'); if (!ref) return;
+    const target = lastField ?? $('fd-props').querySelector('[data-prop]:not([data-prop="name"]):not(select):not([type=checkbox]), [data-v]');
+    if (!target) return;
+    const text = `{{${ref.dataset.ref}}}`, start = target.selectionStart ?? target.value.length, end = target.selectionEnd ?? start;
+    target.value = target.value.slice(0, start) + text + target.value.slice(end);
+    target.focus(); target.setSelectionRange(start + text.length, start + text.length);
+    target.dispatchEvent(new Event('input', {bubbles: true}));
+  });
+
+  // ---- Editing operations ----------------------------------------------------------------------------------------
+  function choose(a) { selected = a; renderCanvas(); renderProps(); }
+  function insert(list, index, source) {
+    if (!canEdit()) return;
+    let a;
+    if (source.kind === 'new') {
+      if (count() >= maxActions) { status(`A flow can have at most ${maxActions} steps.`, true); return; }
+      a = {name: uniqueName(source.type), type: source.type, ...types[source.type].create()};
+    } else {
+      a = cardIndex.get(source.id); if (!a) return;
+      if (contains(a, list)) { status('A step cannot be moved inside itself.', true); return; }
+    }
+    const depth = depthOf.get(list) ?? 1;
+    if (depth + nesting(a) > maxDepth) { status(`Steps can be nested at most ${maxDepth} levels deep.`, true); return; }
+    if (source.kind === 'move') {
+      const from = find(a).list, i = from.indexOf(a);
+      from.splice(i, 1); if (from === list && i < index) index--;
+    }
+    list.splice(index, 0, a);
+    choose(a); changed();
+  }
+  function addFromPalette(type) {
+    let list = model.actions, index = list.length;
+    if (selected && find(selected)) {
+      if (selected.type === 'foreach' || selected.type === 'condition') { list = selected.actions ??= []; index = list.length; }
+      else { const where = find(selected); list = where.list; index = list.indexOf(selected) + 1; }
+    }
+    if (!depthOf.has(list)) renderCanvas();
+    insert(list, index, {kind: 'new', type});
+  }
+
+  $('fd-palette').insertAdjacentHTML('beforeend', Object.entries(types).map(([type, t]) =>
+    `<button type="button" class="fd-tile fd-t-${type}" draggable="true" data-type="${type}" title="${esc(t.hint)}"><span class="fd-icon">${t.icon}</span><span><strong>${esc(t.label)}</strong><small>${esc(t.hint)}</small></span></button>`).join(''));
+  $('fd-palette').addEventListener('dragstart', e => {
+    const tile = e.target.closest('[data-type]'); if (!tile || !canEdit()) { e.preventDefault(); return; }
+    dragging = {kind: 'new', type: tile.dataset.type};
+    e.dataTransfer.setData('text/plain', tile.dataset.type); e.dataTransfer.effectAllowed = 'copy';
+    document.body.classList.add('fd-dragging');
+  });
+  $('fd-palette').addEventListener('click', e => { const tile = e.target.closest('[data-type]'); if (tile) addFromPalette(tile.dataset.type); });
+
+  const canvas = $('fd-canvas');
+  canvas.addEventListener('dragstart', e => {
+    const c = e.target.closest('[data-card]'); if (!c || !canEdit()) { e.preventDefault(); return; }
+    dragging = {kind: 'move', id: c.dataset.card};
+    e.dataTransfer.setData('text/plain', c.dataset.card); e.dataTransfer.effectAllowed = 'move';
+    // Let the browser capture the drag image before the slots grow.
+    setTimeout(() => document.body.classList.add('fd-dragging'));
+  });
+  const endDrag = () => { dragging = null; document.body.classList.remove('fd-dragging'); for (const s of canvas.querySelectorAll('.fd-slot.over')) s.classList.remove('over'); };
+  document.addEventListener('dragend', endDrag);
+  canvas.addEventListener('dragover', e => {
+    const s = e.target.closest('.fd-slot'); if (!s || !dragging) return;
+    e.preventDefault(); e.dataTransfer.dropEffect = dragging.kind === 'new' ? 'copy' : 'move';
+    for (const o of canvas.querySelectorAll('.fd-slot.over')) if (o !== s) o.classList.remove('over');
+    s.classList.add('over');
+  });
+  canvas.addEventListener('dragleave', e => { const s = e.target.closest('.fd-slot'); if (s && !s.contains(e.relatedTarget)) s.classList.remove('over'); });
+  canvas.addEventListener('drop', e => {
+    const s = e.target.closest('.fd-slot'); if (!s || !dragging) return;
+    e.preventDefault();
+    const source = dragging; endDrag();
+    insert(lists[Number(s.dataset.list)], Number(s.dataset.index), source);
+  });
+  canvas.addEventListener('click', e => {
+    const c = e.target.closest('[data-card]'); if (!c) return;
+    const a = cardIndex.get(c.dataset.card), tool = e.target.closest('[data-fd]');
+    if (!tool) { choose(a); return; }
+    if (!canEdit()) return;
+    const where = find(a), i = where.list.indexOf(a);
+    if (tool.dataset.fd === 'remove') {
+      const nested = [...walk(children(a).flat())].length;
+      if (nested && !confirm(`Delete ${a.name} and the ${nested} step(s) inside it?`)) return;
+      where.list.splice(i, 1); if (selected && !find(selected)) selected = null;
+    } else {
+      const j = tool.dataset.fd === 'up' ? i - 1 : i + 1;
+      if (j < 0 || j >= where.list.length) return;
+      [where.list[i], where.list[j]] = [where.list[j], where.list[i]];
+    }
+    changed(); renderProps();
+  });
+  canvas.addEventListener('keydown', e => {
+    const c = e.target.closest('[data-card]'); if (!c || e.target !== c) return;
+    if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); choose(cardIndex.get(c.dataset.card)); }
+    if ((e.key === 'Delete' || e.key === 'Backspace') && canEdit()) { e.preventDefault(); c.querySelector('[data-fd="remove"]')?.click(); }
+  });
+
+  // ---- Designer / JSON modes -------------------------------------------------------------------------------------
+  function load(definition) {
+    if (!definition || !Array.isArray(definition.actions)) throw Error('Definition needs an "actions" array.');
+    model = structuredClone(definition); selected = null;
+    renderCanvas(); renderProps();
+    $('flow-definition').value = JSON.stringify(exportDefinition(), null, 2);
+  }
+  function parseJson() { try { return JSON.parse($('flow-definition').value); } catch (e) { throw Error('Definition is not valid JSON: ' + e.message); } }
+  function setMode(next) {
+    if (next === mode) return;
+    if (next === 'designer') { try { load(parseJson()); } catch (e) { status(e.message, true); return; } }
+    else $('flow-definition').value = JSON.stringify(exportDefinition(), null, 2);
+    mode = next;
+    $('flow-designer').hidden = mode !== 'designer'; $('flow-json').hidden = mode !== 'json';
+    for (const [id, m] of [['flow-mode-designer', 'designer'], ['flow-mode-json', 'json']]) {
+      $(id).classList.toggle('active', m === mode); $(id).setAttribute('aria-selected', String(m === mode));
+    }
+  }
+  $('flow-mode-designer').onclick = () => setMode('designer');
+  $('flow-mode-json').onclick = () => setMode('json');
+  const definition = () => mode === 'json' ? parseJson() : exportDefinition();
+
   $('flow-template').innerHTML = Object.entries(templates).map(([k, t]) => `<option value="${esc(k)}">${esc(t.title)}</option>`).join('');
-  const loadTemplate = () => { $('flow-definition').value = JSON.stringify(templates[$('flow-template').value].definition, null, 2); };
-  loadTemplate();
-  $('flow-template').onchange = loadTemplate;
-  const definition = () => { try { return JSON.parse($('flow-definition').value); } catch (e) { throw Error('Definition is not valid JSON: ' + e.message); } };
+  $('flow-template').onchange = () => {
+    if (count() && !confirm('Replace the current steps with the template?')) return;
+    try { load(templates[$('flow-template').value].definition); } catch (e) { status(e.message, true); }
+  };
+  load(templates['orders-sync'].definition);
+
+  // ---- Registration, runs and list ------------------------------------------------------------------------------
   const input = () => { try { return JSON.parse($('flow-input').value || '{}'); } catch (e) { throw Error('Input is not valid JSON: ' + e.message); } };
-  const selected = () => { if (!selectedFlow) throw Error('Select a flow version first.'); return selectedFlow; };
+  const selectedVersion = () => { if (!selectedFlow) throw Error('Select a flow version first.'); return selectedFlow; };
 
   async function refreshFlows() {
-    const [flows, connections] = await Promise.all([api(`/flows?page=${flowPage}`), api('/flows/connections')]);
+    const [flows, available] = await Promise.all([api(`/flows?page=${flowPage}`), api('/flows/connections')]);
+    connections = available;
     $('flow-connections').innerHTML = connections.length
       ? connections.map(c => `<span class="tag">${esc(c.kind)} · ${esc(c.name)}${c.ready ? '' : ' · incomplete settings'}</span>`).join(' ')
       : 'No connections configured. Add Flows:Http, Flows:Smtp or Operations:Connections entries in configuration.';
     $('flow-rows').innerHTML = flows.length ? flows.map(f => `<tr><td><strong>${esc(f.name)}</strong></td><td>v${f.version}</td>
       <td><span class="badge ${f.enabled ? 'succeeded' : 'cancelled'}">${f.enabled ? 'Enabled' : 'Disabled'}</span><small>sha256:${esc(f.definitionHash.slice(0, 12))}</small></td>
       <td><button class="text" data-flow-action="select" data-name="${esc(f.name)}" data-version="${f.version}">Select</button>
-      <button class="text" data-flow-action="view" data-name="${esc(f.name)}" data-version="${f.version}">View</button>
+      <button class="text" data-flow-action="view" data-name="${esc(f.name)}" data-version="${f.version}">Open in designer</button>
       <button class="text" data-flow-action="${f.enabled ? 'disable' : 'enable'}" data-name="${esc(f.name)}" data-version="${f.version}">${f.enabled ? 'Disable' : 'Enable'}</button></td></tr>`).join('')
-      : '<tr><td colspan="4" class="empty">No flows yet. Pick a template, adjust it and register version 1.</td></tr>';
+      : '<tr><td colspan="4" class="empty">No flows yet. Design one above and register version 1.</td></tr>';
     $('flows-page').textContent = `Page ${flowPage + 1}`; $('flows-prev').disabled = flowPage === 0; $('flows-next').disabled = flows.length < 50;
     flowPermissions();
   }
   function flowPermissions() {
     if (!sessionRoles) return;
     const admin = sessionRoles.includes('Admin'), operator = sessionRoles.includes('Operator');
-    for (const id of ['flow-register', 'flow-name', 'flow-version']) $(id).disabled = !admin;
+    for (const id of ['flow-register', 'flow-name', 'flow-version', 'flow-template']) $(id).disabled = !admin;
+    $('flow-definition').readOnly = !admin;
     for (const b of document.querySelectorAll('[data-flow-action="enable"],[data-flow-action="disable"]')) b.disabled = !admin;
     for (const id of ['flow-run', 'flow-schedule']) $(id).disabled = !operator || !selectedFlow;
+    renderCanvas(); renderProps();
   }
 
   $('flow-validate').onclick = () => act(async () => {
@@ -75,12 +447,13 @@
     else if (b.dataset.flowAction === 'view') act(async () => {
       const f = await api(path);
       $('flow-name').value = f.name; $('flow-version').value = f.version + 1;
-      $('flow-definition').value = JSON.stringify(f.definition, null, 2);
+      load(f.definition); if (mode === 'json') $('flow-definition').value = JSON.stringify(f.definition, null, 2);
       $('flow-diagnostics').textContent = `Loaded ${f.name} v${f.version}. Versions are immutable: edit and register v${f.version + 1}.`;
-    }, 'Flow loaded into the editor.');
+      $('flows').scrollIntoView({behavior: 'smooth'});
+    }, 'Flow loaded into the designer.');
     else act(async () => { await api(path + '/enabled', 'POST', {enabled: b.dataset.flowAction === 'enable'}); await refreshFlows(); }, 'Flow updated.');
   };
-  const payload = () => { const f = selected(); return {flow: f.name, version: f.version, input: input()}; };
+  const payload = () => { const f = selectedVersion(); return {flow: f.name, version: f.version, input: input()}; };
   $('flow-run').onclick = () => act(() => api('/jobs', 'POST', {type: 'runner.flow', payload: payload(), maxAttempts: Number($('flow-attempts').value)}),
     'Flow run queued. Follow it under Job activity.');
   $('flow-schedule').onclick = () => act(() => api('/schedules', 'POST', {type: 'runner.flow', payload: payload(),
