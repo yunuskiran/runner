@@ -2,7 +2,7 @@
 import contextlib,datetime,json,os,pathlib,secrets,socket,subprocess,tempfile,time,urllib.error,urllib.request
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 DOTNET=os.environ.get('DOTNET_COMMAND','dotnet')
-HOST=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',ROOT/'src/Runner.Host/bin/Release/net10.0/Runner.Host.dll')).resolve()
+HOST=pathlib.Path(os.environ.get('SMOKE_HOST_DLL',ROOT/'src/Runner.Host/bin/Release/net11.0/Runner.Host.dll')).resolve()
 CWD=HOST.parent if 'SMOKE_HOST_DLL' in os.environ else ROOT/'src/Runner.Host'
 def port():
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));return sock.getsockname()[1]

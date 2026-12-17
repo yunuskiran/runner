@@ -99,12 +99,12 @@ jobs:
           SMOKE_POSTGRES: Host=localhost;Database=runner_load_pg;Username=postgres;Password=ci-test-only
       - run: dotnet restore tools/Runner.Recovery --locked-mode
       - run: dotnet build tools/Runner.Recovery -c Release --no-restore
-      - run: dotnet tools/Runner.Recovery/bin/Release/net10.0/Runner.Recovery.dll
+      - run: dotnet tools/Runner.Recovery/bin/Release/net11.0/Runner.Recovery.dll
         env:
           RECOVERY_PROVIDER: Postgres
           RECOVERY_CONNECTION: Host=localhost;Username=postgres;Password=ci-test-only
           RECOVERY_CONTAINER: ${{ job.services.postgres.id }}
-      - run: dotnet tools/Runner.Recovery/bin/Release/net10.0/Runner.Recovery.dll
+      - run: dotnet tools/Runner.Recovery/bin/Release/net11.0/Runner.Recovery.dll
         env:
           RECOVERY_PROVIDER: Mssql
           RECOVERY_CONNECTION: Server=localhost,1433;User ID=sa;Password=Runner-Test-Only42!;Encrypt=False

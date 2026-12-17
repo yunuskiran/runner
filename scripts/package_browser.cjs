@@ -5,7 +5,7 @@ const fs=require('node:fs');const path=require('node:path');const os=require('no
  const root=path.resolve(__dirname,'..');const base=process.env.RUNNER_SCREENSHOT_URL||'http://127.0.0.1:5094';
  const key=fs.readFileSync(process.env.RUNNER_KEY_FILE||path.join(root,'src/Runner.Host/data/operator.key'),'utf8').trim();
  const folder=fs.mkdtempSync(path.join(os.tmpdir(),'runner-plugin-any-folder-'));
- const fixture=path.join(root,'src/Runner.SamplePlugin/bin/Release/net10.0');
+ const fixture=path.join(root,'src/Runner.SamplePlugin/bin/Release/net11.0');
  for(const file of fs.readdirSync(fixture))if(file.startsWith('Runner.SamplePlugin.'))fs.copyFileSync(path.join(fixture,file),path.join(folder,file));
  fs.writeFileSync(path.join(folder,'large-resource.txt'),'plugin asset\n'.repeat(20000));
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'/usr/bin/chromium',headless:true,args:['--no-sandbox']});
