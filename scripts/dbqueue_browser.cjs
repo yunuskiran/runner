@@ -29,8 +29,11 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#fd-props [data-prop=reason]').fill('rejected');
   await page.locator('#flow-name').fill('queue.drain');await page.locator('#flow-version').fill('1');
   await page.locator('#flow-register').click();
-  await page.waitForFunction(()=>/registered|failed|error|must|unknown|not enabled/i.test(document.getElementById('status').textContent+document.getElementById('flow-diagnostics').textContent));
-  const registered=await page.locator('#status').textContent();if(!/registered/i.test(registered))throw Error('Registration failed: '+registered);
+  // Wait for the register request's own outcome in #status (the diagnostics panel can hold live validation text meanwhile).
+  await page.waitForFunction(()=>/registered|failed|error|forbidden|conflict/i.test(document.getElementById('status').textContent),null,{timeout:30000})
+    .catch(()=>{});
+  const registered=await page.locator('#status').textContent();
+  if(!/registered/i.test(registered))throw Error('Registration failed: '+registered+' | '+await page.locator('#flow-diagnostics').textContent());
   const raw=await page.evaluate(async()=>{const r=await fetch('/api/flows/queue.drain/1',{headers:{'X-Runner-Request':'1'}});return r.status+' '+await r.text();});if(!raw.startsWith('200 '))throw Error('Stored flow not readable: '+raw.slice(0,200));const stored=JSON.parse(raw.slice(4)).definition.actions;
   const [receive,loop]=stored,dl=loop.actions[0];
   const want=(ok,m)=>{if(!ok)throw Error(m+': '+JSON.stringify(stored));};
