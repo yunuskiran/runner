@@ -99,9 +99,11 @@ public sealed class RunnerSecurity
         if (context.User.Identity?.IsAuthenticated != true) { context.Response.StatusCode = 401; return; }
         var path = context.Request.Path.Value ?? "";
         var write = context.Request.Method is not ("GET" or "HEAD");
-        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && new[] { "/api/packages", "/api/functions", "/api/nodes" }
-            .Any(x => path.StartsWith(x, StringComparison.Ordinal))) ? "Admin" : write && path != "/api/logout" ? "Operator" : "Viewer";
-        var allowed = path == "/api/logout" || context.User.IsInRole(role);
+        // Routing matches literal segments case-insensitively, so role prefixes must too (POST /api/Functions is Admin-only).
+        bool Under(string prefix) => context.Request.Path.StartsWithSegments(prefix, StringComparison.OrdinalIgnoreCase);
+        var logout = context.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase);
+        var role = Under("/api/audit") || (write && new[] { "/api/packages", "/api/functions", "/api/nodes" }.Any(Under)) ? "Admin" : write && !logout ? "Operator" : "Viewer";
+        var allowed = logout || context.User.IsInRole(role);
         if (!write && allowed) { await next(context); return; }
         var factory = context.RequestServices.GetRequiredService<IDbContextFactory<RunnerDb>>();
         await using var db = await factory.CreateDbContextAsync(context.RequestAborted);
