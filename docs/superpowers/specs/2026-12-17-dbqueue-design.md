@@ -22,6 +22,12 @@ başarısız/yeniden denenen job'lar mesaj sızdırmaz veya çoğaltmaz.
   - **Queue (pull):** plugin `ReceiveAsync` ile peek-lock alır. Aboneliği olmaz.
   - **Topic (push):** abonelikleri olur; her mesaj her aboneliğe bir job olarak teslim edilir
     (hedef: plugin job tipi veya sabitlenmiş flow sürümü). Topic'te `ReceiveAsync` reddedilir.
+- **Sessions / FIFO:** `RequiresSession` açık kuyruk/topic'te her mesajın `SessionId`'si olur; aynı session'ın mesajları
+  gönderim sırasıyla ve tek tüketiciye sırayla işlenir. Session durumu (`GetState/SetState`) saklanabilir.
+- **Flow bileşeni** `dbqueue` yalnız gönderim değil, `receive` / `deadletter` işlemleri de yapar (aşağıda).
+- **Runner içinde tam-bir-kez:** Runner DB'si içinde kalan geçişler (gönderim → yayın, mesaj → abonelik job'u,
+  alma → uzlaşma) job tamamlanmasıyla aynı transaction'da ve tekrar önleme anahtarlarıyla yapılır: her mesaj her abonelik
+  için tam bir job üretir, başarılı bir job'un uzlaşması tam bir kez uygulanır.
 - Dashboard: kuyruk listesi/oluşturma/ayarlar, abonelikler, mesaj sayıları (aktif, kilitli, zamanlanmış, dead-letter),
   dead-letter mesajlarını görme, yeniden kuyruğa alma, silme.
 - PostgreSQL, SQL Server, SQLite; şema sürümü 11, tekrar çalıştırılabilir `--upgrade-platform`.
@@ -29,9 +35,11 @@ başarısız/yeniden denenen job'lar mesaj sızdırmaz veya çoğaltmaz.
 ## Hedef dışı
 
 - Runner dışındaki uygulamaların gönderip alması (HTTP istemcisi, API anahtarları) — kullanıcı "sadece Runner içi" dedi.
-- Sessions / FIFO grup sıralaması, transaction'lı çoklu kuyruk gönderimi, AMQP uyumluluğu.
-- Flow içinde `receive` adımı (v1'de flow'lar abonelikle tetiklenir; ileride eklenebilir).
-- Dış sistemlere tam-bir-kez teslim sözü. Teslim **en az bir kez**dir.
+- AMQP / Service Bus SDK protokol uyumluluğu.
+- Dış sistemlerdeki yan etkiler için tam-bir-kez sözü: AGENTS.md bunu yasaklar ve teknik olarak verilemez
+  (bkz. "Runner içinde tam-bir-kez"). Tüketicinin dış çağrıları en az bir kez olur; `MessageId` alıcı tarafında tekrar önleme anahtarıdır.
+
+Kullanıcı ilk taslaktaki diğer kapsam dışı maddeleri (sessions/FIFO, flow `receive`, tam-bir-kez) kapsama aldı.
 
 ## Anti-hedefler (çalışsa bile başarısızlık sayılır)
 
@@ -65,11 +73,11 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
 
 ### Tablolar (şema 11)
 
-- `DbQueues`: `Name` (PK, `^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$`), `Kind` (`queue` | `topic`), `Enabled`, `LockSeconds` (varsayılan 60),
+- `DbQueues`: `Name` (PK, `^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$`), `Kind` (`queue` | `topic`), `RequiresSession`, `Enabled`, `LockSeconds` (varsayılan 60),
   `MaxDeliveryCount` (10), `DefaultTtlSeconds` (null = sınırsız), `DuplicateWindowSeconds` (600), `CreatedUtc`.
 - `DbQueueSubscriptions`: `Id`, `QueueName`, `Name`, `TargetKind` (`job` | `flow`), `JobType`/`PackageId`,
   `FlowName`/`FlowVersion`, `Enabled`, `MaxAttempts`. (`QueueName`,`Name`) unique.
-- `DbQueueMessages`: `Id` (Guid), `QueueName`, `SubscriptionId` (topic'te: aboneliğin kopyası; null = queue mesajı
+- `DbQueueMessages`: `Id` (Guid), `SequenceNumber` (bigint, artan; FIFO sırası), `SessionId` (≤128, session'lı kuyrukta zorunlu), `QueueName`, `SubscriptionId` (topic'te: aboneliğin kopyası; null = queue mesajı
   ya da henüz abonelere dağıtılmamış topic mesajı),
   `MessageId` (≤128, tekrar önleme), `CorrelationId`, `Body` (JSON/metin, ≤256 KiB), `PropertiesJson` (≤16 KiB),
   `State` (`Staged` | `Ready` | `Locked` | `DeadLetter`), `EnqueuedUtc`, `VisibleUtc`, `ExpiresUtc`,
@@ -77,6 +85,9 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
   `SourceJobId`, `SourceLeaseToken` (outbox: hangi denemenin yazdığı).
   - İndeks: (`QueueName`, `SubscriptionId`, `State`, `VisibleUtc`) alma/dağıtım yolu için.
   - `SettledByLeaseToken`: pull'da `Complete`/`DeadLetter` çağrısı ertelenmiş uzlaşma için (aşağıda).
+- `DbQueueSessions`: (`QueueName`, `SubscriptionId` ['' = queue], `SessionId`) PK, `LockToken`, `LockedUntilUtc`,
+  `LockOwnerJobId`, `InFlightJobId` (topic: sıradaki mesajın job'u bitene kadar), `StateJson` (≤64 KiB), `UpdatedUtc`.
+  Kilit satırı session başına tek tüketiciyi zorlar; kilitler süreç içi değil DB satır kilidi + token ile korunur.
 - `DbQueueDuplicates`: (`QueueName`, `MessageId`) PK, `ExpiresUtc`. Mesaj `Ready` olurken aynı transaction'da eklenir;
   satır varsa mesaj atılır. Mesajlar silinse bile pencere boyunca tekrar önleme çalışır; bakım süresi dolanları siler.
   - Tamamlanan mesaj **silinir** (Service Bus gibi); sayaçlar dashboard'da canlı sorgudan gelir.
@@ -101,6 +112,9 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
   2. **Teslim:** **etkin** aboneliğin kopyası için bir job eklenir
      (payload: `{queue, subscription, messageId, correlationId, properties, body}`;
      `IdempotencyKey = dbqueue:{subscriptionId}:{messageId}`) ve kopya silinir — tek transaction.
+     Session'lı topic'te bir aboneliğin bir session'ı için aynı anda **tek** job olur: `DbQueueSessions.InFlightJobId` dolu iken
+     o session'ın sonraki kopyası (en küçük `SequenceNumber`) teslim edilmez; job son durumuna (başarı ya da dead-letter) geçince
+     tamamlama katılımcısı aynı transaction'da alanı boşaltır. Yeniden denemeler sırayı bozmaz.
      Devre dışı aboneliğin kopyaları bekler (Service Bus'ta devre dışı aboneliğe benzer); abonelik silinince kopyaları da silinir.
 - Teslimden sonra yeniden deneme, dead-letter ve alarm job'un mevcut mekanizmasıyla olur (abonelikteki `MaxAttempts`).
   Topic ekranı, abonelik job'larını `IdempotencyKey` öneki (`dbqueue:{subscriptionId}:`) ile listeler: dead-letter'a düşenler
@@ -120,6 +134,10 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
   (`SettledByLeaseToken`) ama mesaj, job **başarıyla** tamamlanınca aynı transaction'da silinir/dead-letter olur.
   Job başarısız olur, iptal edilir ya da lease'i düşerse o job'un kilitleri ve kayıtlı uzlaşmaları bırakılır ve mesaj tekrar `Ready` olur.
   Böylece "complete deyip sonra çöken job" mesaj kaybetmez. `Abandon` hemen uygulanır.
+- **Session'lı kuyruk:** `AcceptSessionAsync(queue, sessionId?|next, ct)` session'ı kilitler (boşta en eski mesajı olan
+  session ya da adı verilen); dönen `IDbQueueSession` yalnız o session'ın mesajlarını `SequenceNumber` sırasıyla verir,
+  `GetStateAsync/SetStateAsync` ve `RenewLockAsync` sunar. Kilit job'a bağlıdır; job bitince bırakılır. `SetState` da
+  uzlaşma gibi job başarısında kalıcı olur.
 - `RenewLock` hem `LockToken` + `LockedUntilUtc > now` hem çağıran job'un lease'i ile fenced. Kilit süresi dolan mesajlar
   alma/bakım sırasında tekrar `Ready` olur.
 
@@ -134,10 +152,16 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
 
 ### Flow bileşeni
 
-- Yeni eylem tipi `dbqueue`: `queue` (zorunlu), `body` (şablon), `messageId`, `correlationId`, `properties`,
-  `delaySeconds`. Gönderim outbox'tır: flow job'u başarıyla biterse yayınlanır. Checkpoint gerekmez
-  (aynı deneme içinde tekrar `MessageId` ile önlenir; yeniden denemede staged satırlar zaten atılmıştır).
-- Tasarımcıda paletin "DbQueue" kartı, form alanları ve kuyruk seçimi (`/api/queues` listesinden).
+- Yeni eylem tipi `dbqueue`, `operation` alanıyla:
+  - `send`: `queue` (zorunlu), `body` (şablon), `messageId`, `correlationId`, `sessionId`, `properties`, `delaySeconds`.
+    Outbox'tır: flow job'u başarıyla biterse yayınlanır.
+  - `receive`: `queue`, `maxMessages` (1–100), `sessionId` (session'lı kuyrukta; boşsa sıradaki session), `maxWaitSeconds` (≤ 20).
+    Çıktı `actions.<ad>.messages` dizisi (`body`, `messageId`, `lockToken`, `properties`, `deliveryCount`); `foreach` ile gezilir.
+    Alınan mesajlar flow başarıyla bitince **otomatik complete** edilir; flow başarısız olursa bırakılır ve tekrar gelir.
+  - `deadletter`: `queue`, `lockToken` (şablon, ör. `{{item.lockToken}}`), `reason` — o mesaj complete yerine dead-letter olur.
+  Checkpoint gerekmez: `receive` yeniden denemede tekrar çalışır (önceki denemenin kilitleri bırakılmıştır).
+- Tasarımcıda paletin "DbQueue" kartı; işlem seçimine göre form alanları, kuyruk seçimi (`/api/queues` listesinden) ve
+  `receive` çıktısının referans önerilerine (`foreach` için) eklenmesi.
 - DbQueue modülü kapalıysa eylem doğrulamada reddedilir.
 
 ### API ve dashboard
@@ -156,6 +180,8 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
 
 ### Testler
 
+- Session: aynı session'ın sırası (pull ve topic), iki tüketicinin aynı session'ı alamaması, session durumunun yalnız
+  başarıda kalıcı olması, kilit süresi dolunca devralma; flow `receive` + `foreach` + otomatik complete ve başarısızlıkta tekrar teslim.
 - Birim + üç sağlayıcı: outbox (başarı yayınlar, hata yayınlamaz, yeniden deneme çoğaltmaz, kayıp lease yazamaz),
   relay atomikliği (iki node aynı mesajı iki kez dağıtmaz), pull kilit/complete/abandon/dead-letter/TTL/zamanlanmış,
   tekrar önleme penceresi, upgrade tekrar çalıştırılabilirliği ve koruma, process-mode IPC, flow `dbqueue` eylemi,
