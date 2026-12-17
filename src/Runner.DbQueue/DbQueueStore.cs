@@ -96,10 +96,13 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
     {
         if (queue.DuplicateWindowSeconds > 0)
         {
-            var seen = await db.Set<DbQueueDuplicate>().SingleOrDefaultAsync(x => x.QueueName == row.QueueName && x.MessageId == row.MessageId, ct);
-            if (seen is not null && seen.ExpiresUtc > now) return false;
-            if (seen is null) db.Add(new DbQueueDuplicate { QueueName = row.QueueName, MessageId = row.MessageId, ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds) });
-            else seen.ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds);
+            // Claim the MessageId without a conflict error: a concurrent publisher's record makes this one a duplicate
+            // instead of failing (and rolling back) the whole completion transaction.
+            var until = DateTime.SpecifyKind(now.AddSeconds(queue.DuplicateWindowSeconds), DateTimeKind.Utc);
+            if (await InsertDuplicateAsync(db, row.QueueName, row.MessageId, until, ct) == 0 &&
+                await db.Set<DbQueueDuplicate>().Where(x => x.QueueName == row.QueueName && x.MessageId == row.MessageId && x.ExpiresUtc <= now)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.ExpiresUtc, until), ct) == 0)
+                return false;
         }
         row.State = DbQueueStates.Ready;
         row.EnqueuedUtc = now;
@@ -108,6 +111,15 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         row.ExpiresUtc = ttl is { } seconds ? now.AddSeconds(seconds) : null;
         row.SourceLeaseToken = null;
         return true;
+    }
+
+    private static Task<int> InsertDuplicateAsync(RunnerDb db, string queue, string messageId, DateTime until, CancellationToken ct)
+    {
+        if (db.Database.IsNpgsql())
+            return db.Database.ExecuteSqlAsync($"INSERT INTO \"DbQueueDuplicates\" (\"QueueName\", \"MessageId\", \"ExpiresUtc\") VALUES ({queue}, {messageId}, {until}) ON CONFLICT DO NOTHING", ct);
+        if (db.Database.IsSqlServer())
+            return db.Database.ExecuteSqlAsync($"INSERT INTO [dbo].[DbQueueDuplicates] ([QueueName], [MessageId], [ExpiresUtc]) SELECT {queue}, {messageId}, {until} WHERE NOT EXISTS (SELECT 1 FROM [dbo].[DbQueueDuplicates] WITH (UPDLOCK, HOLDLOCK) WHERE [QueueName] = {queue} AND [MessageId] = {messageId})", ct);
+        return db.Database.ExecuteSqlAsync($"INSERT OR IGNORE INTO \"DbQueueDuplicates\" (\"QueueName\", \"MessageId\", \"ExpiresUtc\") VALUES ({queue}, {messageId}, {until})", ct);
     }
 
     /// <summary>

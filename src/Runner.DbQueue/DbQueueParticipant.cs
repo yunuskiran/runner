@@ -10,8 +10,9 @@ public sealed class DbQueueParticipant(DbQueueWork work) : IJobCompletionPartici
     {
         var succeeded = finalState == JobState.Succeeded;
         await DbQueueStore.CompleteSendsAsync(db, job, succeeded, now, ct);
-        await DbQueueReceiver.CompleteLocksAsync(db, job, succeeded, ct);
+        // Session rows before message rows: receive and session takeover lock in the same order.
         await DbQueueSessions.CompleteSessionsAsync(db, job, succeeded, now, ct);
+        await DbQueueReceiver.CompleteLocksAsync(db, job, succeeded, ct);
         if (finalState is JobState.Succeeded or JobState.DeadLetter) await DbQueueRelay.ReleaseInFlightAsync(db, job, ct);
         work.Clear(job.LeaseToken);
         work.Pulse();

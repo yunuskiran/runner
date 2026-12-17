@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
 using Runner.Engine;
@@ -46,7 +47,7 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
         var locked = new List<long>();
         for (var round = 0; round < 3 && locked.Count == 0; round++)
         {
-            var candidates = await CandidatesAsync(db, queue.Name, sessionId, now, max, ct);
+            var candidates = FitResponse(await CandidatesAsync(db, queue.Name, sessionId, now, max, ct));
             if (candidates.Count == 0) break;
             var expired = candidates.Where(x => x.ExpiresUtc <= now).Select(x => x.SequenceNumber).ToList();
             var poison = candidates.Where(x => !(x.ExpiresUtc <= now) && x.DeliveryCount + 1 > queue.MaxDeliveryCount).Select(x => x.SequenceNumber).ToList();
@@ -66,6 +67,26 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
         if (rows.Count > 0) work.Mark(job.LeaseToken!.Value);
         await transaction.CommitAsync(ct);
         return rows.Select(ToReceived).ToList();
+    }
+
+    /// <summary>Room for message bodies and properties in one host-call response, after envelope fields.</summary>
+    internal const int ResponseBudgetBytes = HostOperationRegistry.MaxPayloadBytes - 64 * 1024;
+    private static readonly JsonSerializerOptions Relaxed = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+
+    /// <summary>
+    /// Keeps the leading candidates whose serialized bodies and properties fit one host-call response (always at least one),
+    /// so a large batch is never locked and counted as a delivery when it could not be returned.
+    /// </summary>
+    private static List<DbQueueMessage> FitResponse(List<DbQueueMessage> candidates)
+    {
+        var total = 0;
+        for (var i = 0; i < candidates.Count; i++)
+        {
+            total += Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(candidates[i].Body, Relaxed)) +
+                (candidates[i].PropertiesJson is { } p ? 2 * Encoding.UTF8.GetByteCount(p) : 0) + 1024;
+            if (i > 0 && total > ResponseBudgetBytes) return candidates[..i];
+        }
+        return candidates;
     }
 
     internal static ReceivedMessage ToReceived(DbQueueMessage x) => new(x.MessageId, $"{x.LockToken:N}.{x.SequenceNumber}", x.SequenceNumber, x.Body,

@@ -174,4 +174,50 @@ public sealed partial class StoreTests
         await using var db = factory.CreateDbContext();
         Assert.Empty(await db.Set<DbQueueSessionRow>().ToListAsync());
     }
+
+    [Fact] public async Task Relay_delivers_up_to_the_free_admission_capacity()
+    {
+        await CreateQueue("events", DbQueueKinds.Topic);
+        await Subscribe("events", "a");
+        await PublishMany("events", 150, "m");
+        var relay = new DbQueueRelay(factory, new DbQueueWork(), [], Microsoft.Extensions.Options.Options.Create(new RunnerOptions { MaxPendingJobs = 50 }));
+        await Drain(relay, now);
+        Assert.Equal(50, (await DeliveryJobs()).Count);
+    }
+
+    [Fact] public async Task Disabled_package_channel_holds_copies()
+    {
+        await CreateQueue("events", DbQueueKinds.Topic);
+        await Subscribe("events", "plugin", packageId: "company.echo");
+        await using (var db = factory.CreateDbContext())
+        {
+            db.PluginChannels.Add(new Runner.Engine.Packaging.PluginChannel { PackageId = "company.echo", ActiveVersion = "1.2.0", Enabled = false });
+            await db.SaveChangesAsync();
+        }
+        await Publish("events", "m1"); await Drain(Relay(), now);
+        Assert.Empty(await DeliveryJobs());
+        Assert.Single(await Messages("events"));
+    }
+
+    [Fact] public async Task Requeue_of_a_session_delivery_job_waits_for_its_session()
+    {
+        await CreateQueue("orders", DbQueueKinds.Topic, session: true);
+        await Subscribe("orders", "a");
+        await Publish("orders", "m1", session: "s1"); await Publish("orders", "m2", session: "s1");
+        var work = new DbQueueWork();
+        var jobs = new JobStore(factory, participants: [new DbQueueParticipant(work)]);
+        await Drain(Relay(work), now);
+        await using (var db = factory.CreateDbContext()) await db.Jobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.MaxAttempts, 1));
+        var first = (await jobs.ClaimAsync("w", now, TimeSpan.FromSeconds(30), default))!;
+        Assert.True(await jobs.CompleteAsync(first, now, "boom", default)); // Dead-lettered: the session moves on to m2.
+        await Drain(Relay(work), now);
+        Assert.Equal(["m1", "m2"], (await DeliveredIds()).Order());
+        var admin = Admin();
+        Assert.Equal(409, (await admin.RequeueAsync("orders", first.Id)).Status);
+        var second = (await jobs.ClaimAsync("w", now, TimeSpan.FromSeconds(30), default))!;
+        Assert.True(await jobs.CompleteAsync(second, now, null, default));
+        Assert.Equal(204, (await admin.RequeueAsync("orders", first.Id)).Status);
+        await using var check = factory.CreateDbContext();
+        Assert.Equal(first.Id, (await check.Set<DbQueueSessionRow>().SingleAsync()).InFlightJobId);
+    }
 }

@@ -115,4 +115,22 @@ public sealed partial class StoreTests
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queue.SendAsync(new HostCall(job), Send("orders"), default));
         Assert.Empty(await Messages("orders"));
     }
+
+    [ServerFact] public async Task Concurrent_publishes_of_one_message_id_both_complete()
+    {
+        var (queue, jobs) = QueueHarness();
+        await using (var db = factory.CreateDbContext())
+        {
+            db.Add(new DbQueueEntity { Name = "orders", Kind = DbQueueKinds.Queue, Enabled = true, DuplicateWindowSeconds = 600 });
+            await db.SaveChangesAsync();
+        }
+        for (var round = 0; round < 5; round++)
+        {
+            var producers = new List<Job>();
+            for (var i = 0; i < 4; i++) { await Add(); var job = (await Claim())!; await queue.SendAsync(new HostCall(job), Send("orders", $"dup-{round}"), default); producers.Add(job); }
+            var completed = await Task.WhenAll(producers.Select(job => Task.Run(() => jobs.CompleteAsync(job, now, null, default))));
+            Assert.All(completed, Assert.True);
+        }
+        Assert.Equal(5, (await Messages("orders")).Count(x => x.State == DbQueueStates.Ready));
+    }
 }

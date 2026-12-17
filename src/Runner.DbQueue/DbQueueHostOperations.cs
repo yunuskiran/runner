@@ -8,7 +8,9 @@ namespace Runner.DbQueue;
 /// </summary>
 public static class DbQueueHostOperations
 {
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    // Responses are parsed by JSON readers (never rendered as HTML), so only JSON-required characters are escaped; this keeps
+    // a received body close to its stored size within the host-call payload limit.
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
     public static readonly IReadOnlyList<string> Names = ["dbqueue.send", "dbqueue.receive", "dbqueue.complete", "dbqueue.abandon", "dbqueue.deadletter",
         "dbqueue.renewLock", "dbqueue.acceptSession", "dbqueue.getSessionState", "dbqueue.setSessionState", "dbqueue.renewSessionLock"];
 

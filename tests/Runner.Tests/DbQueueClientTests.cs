@@ -82,4 +82,24 @@ public sealed partial class StoreTests
         Assert.True(await jobs.CompleteAsync(job, now, null, default));
         Assert.Equal("from-child", Assert.Single(await Messages("orders")).Body);
     }
+
+    [Fact] public async Task Receive_returns_only_what_fits_one_host_response()
+    {
+        var (host, jobs) = ClientHarness();
+        await CreateQueue("big");
+        await using (var db = factory.CreateDbContext())
+        {
+            for (var i = 0; i < 10; i++) // 200 KB each; '<' is escaped by the default JSON encoder.
+                db.Add(new QueueMessage { QueueName = "big", MessageId = $"b{i}", Body = new string('<', 200_000), State = DbQueueStates.Ready,
+                    EnqueuedUtc = now.AddSeconds(-1), VisibleUtc = now.AddSeconds(-1) });
+            await db.SaveChangesAsync();
+        }
+        await Add(); var consumer = (await Claim())!;
+        var client = JobContexts.Create(consumer, jobs, host, _ => { }).GetDbQueue();
+        var received = await client.ReceiveAsync("big", 10);
+        Assert.InRange(received.Count, 1, 9);
+        Assert.All(received, m => Assert.Equal(200_000, m.Body.Length));
+        await using var check = factory.CreateDbContext();
+        Assert.All(await check.Set<QueueMessage>().Where(x => x.State == DbQueueStates.Ready).ToListAsync(), m => Assert.Equal(0, m.DeliveryCount));
+    }
 }

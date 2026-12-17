@@ -34,6 +34,8 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         foreach (var message in messages)
         {
             if (message.ExpiresUtc <= now) { expired.Add(message.SequenceNumber); continue; }
+            // SQL Server does not promise IDENTITY order within one batched insert; save per message so copies keep send order.
+            if (db.Database.IsSqlServer()) await db.SaveChangesAsync(ct);
             foreach (var subscription in subscriptions[message.QueueName])
                 db.Add(new DbQueueMessage
                 {
@@ -61,19 +63,22 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await Admission.LockAsync(db, ct);
         var copies = await CopiesAsync(db, now, ct);
-        if (copies.Count == 0 || !await Admission.HasCapacityAsync(db, copies.Count, runner?.Value.MaxPendingJobs ?? 100000, ct)) return 0;
+        // Create as many jobs as fit; expired and rejected copies use no capacity.
+        var free = copies.Count == 0 ? 0 : await Admission.FreeCapacityAsync(db, runner?.Value.MaxPendingJobs ?? 100000, ct);
+        if (free == 0) return 0;
         var subscriptionIds = copies.Select(x => x.SubscriptionId!.Value).Distinct().ToArray();
         var subscriptions = await db.Set<DbQueueSubscription>().AsNoTracking().Where(x => subscriptionIds.Contains(x.Id)).ToDictionaryAsync(x => x.Id, ct);
         var queueNames = copies.Select(x => x.QueueName).Distinct().ToArray();
         var queues = await db.Set<DbQueueEntity>().AsNoTracking().Where(x => queueNames.Contains(x.Name)).ToDictionaryAsync(x => x.Name, ct);
         var packageIds = subscriptions.Values.Where(x => x.PackageId is not null).Select(x => x.PackageId!).Distinct().ToArray();
         var channels = await db.PluginChannels.AsNoTracking().Where(x => packageIds.Contains(x.PackageId)).ToDictionaryAsync(x => x.PackageId, ct);
-        var progressed = 0;
+        var progressed = 0; var created = 0;
         var sessionsTaken = new HashSet<(Guid, string)>();
         foreach (var copy in copies)
         {
             var subscription = subscriptions[copy.SubscriptionId!.Value];
             if (copy.ExpiresUtc <= now) { await DeadLetterCopyAsync(db, copy, "expired", ct); progressed++; continue; }
+            if (created == free) continue; // Full: later copies can still expire or be rejected, but get no job this cycle.
             var target = Target(subscription, copy, channels);
             if (target is null) continue; // Package channel without an active version: hold until one is activated.
             var (type, payload, packageId, version) = target.Value;
@@ -88,9 +93,9 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
             if (queues[copy.QueueName].RequiresSession && copy.SessionId is { } session)
             {
                 if (!sessionsTaken.Add((subscription.Id, session))) continue; // An earlier copy of this session is in this batch.
-                if (!await TakeSessionAsync(db, copy.QueueName, subscription.Id, session, job.Id, now, ct)) continue;
+                if (!await TakeSessionAsync(factory, db, copy.QueueName, subscription.Id, session, job.Id, now, ct)) continue;
             }
-            db.Jobs.Add(job);
+            db.Jobs.Add(job); created++;
             await db.Set<DbQueueMessage>().Where(x => x.SequenceNumber == copy.SequenceNumber).ExecuteDeleteAsync(ct);
             progressed++;
         }
@@ -117,6 +122,15 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         return (subscription.JobType!, delivery.ToJsonString(), null, null);
     }
 
+    /// <summary>The session of a delivery job, read from its payload (job, flow input or package request).</summary>
+    internal static string? DeliverySessionId(Job job)
+    {
+        using var document = JsonDocument.Parse(job.Payload);
+        var root = document.RootElement;
+        var delivery = job.Type == FlowJobType ? root.GetProperty("input") : job.Type == PackageJobHandler.JobType ? root.GetProperty("payload") : root;
+        return delivery.TryGetProperty("sessionId", out var session) && session.ValueKind == JsonValueKind.String ? session.GetString() : null;
+    }
+
     /// <summary>The job payload a subscriber receives (see <c>DbQueueDelivery</c> in the abstractions package).</summary>
     internal static JsonObject Delivery(DbQueueSubscription subscription, DbQueueMessage copy) => new()
     {
@@ -141,7 +155,7 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, DbQueueStates.DeadLetter).SetProperty(x => x.DeadLetterReason, reason), ct);
 
     /// <summary>Claims the session for one in-flight job; a previous job frees it once it is terminal (or gone).</summary>
-    private async Task<bool> TakeSessionAsync(RunnerDb db, string queue, Guid subscription, string session, Guid jobId, DateTime now, CancellationToken ct)
+    internal static async Task<bool> TakeSessionAsync(IDbContextFactory<RunnerDb> factory, RunnerDb db, string queue, Guid subscription, string session, Guid jobId, DateTime now, CancellationToken ct)
     {
         var key = subscription.ToString("N");
         if (!await db.Set<DbQueueSessionRow>().AnyAsync(x => x.QueueName == queue && x.SubscriptionId == key && x.SessionId == session, ct))
@@ -203,7 +217,7 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         var where =
             $" WHERE {C("m", "State")} = {Str(DbQueueStates.Ready)} AND {C("m", "VisibleUtc")} <= {{0}}" +
             $" AND {C("m", "SubscriptionId")} IN (SELECT {C("s", "Id")} FROM {T("DbQueueSubscriptions")} s WHERE {True(C("s", "Enabled"))}" +
-            $" AND ({C("s", "PackageId")} IS NULL OR EXISTS (SELECT 1 FROM {T("PluginChannels")} c WHERE {C("c", "PackageId")} = {C("s", "PackageId")} AND {C("c", "ActiveVersion")} IS NOT NULL)))" +
+            $" AND ({C("s", "PackageId")} IS NULL OR EXISTS (SELECT 1 FROM {T("PluginChannels")} c WHERE {C("c", "PackageId")} = {C("s", "PackageId")} AND {C("c", "ActiveVersion")} IS NOT NULL AND {True(C("c", "Enabled"))})))" +
             $" AND ({C("m", "SessionId")} IS NULL" +
             $" OR NOT EXISTS (SELECT 1 FROM {T("DbQueues")} q WHERE {C("q", "Name")} = {C("m", "QueueName")} AND {True(C("q", "RequiresSession"))})" +
             $" OR (NOT EXISTS (SELECT 1 FROM {T("DbQueueMessages")} p WHERE {C("p", "SubscriptionId")} = {C("m", "SubscriptionId")} AND {C("p", "SessionId")} = {C("m", "SessionId")}" +

@@ -193,7 +193,13 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await Admission.LockAsync(db, ct);
         if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return AdminOutcome.Error(409, "The job queue is full");
-        n = await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).Where(x => x.Id == id && x.State == JobState.DeadLetter)
+        var job = await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.State == JobState.DeadLetter, ct);
+        if (job is null) return AdminOutcome.Error(404, "No dead-lettered message or delivery job with this ID");
+        // A session topic keeps one delivery in flight per session: the retried job must take the session back first.
+        if (await db.Set<DbQueueEntity>().AnyAsync(x => x.Name == name && x.RequiresSession, ct) && DbQueueRelay.DeliverySessionId(job) is { } session &&
+            !await DbQueueRelay.TakeSessionAsync(factory, db, name, Guid.ParseExact(job.IdempotencyKey!.Substring(8, 32), "N"), session, job.Id, now, ct))
+            return AdminOutcome.Error(409, "The session has another delivery in flight; retry after it finishes");
+        n = await db.Jobs.Where(x => x.Id == id && x.State == JobState.DeadLetter)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, JobState.Pending).SetProperty(x => x.Attempts, 0).SetProperty(x => x.AvailableUtc, now)
                 .SetProperty(x => x.FinishedUtc, (DateTime?)null).SetProperty(x => x.CancellationRequested, false)
                 .SetProperty(x => x.ResultJson, (string?)null).SetProperty(x => x.ErrorCode, (string?)null), ct);
