@@ -52,6 +52,9 @@ jobs:
       - run: python3 scripts/smoke.py
       - run: python3 scripts/smoke.py
         env:
+          SMOKE_DBQUEUE: "false"
+      - run: python3 scripts/smoke.py
+        env:
           SMOKE_SCRIPTING: "true"
           SMOKE_OPERATIONS: "true"
           SMOKE_POSTGRES: Host=localhost;Database=runner_smoke;Username=postgres;Password=ci-test-only
@@ -88,6 +91,7 @@ jobs:
       - run: node -e "const fs=require('fs'),path=require('path'),p=require('./scripts/browser-tests/node_modules/playwright');fs.appendFileSync(process.env.GITHUB_ENV,'NODE_PATH='+path.resolve('scripts/browser-tests/node_modules')+'\nCHROMIUM_PATH='+p.chromium.executablePath()+'\n');"
       - run: node scripts/oidc_smoke.cjs
       - run: python3 scripts/platform_browser.py
+      - run: python3 scripts/dbqueue_browser.py
       - run: python3 scripts/fault_smoke.py
         env:
           SMOKE_POSTGRES: Host=localhost;Database=runner_fault_pg;Username=postgres;Password=ci-test-only
