@@ -333,7 +333,6 @@
         "type": "Project",
         "dependencies": {
           "Cronos": "[0.11.1, )",
-          "Microsoft.CodeAnalysis.CSharp.Scripting": "[5.9.0, )",
           "Microsoft.Data.SqlClient": "[7.1.2, )",
           "Microsoft.EntityFrameworkCore.SqlServer": "[11.0.1, )",
           "Microsoft.EntityFrameworkCore.Sqlite": "[11.0.1, )",
@@ -343,6 +342,13 @@
       },
       "Runner.PluginSdk": {
         "type": "Project"
+      },
+      "runner.scripting": {
+        "type": "Project",
+        "dependencies": {
+          "Microsoft.CodeAnalysis.CSharp.Scripting": "[5.9.0, )",
+          "Runner.Engine": "[1.0.0, )"
+        }
       }
     }
   }
