@@ -1,0 +1,134 @@
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Options;
+using Runner.Contracts;
+using Runner.DbQueue;
+using Runner.Engine;
+using Runner.Flows;
+using Xunit;
+namespace Runner.Tests;
+
+public sealed partial class StoreTests
+{
+    private static string ParseError(string json) => Assert.Throws<FlowValidationException>(() => FlowParser.Parse(json)).Message;
+
+    [Fact] public void Parser_validates_dbqueue_operations_and_limits()
+    {
+        FlowParser.Parse("""
+            {"actions":[
+              {"name":"s","type":"dbqueue","operation":"send","queue":"orders","body":"{{input}}","messageId":"o-{{input.id}}","properties":{"k":"{{input.id}}"},"delaySeconds":5},
+              {"name":"r","type":"dbqueue","operation":"receive","queue":"orders","maxMessages":100,"maxWaitSeconds":20},
+              {"name":"each","type":"foreach","items":"{{actions.r.messages}}","actions":[
+                {"name":"d","type":"dbqueue","operation":"deadletter","queue":"orders","lockToken":"{{item.lockToken}}","reason":"bad"}]}
+            ]}
+            """);
+        Assert.Contains("'queue' names a DbQueue", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"send","body":"x"}]}"""));
+        Assert.Contains("'queue' names a DbQueue", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"send","queue":"{{input.q}}","body":"x"}]}"""));
+        Assert.Contains("operation must be send, receive or deadletter", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"peek","queue":"q"}]}"""));
+        Assert.Contains("'body' is required", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"send","queue":"q"}]}"""));
+        Assert.Contains("'maxMessages' must be 1–100", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"receive","queue":"q","maxMessages":101}]}"""));
+        Assert.Contains("'maxMessages' must be 1–100", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"receive","queue":"q","maxMessages":0}]}"""));
+        Assert.Contains("'maxWaitSeconds' must be 0–20", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"receive","queue":"q","maxWaitSeconds":21}]}"""));
+        Assert.Contains("'delaySeconds'", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"send","queue":"q","body":"x","delaySeconds":-1}]}"""));
+        Assert.Contains("'lockToken' is required", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"deadletter","queue":"q"}]}"""));
+    }
+
+    private (FlowRunner Runner, HostOperationRegistry Host, JobStore Jobs) QueueFlowHarness(FakeApi? api = null)
+    {
+        var work = new DbQueueWork();
+        var host = new HostOperationRegistry(DbQueueHostOperations.Create(new DbQueueStore(factory, work), new DbQueueReceiver(factory, work), new DbQueueSessions(factory, work)));
+        var options = Options.Create(new FlowOptions { Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } } });
+        var runner = new FlowRunner(new FlowConnectors(api ?? new FakeApi(), options, new FakeMail()), new DatabaseCommands(Options.Create(new OperationOptions())));
+        return (runner, host, new JobStore(factory, participants: [new DbQueueParticipant(work)]));
+    }
+
+    private async Task<bool> RunFlow(string json, JsonNode? input, string? failWith, DateTime? at = null)
+    {
+        var (runner, host, jobs) = QueueFlowHarness();
+        var job = (await Claim(at))!;
+        await runner.RunAsync(FlowParser.Parse(json), input, JobContexts.Create(job, jobs, host, _ => { }), default);
+        return await jobs.CompleteAsync(job, at ?? now, failWith, default);
+    }
+
+    [Fact] public async Task Flow_sends_via_outbox_and_publishes_on_success_only()
+    {
+        await CreateQueue("orders");
+        const string flow = """{"actions":[{"name":"s","type":"dbqueue","operation":"send","queue":"orders","body":"{{input}}","messageId":"o-{{input.id}}","properties":{"id":"{{input.id}}"}}]}""";
+        await Add(attempts: 3);
+        Assert.True(await RunFlow(flow, JsonNode.Parse("""{"id":7}"""), "boom"));
+        Assert.Empty(await Messages("orders"));
+        Assert.True(await RunFlow(flow, JsonNode.Parse("""{"id":7}"""), null, now.AddMinutes(10)));
+        var message = Assert.Single(await Messages("orders"));
+        Assert.Equal((DbQueueStates.Ready, "o-7", """{"id":7}""", """{"id":"7"}"""), (message.State, message.MessageId, message.Body, message.PropertiesJson));
+    }
+
+    private const string DrainFlow = """
+        {"actions":[
+          {"name":"r","type":"dbqueue","operation":"receive","queue":"work","maxMessages":10},
+          {"name":"each","type":"foreach","items":"{{actions.r.messages}}","actions":[
+            {"name":"bad","type":"condition","if":{"left":"{{item.body}}","op":"equals","right":"\"m2\""},
+             "actions":[{"name":"dl","type":"dbqueue","operation":"deadletter","queue":"work","lockToken":"{{item.lockToken}}","reason":"rejected {{item.messageId}}"}]}
+          ]}
+        ]}
+        """;
+
+    [Fact] public async Task Flow_receive_foreach_completes_on_success_and_redelivers_on_failure()
+    {
+        await CreateQueue("work"); await Publish("work", "m1"); await Publish("work", "m3");
+        await Add(attempts: 3);
+        Assert.True(await RunFlow(DrainFlow, null, "boom"));
+        Assert.All(await Messages("work"), m => Assert.Equal((DbQueueStates.Ready, 1), (m.State, m.DeliveryCount)));
+        Assert.True(await RunFlow(DrainFlow, null, null, now.AddMinutes(10)));
+        Assert.Empty(await Messages("work"));
+    }
+
+    [Fact] public async Task Flow_deadletter_inside_foreach_moves_selected_message()
+    {
+        await CreateQueue("work"); await Publish("work", "m1"); await Publish("work", "m2");
+        await Add();
+        Assert.True(await RunFlow(DrainFlow, null, null));
+        var left = Assert.Single(await Messages("work"));
+        Assert.Equal(("m2", DbQueueStates.DeadLetter, "rejected m2"), (left.MessageId, left.State, left.DeadLetterReason));
+    }
+
+    [Fact] public void Flow_validator_rejects_dbqueue_when_module_disabled()
+    {
+        var actions = FlowParser.Parse("""{"actions":[{"name":"s","type":"dbqueue","operation":"send","queue":"orders","body":"x"}]}""").Actions;
+        var connectors = new FlowConnectors(new FakeApi(), Options.Create(new FlowOptions()), new FakeMail());
+        Assert.Equal("DbQueue module is not enabled", Assert.Single(FlowPayloadValidator.MissingResources(actions, connectors, new OperationOptions(), new HostOperationRegistry([]))));
+        var (_, host, _) = QueueFlowHarness();
+        Assert.Empty(FlowPayloadValidator.MissingResources(actions, connectors, new OperationOptions(), host));
+    }
+
+    [Fact] public async Task Flow_retry_does_not_replay_checkpoints_for_newly_received_messages()
+    {
+        // A retried attempt may receive different messages; per-item checkpoints of the failed attempt must not be replayed for them.
+        var api = new FakeApi();
+        var (runner, host, jobs) = QueueFlowHarness(api);
+        await CreateQueue("work"); await Publish("work", "1");
+        var saved = new Dictionary<string, string>();
+        var flow = FlowParser.Parse("""
+            {"actions":[
+              {"name":"r","type":"dbqueue","operation":"receive","queue":"work"},
+              {"name":"each","type":"foreach","items":"{{actions.r.messages}}","actions":[
+                {"name":"detail","type":"http","connection":"shop","path":"/orders/{{item.messageId}}"}]}
+            ]}
+            """);
+        JobContext Context(Job job) => JobContexts.Create(job, jobs, host, _ => { }) with
+        {
+            LoadCheckpointsAsync = _ => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>(saved)),
+            SaveCheckpointAsync = (key, value, _) => { lock (saved) saved.TryAdd(key, value); return Task.CompletedTask; }
+        };
+        await Add(attempts: 3);
+        var first = (await Claim())!;
+        await runner.RunAsync(flow, null, Context(first), default);
+        Assert.True(await jobs.CompleteAsync(first, now, "boom", default));
+        // Another consumer took message 1 meanwhile; message 2 arrives.
+        await using (var db = factory.CreateDbContext()) { db.RemoveRange(db.Set<DbQueueMessage>()); await db.SaveChangesAsync(); }
+        await Publish("work", "2");
+        var retry = (await Claim(now.AddMinutes(10)))!;
+        await runner.RunAsync(flow, null, Context(retry), default);
+        Assert.True(await jobs.CompleteAsync(retry, now.AddMinutes(10), null, default));
+        Assert.Equal(["/api/orders/1", "/api/orders/2"], api.Paths);
+        Assert.Empty(await Messages("work"));
+    }
+}

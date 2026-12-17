@@ -38,7 +38,7 @@ public sealed class FlowsModule : IRunnerModule
     ];
 }
 
-public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<OperationOptions> operations) : IJobPayloadValidator
+public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<OperationOptions> operations, HostOperationRegistry? host = null) : IJobPayloadValidator
 {
     public bool Handles(string type) => type == FlowJobHandler.JobType;
 
@@ -51,14 +51,19 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
         if (request.Input.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.Object)) return "Flow input must be a JSON object";
         var record = await db.Set<FlowRecord>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Flow && x.Version == request.Version, ct);
         if (record is null || !record.Enabled) return "Unknown or disabled flow version";
-        return MissingResources(FlowParser.Parse(record.DefinitionJson).Actions, connectors, operations.Value).FirstOrDefault();
+        return MissingResources(FlowParser.Parse(record.DefinitionJson).Actions, connectors, operations.Value, host).FirstOrDefault();
     }
 
-    /// <summary>Reports actions whose named connector resource is not configured on this host.</summary>
-    public static IEnumerable<string> MissingResources(IEnumerable<FlowAction> actions, FlowConnectors connectors, OperationOptions operations)
+    /// <summary>Reports actions whose named connector resource is not configured on this host (or whose module is off).</summary>
+    public static IEnumerable<string> MissingResources(IEnumerable<FlowAction> actions, FlowConnectors connectors, OperationOptions operations, HostOperationRegistry? host = null)
     {
         foreach (var action in actions)
         {
+            if (action.Type == "dbqueue")
+            {
+                if (host is null || !host.Has("dbqueue." + action.Settings["operation"]!.GetValue<string>())) yield return "DbQueue module is not enabled";
+                continue;
+            }
             var name = action.Settings["connection"]?.GetValue<string>() ?? "";
             var ok = action.Type switch
             {
@@ -68,7 +73,7 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
                 _ => true
             };
             if (!ok) yield return $"Action '{action.Name}' uses unknown {action.Type} connection '{name}'";
-            foreach (var nested in MissingResources(action.Actions.Concat(action.Else), connectors, operations)) yield return nested;
+            foreach (var nested in MissingResources(action.Actions.Concat(action.Else), connectors, operations, host)) yield return nested;
         }
     }
 }
@@ -121,16 +126,16 @@ public static class FlowsRegistration
             return flow is null ? Results.NotFound() : Results.Ok(new { flow.Id, flow.Name, flow.Version, flow.Enabled, flow.CreatedUtc,
                 definition = JsonNode.Parse(flow.DefinitionJson) });
         });
-        flows.MapPost("/validate", (JsonElement definition, FlowConnectors connectors, IOptions<OperationOptions> operations) =>
+        flows.MapPost("/validate", (JsonElement definition, FlowConnectors connectors, IOptions<OperationOptions> operations, HostOperationRegistry host) =>
         {
             try
             {
                 var document = FlowParser.Parse(definition.GetRawText());
-                return Results.Ok(new { valid = true, warnings = FlowPayloadValidator.MissingResources(document.Actions, connectors, operations.Value).ToArray() });
+                return Results.Ok(new { valid = true, warnings = FlowPayloadValidator.MissingResources(document.Actions, connectors, operations.Value, host).ToArray() });
             }
             catch (FlowValidationException e) { return Results.BadRequest(new { valid = false, error = e.Message }); }
         });
-        flows.MapPost("/", async (RegisterFlow input, FlowConnectors connectors, IOptions<OperationOptions> operations,
+        flows.MapPost("/", async (RegisterFlow input, FlowConnectors connectors, IOptions<OperationOptions> operations, HostOperationRegistry host,
             IDbContextFactory<RunnerDb> factory, HttpContext http, CancellationToken ct) =>
         {
             if (input.Name is null || !FlowParser.FlowName().IsMatch(input.Name) || input.Version is < 1 or > 1000000 || input.Definition.ValueKind != JsonValueKind.Object)
@@ -139,7 +144,7 @@ public static class FlowsRegistration
             FlowDocument document;
             try { document = FlowParser.Parse(json); }
             catch (FlowValidationException e) { return Results.BadRequest(new { error = e.Message }); }
-            if (FlowPayloadValidator.MissingResources(document.Actions, connectors, operations.Value).FirstOrDefault() is { } missing)
+            if (FlowPayloadValidator.MissingResources(document.Actions, connectors, operations.Value, host).FirstOrDefault() is { } missing)
                 return Results.BadRequest(new { error = missing });
             var record = new FlowRecord { Name = input.Name, Version = input.Version, DefinitionJson = json,
                 DefinitionHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json))), CreatedUtc = DateTime.UtcNow };
