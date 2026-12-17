@@ -50,7 +50,7 @@ builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Ad
 builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 128 * 1024);
 builder.Services.AddOptions<RunnerOptions>().BindConfiguration("Runner").Validate(o =>
-    o.Concurrency is >= 1 and <= 128 && o.PollMilliseconds is >= 100 and <= 60000 &&
+    o.Concurrency is >= 1 and <= 128 && o.PollMilliseconds is >= 100 and <= 60000 && o.BusyPollMilliseconds >= 0 && o.BusyPollMilliseconds <= o.PollMilliseconds &&
     o.LeaseSeconds is >= 10 and <= 3600 && o.HeartbeatSeconds >= 1 && o.HeartbeatSeconds * 3 <= o.LeaseSeconds &&
     o.JobTimeoutSeconds is >= 1 and <= 86400 && o.RetentionDays is >= 1 and <= 3650 &&
     o.MaxIdlePollSeconds is >= 1 and <= 300 && o.NodeHeartbeatSeconds is >= 1 and <= 30 &&
@@ -242,6 +242,10 @@ api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageMana
     var job = new Job { CreatedUtc = clock.UtcNow, Type = input.Type, Payload = normalizedPayload, PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, MaxAttempts = input.MaxAttempts,
         AvailableUtc = clock.UtcNow.AddSeconds(input.DelaySeconds), IdempotencyKey = key, Queue = input.Queue, Priority = input.Priority };
     Admission.SetOrder(job);
+    if (key is null && PlainJobCommands.Supported(db))
+        // Admission lock, capacity check and insert in one round trip; same lock order as the EF path below.
+        return await PlainJobCommands.EnqueueAsync(db, job, app.Configuration.GetValue("Runner:MaxPendingJobs", 100000), ct)
+            ? Results.Created($"/api/jobs/{job.Id}", job) : Results.Conflict(new { error = "Outstanding job capacity reached" });
     await using var admission = await db.Database.BeginTransactionAsync(ct);
     await Admission.LockAsync(db, ct);
     if (key is not null && await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct) is { } peer)
