@@ -5,6 +5,10 @@ using Microsoft.Data.SqlClient;
 using Npgsql;
 using Runner.Engine;
 using Runner.Engine.Packaging;
+using Runner.Scripting;
+
+// The function registry belongs to the scripting module; register it so the model and upgrades include it.
+RunnerModules.Register(new ScriptingModule());
 
 // Creates only disposable databases with generated names; no existing database is restored over.
 var provider = Environment.GetEnvironmentVariable("RECOVERY_PROVIDER") ?? throw new ArgumentException("Set RECOVERY_PROVIDER=Postgres or Mssql");
@@ -27,7 +31,7 @@ try
         await db.Database.EnsureCreatedAsync();
         db.Jobs.Add(new Job { Id = fixtureId, State = JobState.Succeeded, ResultJson = "{\"restored\":true}", FinishedUtc = DateTime.UtcNow });
         db.PluginPackages.Add(new PluginPackage { PackageId = "recovery.fixture", Version = "1.0.0", Archive = archive, Digest = PackageArchive.Hash(archive) });
-        db.Functions.Add(new FunctionDefinition { Name = "recovery", Version = 1, Source = "return 42;", SourceHash = ScriptCompiler.Hash("return 42;") });
+        db.Set<FunctionDefinition>().Add(new FunctionDefinition { Name = "recovery", Version = 1, Source = "return 42;", SourceHash = ScriptCompiler.Hash("return 42;") });
         db.Schedules.Add(new Schedule { Type = "test", Cron = "0 9 * * *", TimeZoneId = "Australia/Sydney", NextUtc = DateTime.UtcNow.AddDays(1) });
         await db.SaveChangesAsync();
     }
@@ -59,8 +63,8 @@ try
         if ((await db.Jobs.SingleAsync()).Id != fixtureId || (await db.Jobs.SingleAsync()).ResultJson != "{\"restored\":true}") throw new InvalidOperationException("Job restore mismatch");
         var package = await db.PluginPackages.SingleAsync();
         if (!package.Archive.SequenceEqual(archive) || PackageArchive.Hash(package.Archive) != package.Digest) throw new InvalidOperationException("Package restore mismatch");
-        if ((await db.Functions.SingleAsync()).Source != "return 42;" || (await db.Schedules.SingleAsync()).TimeZoneId != "Australia/Sydney") throw new InvalidOperationException("Definition restore mismatch");
-        await SchemaUpgrade.ApplyPlatformAsync(db); await SchemaUpgrade.ApplyPlatformAsync(db);
+        if ((await db.Set<FunctionDefinition>().SingleAsync()).Source != "return 42;" || (await db.Schedules.SingleAsync()).TimeZoneId != "Australia/Sydney") throw new InvalidOperationException("Definition restore mismatch");
+        await SchemaUpgrade.ApplyAllAsync(db); await SchemaUpgrade.ApplyAllAsync(db);
     }
     var report = new { provider, restoreSeconds = stopwatch.Elapsed.TotalSeconds, jobsVerified = 1, archiveBytesVerified = archive.Length, sourceAndCalendarVerified = true, repeatableUpgradeVerified = true,
         note = "Disposable local databases, not production RTO/RPO certification." };
