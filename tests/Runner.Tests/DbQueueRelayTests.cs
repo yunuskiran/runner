@@ -121,4 +121,57 @@ public sealed partial class StoreTests
         using var request = JsonDocument.Parse(plugin.Payload);
         Assert.Equal("m1", request.RootElement.GetProperty("payload").GetProperty("messageId").GetString());
     }
+
+    private async Task PublishMany(string topic, int count, string prefix, string? session = null)
+    {
+        await using var db = factory.CreateDbContext();
+        for (var i = 0; i < count; i++)
+            db.Add(new DbQueueMessage { QueueName = topic, MessageId = $"{prefix}{i}", Body = "{}", State = DbQueueStates.Ready, SessionId = session,
+                EnqueuedUtc = now.AddSeconds(-1), VisibleUtc = now.AddSeconds(-1) });
+        await db.SaveChangesAsync();
+    }
+
+    private async Task<List<string?>> DeliveredIds() =>
+        (await DeliveryJobs()).Select(x => JsonDocument.Parse(x.Payload).RootElement.GetProperty("messageId").GetString()).ToList();
+
+    [Fact] public async Task Busy_session_backlog_does_not_block_other_subscriptions()
+    {
+        await CreateQueue("orders", DbQueueKinds.Topic, session: true);
+        await Subscribe("orders", "a");
+        await PublishMany("orders", 150, "hot", session: "customer-1");
+        await Drain(Relay(), now);
+        Assert.Equal(["hot0"], await DeliveredIds()); // One in flight; 149 copies wait behind it.
+        await CreateQueue("events", DbQueueKinds.Topic);
+        await Subscribe("events", "b");
+        await Publish("events", "other"); await Drain(Relay(), now);
+        Assert.Contains("other", await DeliveredIds());
+    }
+
+    [Fact] public async Task Held_package_subscription_does_not_block_other_subscriptions()
+    {
+        await CreateQueue("events", DbQueueKinds.Topic);
+        await Subscribe("events", "plugin", packageId: "company.missing");
+        await PublishMany("events", 150, "held");
+        await Drain(Relay(), now);
+        Assert.Empty(await DeliveryJobs());
+        await CreateQueue("audit", DbQueueKinds.Topic);
+        await Subscribe("audit", "b");
+        await Publish("audit", "other"); await Drain(Relay(), now);
+        Assert.Equal(["other"], await DeliveredIds());
+    }
+
+    [Fact] public async Task Topic_session_rows_are_removed_once_the_session_is_drained()
+    {
+        await CreateQueue("orders", DbQueueKinds.Topic, session: true);
+        await Subscribe("orders", "a");
+        await Publish("orders", "m1", session: "order-1");
+        var work = new DbQueueWork();
+        var jobs = new JobStore(factory, participants: [new DbQueueParticipant(work)]);
+        await Drain(Relay(work), now);
+        var job = (await jobs.ClaimAsync("w", now, TimeSpan.FromSeconds(30), default))!;
+        Assert.True(await jobs.CompleteAsync(job, now, null, default));
+        await new DbQueueStore(factory, work).MaintainAsync(now, default);
+        await using var db = factory.CreateDbContext();
+        Assert.Empty(await db.Set<DbQueueSessionRow>().ToListAsync());
+    }
 }

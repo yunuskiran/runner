@@ -90,4 +90,14 @@ CREATE INDEX [IX_DbQueueMessages_SourceJobId] ON [dbo].[DbQueueMessages] ([Sourc
 GO
 CREATE INDEX [IX_DbQueueMessages_LockOwnerJobId] ON [dbo].[DbQueueMessages] ([LockOwnerJobId]);
 GO
+CREATE INDEX [IX_DbQueueMessages_SubscriptionId_State_SequenceNumber] ON [dbo].[DbQueueMessages] ([SubscriptionId], [State], [SequenceNumber]);
+GO
+CREATE INDEX [IX_DbQueueMessages_State_ExpiresUtc] ON [dbo].[DbQueueMessages] ([State], [ExpiresUtc]);
+GO
+CREATE INDEX [IX_DbQueueMessages_QueueName_SessionId_SequenceNumber] ON [dbo].[DbQueueMessages] ([QueueName], [SessionId], [SequenceNumber]);
+GO
+CREATE INDEX [IX_DbQueueSessions_LockOwnerJobId] ON [dbo].[DbQueueSessions] ([LockOwnerJobId]);
+GO
+CREATE INDEX [IX_DbQueueSessions_InFlightJobId] ON [dbo].[DbQueueSessions] ([InFlightJobId]);
+GO
 CREATE INDEX [IX_DbQueueDuplicates_ExpiresUtc] ON [dbo].[DbQueueDuplicates] ([ExpiresUtc]);

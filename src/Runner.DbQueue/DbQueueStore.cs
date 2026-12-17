@@ -34,7 +34,7 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         await JobStore.EnsureLeaseAsync(db, job, UtcNow, ct);
         work.Mark(job.LeaseToken!.Value);
         // A repeated send of the same MessageId within one attempt is a no-op (for example a replayed step).
-        if (await db.Set<DbQueueMessage>().AnyAsync(x => x.SourceLeaseToken == job.LeaseToken && x.QueueName == queue.Name &&
+        if (await db.Set<DbQueueMessage>().AnyAsync(x => x.SourceJobId == job.Id && x.SourceLeaseToken == job.LeaseToken && x.QueueName == queue.Name &&
                 x.MessageId == messageId && x.State == DbQueueStates.Staged, ct)) return messageId;
         var row = NewRow(queue, request, messageId);
         row.SourceJobId = job.Id; row.SourceLeaseToken = job.LeaseToken;
@@ -78,7 +78,7 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
     /// </summary>
     internal static async Task CompleteSendsAsync(RunnerDb db, Job job, bool succeeded, DateTime now, CancellationToken ct)
     {
-        var staged = db.Set<DbQueueMessage>().Where(x => x.SourceLeaseToken == job.LeaseToken && x.State == DbQueueStates.Staged);
+        var staged = db.Set<DbQueueMessage>().Where(x => x.SourceJobId == job.Id && x.SourceLeaseToken == job.LeaseToken && x.State == DbQueueStates.Staged);
         if (!succeeded) { await staged.ExecuteDeleteAsync(ct); return; }
         var rows = await staged.OrderBy(x => x.SequenceNumber).ToListAsync(ct);
         if (rows.Count == 0) return;

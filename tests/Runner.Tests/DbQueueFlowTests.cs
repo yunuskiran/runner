@@ -1,4 +1,5 @@
 using System.Text.Json.Nodes;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Runner.Contracts;
 using Runner.DbQueue;
@@ -41,9 +42,9 @@ public sealed partial class StoreTests
         return (runner, host, new JobStore(factory, participants: [new DbQueueParticipant(work)]));
     }
 
-    private async Task<bool> RunFlow(string json, JsonNode? input, string? failWith, DateTime? at = null)
+    private async Task<bool> RunFlow(string json, JsonNode? input, string? failWith, DateTime? at = null, FakeApi? api = null)
     {
-        var (runner, host, jobs) = QueueFlowHarness();
+        var (runner, host, jobs) = QueueFlowHarness(api);
         var job = (await Claim(at))!;
         await runner.RunAsync(FlowParser.Parse(json), input, JobContexts.Create(job, jobs, host, _ => { }), default);
         return await jobs.CompleteAsync(job, at ?? now, failWith, default);
@@ -129,6 +130,28 @@ public sealed partial class StoreTests
         await runner.RunAsync(flow, null, Context(retry), default);
         Assert.True(await jobs.CompleteAsync(retry, now.AddMinutes(10), null, default));
         Assert.Equal(["/api/orders/1", "/api/orders/2"], api.Paths);
+        Assert.Empty(await Messages("work"));
+    }
+
+    [Fact] public async Task Flow_receive_completes_when_processing_outlasts_the_message_lock()
+    {
+        await CreateQueue("work"); await Publish("work", "m1");
+        await Add(attempts: 3);
+        var api = new FakeApi
+        {
+            OnCall = async () => // A slow step: the message lock (LockSeconds) lapses before the flow finishes.
+            {
+                await using var db = factory.CreateDbContext();
+                await db.Set<DbQueueMessage>().ExecuteUpdateAsync(s => s.SetProperty(x => x.LockedUntilUtc, DateTime.UtcNow.AddSeconds(-1)));
+            }
+        };
+        const string flow = """
+            {"actions":[
+              {"name":"r","type":"dbqueue","operation":"receive","queue":"work"},
+              {"name":"list","type":"http","connection":"shop","path":"/orders"}
+            ]}
+            """;
+        Assert.True(await RunFlow(flow, null, null, api: api));
         Assert.Empty(await Messages("work"));
     }
 }

@@ -49,6 +49,10 @@ public sealed class DbQueueModule : IRunnerModule
         message.HasIndex(x => x.Id).IsUnique();
         message.HasIndex(x => new { x.QueueName, x.SubscriptionId, x.State, x.VisibleUtc });
         message.HasIndex(x => x.SourceJobId); message.HasIndex(x => x.LockOwnerJobId);
+        // Relay (copies per subscription in order), maintenance (by state and expiry) and session receive/accept.
+        message.HasIndex(x => new { x.SubscriptionId, x.State, x.SequenceNumber });
+        message.HasIndex(x => new { x.State, x.ExpiresUtc });
+        message.HasIndex(x => new { x.QueueName, x.SessionId, x.SequenceNumber });
         message.Property(x => x.QueueName).HasMaxLength(120); message.Property(x => x.MessageId).HasMaxLength(128);
         message.Property(x => x.CorrelationId).HasMaxLength(128); message.Property(x => x.SessionId).HasMaxLength(128);
         message.Property(x => x.State).HasMaxLength(16); message.Property(x => x.DeadLetterReason).HasMaxLength(256);
@@ -58,6 +62,7 @@ public sealed class DbQueueModule : IRunnerModule
         session.ToTable("DbQueueSessions"); session.HasKey(x => new { x.QueueName, x.SubscriptionId, x.SessionId });
         session.Property(x => x.QueueName).HasMaxLength(120); session.Property(x => x.SubscriptionId).HasMaxLength(32);
         session.Property(x => x.SessionId).HasMaxLength(128);
+        session.HasIndex(x => x.LockOwnerJobId); session.HasIndex(x => x.InFlightJobId);
 
         var duplicate = builder.Entity<DbQueueDuplicate>();
         duplicate.ToTable("DbQueueDuplicates"); duplicate.HasKey(x => new { x.QueueName, x.MessageId });

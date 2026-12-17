@@ -22,22 +22,16 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             ? await load(ct) : new Dictionary<string, string>();
         var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context);
         await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct);
-        // Received messages are completed only after every action succeeded; the completion transaction applies them.
-        foreach (var (queue, lockToken) in run.Unsettled()) await DbQueueAsync(context, "complete", new JsonObject { ["queue"] = queue, ["lockToken"] = lockToken }, ct);
         return new JsonObject { ["status"] = "Succeeded", ["executedActions"] = run.Executed, ["replayedActions"] = run.Replayed };
     }
 
     private sealed class Run(Func<string, string, CancellationToken, Task>? save, IReadOnlyDictionary<string, string> saved, JobContext context)
     {
         private int executed, replayed;
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<(string Queue, string LockToken), bool> received = new();
-        public void Received(string queue, string lockToken) => received.TryAdd((queue, lockToken), false);
         // A retry may receive different messages, so once a receive ran, checkpoints recorded by an earlier attempt no
         // longer describe this attempt's work: later steps run live and are not recorded.
         private volatile bool live;
         public void GoLive() => live = true;
-        public void Settled(string queue, string lockToken) => received[(queue, lockToken)] = true;
-        public IEnumerable<(string Queue, string LockToken)> Unsettled() => received.Where(x => !x.Value).Select(x => x.Key).OrderBy(x => x.LockToken, StringComparer.Ordinal).ToArray();
         public JobContext Context => context;
         public int Executed => Volatile.Read(ref executed);
         public int Replayed => Volatile.Read(ref replayed);
@@ -192,14 +186,17 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                     response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait, ["sessionLock"] = sessionLock }, ct);
                 }
                 var messages = response!["messages"]!.AsArray();
-                foreach (var message in messages) run.Received(queue, message!["lockToken"]!.GetValue<string>());
+                // Record "complete" now, while the lock is fresh: the completion transaction applies it only if the whole run
+                // succeeds (a failed run returns the messages), and a later deadletter step replaces it. A step that outlasts
+                // the queue's LockSeconds therefore does not fail the run; the message may then be redelivered (at least once).
+                foreach (var message in messages)
+                    await DbQueueAsync(run.Context, "complete", new JsonObject { ["queue"] = queue, ["lockToken"] = message!["lockToken"]!.GetValue<string>() }, ct);
                 return new JsonObject { ["messages"] = messages.DeepClone(), ["sessionId"] = sessionLock is null ? null : sessionId };
             }
             default:
             {
                 var lockToken = Templated("lockToken")!;
                 await DbQueueAsync(run.Context, "deadletter", new JsonObject { ["queue"] = queue, ["lockToken"] = lockToken, ["reason"] = Templated("reason") ?? "flow" }, ct);
-                run.Settled(queue, lockToken);
                 return new JsonObject { ["deadLettered"] = true };
             }
         }

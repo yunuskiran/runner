@@ -28,7 +28,7 @@ AMQP and external clients are out of scope: only code running in Runner (plugins
 - **Exactly once inside the Runner database.** Publishing a job's sends, applying its Complete/DeadLetter settlements, saving session state and completing the job itself commit in **one transaction**, fenced by the job's lease token. One successful attempt therefore produces each of these effects exactly once.
 - **At least once for everything else.** A job can run more than once (a crash, a lost lease or a retry), and a message can be delivered more than once (its lock expires, or its consumer fails). External side effects, such as HTTP calls, emails and writes to other databases, are therefore **at least once**. Use `MessageId` to deduplicate them. DbQueue makes no exactly-once promise for anything outside the Runner database.
 - **Topic delivery** creates exactly one job per message and subscription. The job's idempotency key is `dbqueue:{subscription}:{copy}`, and copies are claimed with `FOR UPDATE SKIP LOCKED` on PostgreSQL and `UPDLOCK, READPAST` on SQL Server. Two nodes relaying the same topic cannot create two jobs; `scripts/cluster_smoke.py` checks this on both providers.
-- **Session order.** On a session queue, a session's messages are received in send order, by one lock holder at a time. A session topic keeps one job in flight per subscription and session.
+- **Session order.** On a session queue, a session's messages are received in send order, by one lock holder at a time. A session topic keeps one job in flight per subscription and session. Taking over an expired session lock returns the previous holder's locked messages to the session first, so the new holder continues in send order. A busy session or a held subscription (for example a package with no active version) does not delay other subscriptions.
 
 ## Plugins
 
@@ -71,7 +71,7 @@ Errors throw `RunnerOperationException` with a stable `Code`. If one escapes, th
 
 ## Flows
 
-The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. The designer's **DbQueue** card lists queues from `GET /api/queues`.
+The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. Keep a flow run shorter than the queue's lock (60 s by default): flows do not renew locks, so once maintenance releases a lapsed lock another consumer can receive the same message (at least once). The designer's **DbQueue** card lists queues from `GET /api/queues`.
 
 ## Topics and subscriptions
 

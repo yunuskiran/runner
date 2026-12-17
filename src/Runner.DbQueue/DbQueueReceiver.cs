@@ -37,15 +37,11 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
         await using var db = await factory.CreateDbContextAsync(ct);
         var queue = await LoadQueueAsync(db, queueName, ct);
         if (queue.Kind != DbQueueKinds.Queue) throw DbQueueLimits.Error("dbqueue_wrong_kind");
-        string? sessionId = null;
-        if (queue.RequiresSession)
-        {
-            if (sessionLock is null) throw DbQueueLimits.Error("dbqueue_session_required");
-            sessionId = await DbQueueSessions.OwnedSessionAsync(db, queue.Name, sessionLock, job, UtcNow, ct);
-        }
+        if (queue.RequiresSession && sessionLock is null) throw DbQueueLimits.Error("dbqueue_session_required");
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         var now = UtcNow;
         await JobStore.EnsureLeaseAsync(db, job, now, ct);
+        var sessionId = queue.RequiresSession ? await DbQueueSessions.HoldSessionAsync(db, queue.Name, sessionLock!, job, now, ct) : null;
         var batch = Guid.NewGuid();
         var locked = new List<long>();
         for (var round = 0; round < 3 && locked.Count == 0; round++)
@@ -184,7 +180,7 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
     /// </summary>
     internal static async Task CompleteLocksAsync(RunnerDb db, Job job, bool succeeded, CancellationToken ct)
     {
-        var mine = db.Set<DbQueueMessage>().Where(x => x.State == DbQueueStates.Locked && x.LockOwnerLeaseToken == job.LeaseToken);
+        var mine = db.Set<DbQueueMessage>().Where(x => x.LockOwnerJobId == job.Id && x.State == DbQueueStates.Locked && x.LockOwnerLeaseToken == job.LeaseToken);
         if (succeeded)
         {
             await mine.Where(x => x.SettledByLeaseToken == job.LeaseToken && x.SettleAction == "complete").ExecuteDeleteAsync(ct);
@@ -200,11 +196,12 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
     /// <summary>Bounded: releases locks that expired or whose owning attempt no longer runs, and dead-letters expired messages.</summary>
     internal static async Task<int> MaintainAsync(RunnerDb db, DateTime now, CancellationToken ct)
     {
-        var stale = await db.Set<DbQueueMessage>().AsNoTracking()
+        // The release repeats the stale predicate: a row another node released and a consumer re-locked since the select is left alone.
+        IQueryable<DbQueueMessage> Stale() => db.Set<DbQueueMessage>()
             .Where(m => m.State == DbQueueStates.Locked && (m.LockedUntilUtc <= now || !db.Jobs.Any(j => j.Id == m.LockOwnerJobId &&
-                j.LeaseToken == m.LockOwnerLeaseToken && j.State == JobState.Running && j.LeaseUntilUtc > now)))
-            .OrderBy(m => m.SequenceNumber).Select(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
-        var done = stale.Count == 0 ? 0 : await Release(db.Set<DbQueueMessage>().Where(m => stale.Contains(m.SequenceNumber) && m.State == DbQueueStates.Locked), ct);
+                j.LeaseToken == m.LockOwnerLeaseToken && j.State == JobState.Running && j.LeaseUntilUtc > now)));
+        var stale = await Stale().AsNoTracking().OrderBy(m => m.SequenceNumber).Select(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
+        var done = stale.Count == 0 ? 0 : await Release(Stale().Where(m => stale.Contains(m.SequenceNumber)), ct);
         var expired = await db.Set<DbQueueMessage>().AsNoTracking().Where(m => m.State == DbQueueStates.Ready && m.ExpiresUtc <= now)
             .OrderBy(m => m.SequenceNumber).Select(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         await DeadLetterAsync(db, expired, "expired", false, ct);

@@ -71,4 +71,20 @@ public sealed partial class StoreTests
             await db.Jobs.Where(x => x.Id == owner.Job.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseUntilUtc, DateTime.UtcNow.AddSeconds(-1)));
         Assert.NotNull(await sessions.AcceptAsync(other, "orders", "s1", default));
     }
+
+    [Fact] public async Task Session_takeover_returns_the_previous_owners_messages_in_order()
+    {
+        var (sessions, receiver, _) = SessionHarness();
+        await CreateQueue("orders", session: true); await Publish("orders", "a", session: "s1"); await Publish("orders", "b", session: "s1");
+        var owner = await Consumer();
+        var held = (await sessions.AcceptAsync(owner, "orders", "s1", default))!;
+        var a = Assert.Single(await receiver.ReceiveAsync(owner, "orders", 1, TimeSpan.Zero, held.SessionLock, default));
+        await using (var db = factory.CreateDbContext()) // The owner stalls past its session lock; its message lock has not been swept yet.
+            await db.Set<DbQueueSessionRow>().ExecuteUpdateAsync(s => s.SetProperty(x => x.LockedUntilUtc, DateTime.UtcNow.AddSeconds(-1)));
+        var other = await Consumer();
+        var taken = (await sessions.AcceptAsync(other, "orders", "s1", default))!;
+        Assert.Equal(["a", "b"], (await receiver.ReceiveAsync(other, "orders", 10, TimeSpan.Zero, taken.SessionLock, default)).Select(x => x.MessageId));
+        var lost = await Assert.ThrowsAsync<JobExecutionException>(() => receiver.CompleteAsync(owner, "orders", a.LockToken, default));
+        Assert.Equal("dbqueue_lock_lost", lost.Code);
+    }
 }

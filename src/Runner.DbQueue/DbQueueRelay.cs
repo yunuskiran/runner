@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.EntityFrameworkCore;
@@ -87,8 +88,6 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
             if (queues[copy.QueueName].RequiresSession && copy.SessionId is { } session)
             {
                 if (!sessionsTaken.Add((subscription.Id, session))) continue; // An earlier copy of this session is in this batch.
-                if (await db.Set<DbQueueMessage>().AnyAsync(x => x.SubscriptionId == subscription.Id && x.SessionId == session &&
-                        x.SequenceNumber < copy.SequenceNumber && x.State == DbQueueStates.Ready, ct)) continue; // Keep send order.
                 if (!await TakeSessionAsync(db, copy.QueueName, subscription.Id, session, job.Id, now, ct)) continue;
             }
             db.Jobs.Add(job);
@@ -101,8 +100,7 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
     }
 
     private static IQueryable<DbQueueMessage> DeliverableQuery(RunnerDb db, DateTime now) =>
-        db.Set<DbQueueMessage>().Where(m => m.SubscriptionId != null && m.State == DbQueueStates.Ready && m.VisibleUtc <= now &&
-            db.Set<DbQueueSubscription>().Any(s => s.Id == m.SubscriptionId && s.Enabled));
+        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: false));
 
     private (string Type, string Payload, string? PackageId, string? Version)? Target(DbQueueSubscription subscription, DbQueueMessage copy,
         IReadOnlyDictionary<string, PluginChannel> channels)
@@ -181,14 +179,43 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
             .OrderBy(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).AsNoTracking().ToListAsync(ct);
     }
 
-    private static Task<List<DbQueueMessage>> CopiesAsync(RunnerDb db, DateTime now, CancellationToken ct)
+    /// <summary>
+    /// Deliverable copies, oldest first: enabled subscriptions whose target can run now (a package subscription needs an
+    /// active version), and for session topics only the oldest Ready copy of each (subscription, session) whose session has
+    /// no job in flight. Held copies are filtered in SQL so a busy session or a held subscription cannot fill the batch
+    /// and stall other subscriptions. The SQL text is static; <c>now</c> is the only parameter.
+    /// </summary>
+    private static Task<List<DbQueueMessage>> CopiesAsync(RunnerDb db, DateTime now, CancellationToken ct) =>
+        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: true)).AsNoTracking().ToListAsync(ct);
+
+    private static FormattableString CopiesSql(RunnerDb db, DateTime now, bool locked)
     {
-        var set = db.Set<DbQueueMessage>();
-        if (db.Database.IsNpgsql())
-            return set.FromSql($"SELECT m.* FROM \"DbQueueMessages\" m WHERE m.\"SubscriptionId\" IN (SELECT s.\"Id\" FROM \"DbQueueSubscriptions\" s WHERE s.\"Enabled\") AND m.\"State\" = 'Ready' AND m.\"VisibleUtc\" <= {now} ORDER BY m.\"SequenceNumber\" LIMIT 100 FOR UPDATE OF m SKIP LOCKED").AsNoTracking().ToListAsync(ct);
-        if (db.Database.IsSqlServer())
-            return set.FromSql($"SELECT TOP (100) m.* FROM [dbo].[DbQueueMessages] m WITH (UPDLOCK, READPAST, ROWLOCK) WHERE m.[SubscriptionId] IN (SELECT s.[Id] FROM [dbo].[DbQueueSubscriptions] s WHERE s.[Enabled] = 1) AND m.[State] = N'Ready' AND m.[VisibleUtc] <= {now} ORDER BY m.[SequenceNumber]").AsNoTracking().ToListAsync(ct);
-        return DeliverableQuery(db, now).OrderBy(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).AsNoTracking().ToListAsync(ct);
+        var mssql = db.Database.IsSqlServer();
+        var npgsql = db.Database.IsNpgsql();
+        string T(string table) => mssql ? $"[dbo].[{table}]" : $"\"{table}\"";
+        string C(string alias, string column) => mssql ? $"{alias}.[{column}]" : $"{alias}.\"{column}\"";
+        string Str(string value) => mssql ? $"N'{value}'" : $"'{value}'";
+        string True(string expression) => npgsql ? expression : expression + " = 1";
+        // Session rows key topic sessions by the subscription ID in "N" format (32 lowercase hex digits).
+        var subscriptionKey = npgsql ? "replace(m.\"SubscriptionId\"::text, '-', '')"
+            : mssql ? "LOWER(REPLACE(CONVERT(nvarchar(36), m.[SubscriptionId]), N'-', N''))"
+            : "lower(replace(m.\"SubscriptionId\", '-', ''))";
+        var where =
+            $" WHERE {C("m", "State")} = {Str(DbQueueStates.Ready)} AND {C("m", "VisibleUtc")} <= {{0}}" +
+            $" AND {C("m", "SubscriptionId")} IN (SELECT {C("s", "Id")} FROM {T("DbQueueSubscriptions")} s WHERE {True(C("s", "Enabled"))}" +
+            $" AND ({C("s", "PackageId")} IS NULL OR EXISTS (SELECT 1 FROM {T("PluginChannels")} c WHERE {C("c", "PackageId")} = {C("s", "PackageId")} AND {C("c", "ActiveVersion")} IS NOT NULL)))" +
+            $" AND ({C("m", "SessionId")} IS NULL" +
+            $" OR NOT EXISTS (SELECT 1 FROM {T("DbQueues")} q WHERE {C("q", "Name")} = {C("m", "QueueName")} AND {True(C("q", "RequiresSession"))})" +
+            $" OR (NOT EXISTS (SELECT 1 FROM {T("DbQueueMessages")} p WHERE {C("p", "SubscriptionId")} = {C("m", "SubscriptionId")} AND {C("p", "SessionId")} = {C("m", "SessionId")}" +
+            $" AND {C("p", "State")} = {Str(DbQueueStates.Ready)} AND {C("p", "SequenceNumber")} < {C("m", "SequenceNumber")})" +
+            $" AND NOT EXISTS (SELECT 1 FROM {T("DbQueueSessions")} r WHERE {C("r", "QueueName")} = {C("m", "QueueName")} AND {C("r", "SubscriptionId")} = {subscriptionKey}" +
+            $" AND {C("r", "SessionId")} = {C("m", "SessionId")} AND {C("r", "InFlightJobId")} IS NOT NULL)))";
+        var sql = !locked ? $"SELECT m.* FROM {T("DbQueueMessages")} m{where}"
+            : npgsql ? $"SELECT m.* FROM {T("DbQueueMessages")} m{where} ORDER BY {C("m", "SequenceNumber")} LIMIT {DbQueueLimits.MaxBatch} FOR UPDATE OF m SKIP LOCKED"
+            : mssql ? $"SELECT TOP ({DbQueueLimits.MaxBatch}) m.* FROM {T("DbQueueMessages")} m WITH (UPDLOCK, READPAST, ROWLOCK){where} ORDER BY {C("m", "SequenceNumber")}"
+            // SQLite is single-node with one relay per process.
+            : $"SELECT m.* FROM {T("DbQueueMessages")} m{where} ORDER BY {C("m", "SequenceNumber")} LIMIT {DbQueueLimits.MaxBatch}";
+        return FormattableStringFactory.Create(sql, now);
     }
 
     /// <summary>In the completion transaction of a delivery job: a terminal outcome frees its session for the next message.</summary>

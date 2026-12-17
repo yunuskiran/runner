@@ -48,6 +48,10 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
                 .SetProperty(x => x.PendingStateJson, (string?)null).SetProperty(x => x.PendingStateLeaseToken, (Guid?)null)
                 .SetProperty(x => x.UpdatedUtc, now), ct);
         if (locked != 1) return null;
+        // Takeover: a previous owner's message locks return to the queue now, so the new owner resumes in send order and the
+        // old owner's settlements no longer apply (its later complete reports dbqueue_lock_lost).
+        await DbQueueReceiver.Release(db.Set<DbQueueMessage>().Where(x => x.QueueName == queue.Name && x.SubscriptionId == null && x.SessionId == sessionId &&
+            x.State == DbQueueStates.Locked && x.LockOwnerLeaseToken != job.LeaseToken), ct);
         work.Mark(job.LeaseToken!.Value);
         await transaction.CommitAsync(ct);
         return new AcceptedSession(sessionId, token.ToString("N"), until);
@@ -103,13 +107,22 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
             x.LockOwnerLeaseToken == job.LeaseToken && x.LockedUntilUtc > now);
     }
 
-    internal static async Task<string> OwnedSessionAsync(RunnerDb db, string queue, string sessionLock, Job job, DateTime now, CancellationToken ct) =>
-        await Owned(db, queue, sessionLock, job, now).Select(x => x.SessionId).SingleOrDefaultAsync(ct) ?? throw DbQueueLimits.Error("dbqueue_session_lock_lost");
+    /// <summary>
+    /// Inside the receive transaction: touches the owned session row, holding its row lock until commit, so a takeover
+    /// (which updates the same row and then releases the old owner's message locks) cannot interleave with this receive.
+    /// </summary>
+    internal static async Task<string> HoldSessionAsync(RunnerDb db, string queue, string sessionLock, Job job, DateTime now, CancellationToken ct)
+    {
+        if (await Owned(db, queue, sessionLock, job, now).ExecuteUpdateAsync(s => s.SetProperty(x => x.UpdatedUtc, now), ct) != 1)
+            throw DbQueueLimits.Error("dbqueue_session_lock_lost");
+        return await Owned(db, queue, sessionLock, job, now).Select(x => x.SessionId).SingleAsync(ct);
+    }
 
     /// <summary>In the completion transaction: keep pending state on success, then release every session lock of the attempt.</summary>
     internal static async Task CompleteSessionsAsync(RunnerDb db, Job job, bool succeeded, DateTime now, CancellationToken ct)
     {
-        var rows = db.Set<DbQueueSessionRow>();
+        // Pending state is written only by the lock owner, so both kinds of row are found through the indexed owner job.
+        var rows = db.Set<DbQueueSessionRow>().Where(x => x.LockOwnerJobId == job.Id);
         if (succeeded)
             await rows.Where(x => x.PendingStateLeaseToken == job.LeaseToken)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.StateJson, x => x.PendingStateJson), ct);
@@ -122,17 +135,18 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
                 .SetProperty(x => x.UpdatedUtc, now), ct);
     }
 
-    /// <summary>Bounded: drops idle queue-session rows that hold no lock, state or messages.</summary>
+    /// <summary>Bounded: drops idle session rows (queue and topic) that hold no lock, state, job in flight or messages.</summary>
     internal static async Task<int> MaintainAsync(RunnerDb db, CancellationToken ct)
     {
         var idle = await db.Set<DbQueueSessionRow>().AsNoTracking()
-            .Where(x => x.SubscriptionId == "" && x.LockToken == null && x.StateJson == null && x.PendingStateLeaseToken == null && x.InFlightJobId == null &&
+            .Where(x => x.LockToken == null && x.StateJson == null && x.PendingStateLeaseToken == null && x.InFlightJobId == null &&
                 !db.Set<DbQueueMessage>().Any(m => m.QueueName == x.QueueName && m.SessionId == x.SessionId))
             .Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         var removed = 0;
         foreach (var row in idle)
-            removed += await db.Set<DbQueueSessionRow>().Where(x => x.QueueName == row.QueueName && x.SubscriptionId == "" && x.SessionId == row.SessionId &&
-                x.LockToken == null && x.StateJson == null && x.PendingStateLeaseToken == null).ExecuteDeleteAsync(ct);
+            removed += await db.Set<DbQueueSessionRow>().Where(x => x.QueueName == row.QueueName && x.SubscriptionId == row.SubscriptionId &&
+                x.SessionId == row.SessionId && x.LockToken == null && x.StateJson == null && x.PendingStateLeaseToken == null && x.InFlightJobId == null)
+                .ExecuteDeleteAsync(ct);
         return removed;
     }
 }
