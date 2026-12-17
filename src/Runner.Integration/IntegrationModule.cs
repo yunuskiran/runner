@@ -19,6 +19,11 @@ public sealed class IntegrationModule : IRunnerModule
 {
     public const int SchemaVersion = 9;
     public string Name => "integration";
+    public string Title => "Integrations";
+    public void ConfigureServices(IServiceCollection services, IConfiguration configuration) => services.AddRunnerIntegration(configuration);
+    public void MapEndpoints(RouteGroupBuilder api) => api.MapIntegrations();
+    public IReadOnlyList<string> AdminWritePrefixes => ["/api/integrations"];
+    public ModuleDashboard Dashboard => new(typeof(IntegrationModule).Assembly, "Runner.Integration.integration.js");
     public void ConfigureModel(ModelBuilder builder)
     {
         var record = builder.Entity<IntegrationRecord>();
@@ -71,9 +76,9 @@ public sealed record ResetWatermark(string? Watermark);
 
 public static class IntegrationRegistration
 {
-    public static IServiceCollection AddRunnerIntegration(this IServiceCollection services)
+    public static IServiceCollection AddRunnerIntegration(this IServiceCollection services, IConfiguration configuration)
     {
-        RunnerModules.Register(new IntegrationModule());
+        services.AddFlowConnectors(configuration);
         services.AddSingleton<IntegrationRunner>();
         services.AddScoped<IntegrationJobHandler>();
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<IntegrationJobHandler>());

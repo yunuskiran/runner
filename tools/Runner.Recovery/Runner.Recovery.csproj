@@ -1,4 +1,4 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><OutputType>Exe</OutputType><IsPackable>false</IsPackable></PropertyGroup>
-  <ItemGroup><ProjectReference Include="../../src/Runner.Engine/Runner.Engine.csproj" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../../src/Runner.Engine/Runner.Engine.csproj" /><ProjectReference Include="../../src/Runner.Scripting/Runner.Scripting.csproj" /></ItemGroup>
 </Project>

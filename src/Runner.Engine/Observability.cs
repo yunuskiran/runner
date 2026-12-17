@@ -77,9 +77,3 @@ public static class ExecutionJournal
             """, ct);
     }
 }
-
-public sealed class FunctionLog(JobContext context)
-{
-    public Task InfoAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Information", message, ct) ?? Task.CompletedTask;
-    public Task WarningAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Warning", message, ct) ?? Task.CompletedTask;
-}

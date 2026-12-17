@@ -1,20 +1,39 @@
 using System.Collections.Immutable;
 using System.Reflection;
 using System.Text.Json;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Infrastructure;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 namespace Runner.Engine;
 
 /// <summary>
-/// An optional feature assembly (flows, data integration, ...) that contributes entities to <see cref="RunnerDb"/>
-/// and versioned schema upgrades. Modules are trusted host code, registered at startup before the first context.
+/// An optional feature assembly (scripting, ready-to-run operations, flows, data integration, ...) built on the core
+/// engine. A module contributes entities and versioned upgrades, services and job handlers, API endpoints, payload
+/// validation and a dashboard screen. Modules are trusted host code, linked by the host and enabled by configuration
+/// (<c>Modules:&lt;Name&gt;:Enabled</c>); they are not a sandbox.
 /// </summary>
 public interface IRunnerModule
 {
+    /// <summary>Stable lower-case identifier, also used in configuration and the dashboard script URL.</summary>
     string Name { get; }
+    /// <summary>Operator-facing name for the dashboard navigation.</summary>
+    string Title => Name;
     void ConfigureModel(ModelBuilder builder);
     IReadOnlyList<ModuleUpgrade> Upgrades { get; }
+    /// <summary>Registers services, job handlers (<c>IJobHandler</c>) and payload validators.</summary>
+    void ConfigureServices(IServiceCollection services, IConfiguration configuration) { }
+    /// <summary>Maps endpoints under the authenticated <c>/api</c> group.</summary>
+    void MapEndpoints(RouteGroupBuilder api) { }
+    /// <summary>API path prefixes (for example <c>/api/flows</c>) whose writes require the Admin role.</summary>
+    IReadOnlyList<string> AdminWritePrefixes => [];
+    /// <summary>Embedded dashboard script that renders the module's screen, or null for a module without UI.</summary>
+    ModuleDashboard? Dashboard => null;
 }
+
+/// <summary>A dashboard script embedded in the module assembly, served as <c>/modules/{name}.js</c> to signed-in users.</summary>
+public sealed record ModuleDashboard(Assembly Assembly, string ResourceName);
 
 /// <summary>
 /// A repeatable module upgrade recorded in the shared <c>__RunnerSchema</c> ledger. The script is applied only when

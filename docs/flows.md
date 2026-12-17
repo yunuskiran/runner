@@ -75,6 +75,8 @@ Connections are named in configuration. Secrets never appear in flow definitions
 
 Database actions use the existing `Operations:Connections` entries.
 
+An SMTP connection with a `UserName` must keep `EnableSsl` true; otherwise the server refuses to send the credentials (`flow_smtp_credentials_require_tls`) and the dashboard lists the connection as having incomplete settings.
+
 - **HTTP:** HTTP paths are resolved strictly under the connection base address. A different scheme, host or port, or a path that escapes the base, is rejected, and redirects are not followed.
 - **Database:** SQL text is static: `{{` is rejected in `commandText`, so values must go through `parameters`.
 - **Audit:** The audit log records the flow name, version and definition hash, never the definition.

@@ -61,7 +61,6 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<ExecutionAttempt> Attempts => Set<ExecutionAttempt>();
     public DbSet<JobLog> JobLogs => Set<JobLog>();
     public DbSet<JobAlert> Alerts => Set<JobAlert>();
-    public DbSet<FunctionDefinition> Functions => Set<FunctionDefinition>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
@@ -101,9 +100,6 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<JobLog>().HasIndex(x => x.TimestampUtc);
         b.Entity<JobAlert>().HasIndex(x => new { x.DeliveryState, x.NextDeliveryUtc });
         b.Entity<JobAlert>().HasIndex(x => x.CreatedUtc);
-        b.Entity<FunctionDefinition>().HasIndex(x => new { x.Name, x.Version }).IsUnique();
-        b.Entity<FunctionDefinition>().Property(x => x.Name).HasMaxLength(120);
-        b.Entity<FunctionDefinition>().Property(x => x.SourceHash).HasMaxLength(64);
         b.Entity<Job>().HasIndex(x => new { x.State, x.AvailableUtc });
         b.Entity<Job>().HasIndex(x => x.LeaseUntilUtc);
         b.Entity<Job>().HasIndex(x => x.CreatedUtc);

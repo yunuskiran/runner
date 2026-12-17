@@ -65,7 +65,7 @@ public static class PlatformEndpoints
             return Results.Ok(new { workflow, jobs, dependencies });
         });
         api.MapPost("/workflows", async (SubmitWorkflow input, HandlerCatalog catalog, PackageManager packages,
-            DatabaseCommands database, ApplicationCommands applications, IDbContextFactory<RunnerDb> factory, IOptions<RunnerOptions> options, ClusterClock clock, CancellationToken ct) =>
+            HttpContext context, IDbContextFactory<RunnerDb> factory, IOptions<RunnerOptions> options, ClusterClock clock, CancellationToken ct) =>
         {
             if (input.Steps is null || input.Steps.Any(x => x is null || string.IsNullOrWhiteSpace(x.Key)) || string.IsNullOrWhiteSpace(input.Name) || input.Name.Length > 120) return Results.BadRequest();
             try { WorkflowService.Validate(input.Steps.ToDictionary(x => x.Key, x => x.DependsOn ?? [], StringComparer.Ordinal)); }
@@ -79,7 +79,7 @@ public static class PlatformEndpoints
                 if (job is null || job.Type is null || !catalog.Types.ContainsKey(job.Type) || job.Payload.ValueKind != JsonValueKind.Object ||
                     System.Text.Encoding.UTF8.GetByteCount(job.Payload.GetRawText()) > 65536 || job.MaxAttempts is < 1 or > 20 ||
                     job.Priority is < -10 or > 10 || !Admission.ValidQueue(job.Queue) || job.DelaySeconds is < 0 or > 31536000 || job.IdempotencyKey is not null ||
-                    !OperationEndpoints.ValidPayload(job.Type, job.Payload, database, applications) || !await FunctionEndpoints.ValidPayloadAsync(job.Type, job.Payload, db, ct)) return Results.BadRequest();
+                    await HostModules.PayloadErrorAsync(context.RequestServices, job.Type, job.Payload, db, ct) is not null) return Results.BadRequest();
                 PluginRequest? plugin = null;
                 try { if (job.Type == PackageJobHandler.JobType) plugin = await packages.PinAsync(job.Payload, ct); }
                 catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }

@@ -66,18 +66,5 @@ public static class OperationEndpoints
             .OrderBy(g => g.Key.JobType).ThenBy(g => g.Key.Outcome)
             .Select(g => new ExecutionSummary(g.Key.JobType, g.Key.Outcome, g.Count(), g.Average(x => x.DurationMilliseconds) ?? 0)).ToListAsync(ct), ct);
     }
-    public static bool ValidPayload(string type, JsonElement payload, DatabaseCommands database, ApplicationCommands apps)
-    {
-        try
-        {
-            return type switch
-            {
-                DatabaseJobHandler.JobType => database.IsValid(payload.Deserialize<DatabaseRequest>(JsonSerializerOptions.Web)),
-                ProcessJobHandler.JobType => apps.IsValid(payload.Deserialize<ProcessRequest>(JsonSerializerOptions.Web)),
-                _ => true
-            };
-        }
-        catch (JsonException) { return false; }
-    }
 }
 public sealed record ExecutionSummary(string JobType, string Outcome, int Count, double AverageDurationMs);
