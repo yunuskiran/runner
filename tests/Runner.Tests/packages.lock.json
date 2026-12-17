@@ -487,6 +487,12 @@
           "System.Security.Cryptography.Pkcs": "[10.0.14, )"
         }
       },
+      "runner.flows": {
+        "type": "Project",
+        "dependencies": {
+          "Runner.Engine": "[1.0.0, )"
+        }
+      },
       "Runner.PluginSdk": {
         "type": "Project"
       }

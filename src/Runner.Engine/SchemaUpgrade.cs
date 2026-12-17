@@ -156,6 +156,53 @@ public static class SchemaUpgrade
         await RecordVersionAsync(db, 6, ct); await tx.CommitAsync(ct);
     }
 
+    /// <summary>Version 7: durable job checkpoints used by flows and other long-running modules.</summary>
+    public static async Task ApplyCheckpointsAsync(RunnerDb db, CancellationToken ct = default)
+    {
+        await ApplyPlatformAsync(db, ct);
+        await ApplyVersionAsync(db, new ModuleUpgrade(7, "Checkpoints", typeof(SchemaUpgrade).Assembly, "Runner.Engine.Migrations.007-checkpoints",
+            async (d, token) => await d.Checkpoints.AsNoTracking().OrderBy(x => x.JobId).Take(1).ToListAsync(token)), ct);
+    }
+
+    /// <summary>Core versions 2–7, then every registered module upgrade in version order. Repeatable.</summary>
+    public static async Task ApplyAllAsync(RunnerDb db, CancellationToken ct = default)
+    {
+        await ApplyCheckpointsAsync(db, ct);
+        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).OrderBy(x => x.Version).ToList();
+        if (upgrades.Select(x => x.Version).Distinct().Count() != upgrades.Count || upgrades.Any(x => x.Version <= 7))
+            throw new InvalidOperationException("Module schema versions must be unique and greater than 7");
+        foreach (var upgrade in upgrades) await ApplyVersionAsync(db, upgrade, ct);
+    }
+
+    public static async Task ApplyVersionAsync(RunnerDb db, ModuleUpgrade upgrade, CancellationToken ct)
+    {
+        var mssql = db.Database.IsSqlServer(); var pg = db.Database.IsNpgsql();
+        await db.Database.OpenConnectionAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await using var command = db.Database.GetDbConnection().CreateCommand();
+        command.Transaction = tx.GetDbTransaction();
+        var probe = command.CreateParameter(); probe.ParameterName = mssql ? "@table" : pg ? "@table" : "$table"; probe.Value = upgrade.ProbeTable;
+        command.Parameters.Add(probe);
+        command.CommandText = mssql
+            ? "SELECT name FROM sys.tables WHERE schema_id = SCHEMA_ID(N'dbo') AND name = @table"
+            : pg ? "SELECT table_name FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = @table"
+            : "SELECT name FROM sqlite_master WHERE type='table' AND name = $table";
+        if (await command.ExecuteScalarAsync(ct) is null)
+        {
+            command.Parameters.Clear();
+            var provider = mssql ? "mssql" : pg ? "postgres" : "sqlite";
+            await using var stream = upgrade.ResourceAssembly.GetManifestResourceStream($"{upgrade.ResourcePrefix}.{provider}.sql")
+                ?? throw new InvalidOperationException("Upgrade resource missing: " + upgrade.ResourcePrefix);
+            using var reader = new StreamReader(stream);
+            var sql = await reader.ReadToEndAsync(ct);
+            foreach (var batch in mssql ? sql.Split("\nGO", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries) : [sql])
+            { command.CommandText = batch; await command.ExecuteNonQueryAsync(ct); }
+        }
+        await upgrade.VerifyAsync(db, ct);
+        await RecordVersionAsync(db, upgrade.Version, ct);
+        await tx.CommitAsync(ct);
+    }
+
     private static Task<int> RecordVersionAsync(RunnerDb db, int version, CancellationToken ct) => db.Database.IsSqlServer()
         ? db.Database.ExecuteSqlInterpolatedAsync($"IF NOT EXISTS (SELECT 1 FROM [dbo].[__RunnerSchema] WITH (UPDLOCK, HOLDLOCK) WHERE [Version] = {version}) INSERT INTO [dbo].[__RunnerSchema] ([Version]) VALUES ({version})", ct)
         : db.Database.ExecuteSqlInterpolatedAsync($"INSERT INTO \"__RunnerSchema\" (\"Version\") VALUES ({version}) ON CONFLICT (\"Version\") DO NOTHING", ct);

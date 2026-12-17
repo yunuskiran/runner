@@ -102,7 +102,7 @@ public sealed class RunnerSecurity
         // Routing matches literal segments case-insensitively, so role prefixes must too (POST /api/Functions is Admin-only).
         bool Under(string prefix) => context.Request.Path.StartsWithSegments(prefix, StringComparison.OrdinalIgnoreCase);
         var logout = context.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase);
-        var role = Under("/api/audit") || (write && new[] { "/api/packages", "/api/functions", "/api/nodes" }.Any(Under)) ? "Admin" : write && !logout ? "Operator" : "Viewer";
+        var role = Under("/api/audit") || (write && new[] { "/api/packages", "/api/functions", "/api/nodes", "/api/flows" }.Any(Under)) ? "Admin" : write && !logout ? "Operator" : "Viewer";
         var allowed = logout || context.User.IsInRole(role);
         if (!write && allowed) { await next(context); return; }
         var factory = context.RequestServices.GetRequiredService<IDbContextFactory<RunnerDb>>();

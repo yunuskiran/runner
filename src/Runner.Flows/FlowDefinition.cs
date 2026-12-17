@@ -1,0 +1,119 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using System.Text.RegularExpressions;
+namespace Runner.Flows;
+
+/// <summary>Stored, immutable flow version. Only <see cref="Enabled"/> may change after registration.</summary>
+public sealed class FlowRecord
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public string Name { get; set; } = "";
+    public int Version { get; set; }
+    public string DefinitionJson { get; set; } = "{}";
+    public string DefinitionHash { get; set; } = "";
+    public bool Enabled { get; set; } = true;
+    public DateTime CreatedUtc { get; set; } = DateTime.UtcNow;
+}
+
+/// <summary>Parsed flow: an ordered list of named actions, Logic Apps style.</summary>
+public sealed record FlowDocument(IReadOnlyList<FlowAction> Actions, bool Checkpoints);
+
+/// <summary>
+/// One action. <see cref="Settings"/> holds the raw JSON object; string values may contain <c>{{ expression }}</c>
+/// templates evaluated against <c>input</c>, <c>actions</c>, <c>item</c>, <c>index</c> and <c>run</c>.
+/// </summary>
+public sealed record FlowAction(string Name, string Type, JsonObject Settings, IReadOnlyList<FlowAction> Actions, IReadOnlyList<FlowAction> Else);
+
+public sealed class FlowValidationException(string message) : Exception(message);
+
+public static partial class FlowParser
+{
+    public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024;
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail"];
+
+    [GeneratedRegex("^[A-Za-z][A-Za-z0-9_]{0,63}$")] public static partial Regex ActionName();
+    [GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex FlowName();
+
+    public static FlowDocument Parse(string json)
+    {
+        if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxDefinitionBytes) throw new FlowValidationException("Flow definition exceeds 256 KiB");
+        JsonNode? root;
+        try { root = JsonNode.Parse(json, documentOptions: new JsonDocumentOptions { MaxDepth = 64 }); }
+        catch (JsonException) { throw new FlowValidationException("Flow definition must be valid JSON"); }
+        if (root is not JsonObject obj || obj["actions"] is not JsonArray actions) throw new FlowValidationException("Flow definition needs an 'actions' array");
+        var count = 0;
+        var parsed = ParseList(actions, 1, ref count, new HashSet<string>(StringComparer.Ordinal));
+        if (parsed.Count == 0) throw new FlowValidationException("Flow needs at least one action");
+        var checkpoints = obj["checkpoints"] is not JsonValue flag || flag.GetValueKind() != JsonValueKind.False;
+        return new FlowDocument(parsed, checkpoints);
+    }
+
+    private static List<FlowAction> ParseList(JsonArray array, int depth, ref int count, HashSet<string> names)
+    {
+        if (depth > MaxDepth) throw new FlowValidationException($"Flow nesting exceeds {MaxDepth} levels");
+        var result = new List<FlowAction>();
+        foreach (var node in array)
+        {
+            if (++count > MaxActions) throw new FlowValidationException($"Flow exceeds {MaxActions} actions");
+            if (node is not JsonObject action) throw new FlowValidationException("Every action must be an object");
+            var name = action["name"]?.GetValue<string>() ?? "";
+            var type = action["type"]?.GetValue<string>() ?? "";
+            // Names are unique across the whole flow so checkpoint paths and action references are unambiguous.
+            if (!ActionName().IsMatch(name) || !names.Add(name)) throw new FlowValidationException($"Action names must be unique identifiers: '{name}'");
+            if (!ActionTypes.Contains(type)) throw new FlowValidationException($"Action '{name}' has unknown type '{type}'");
+            var children = action["actions"] is JsonArray nested ? ParseList(nested, depth + 1, ref count, names) : [];
+            var otherwise = action["else"] is JsonArray alternative ? ParseList(alternative, depth + 1, ref count, names) : [];
+            var parsed = new FlowAction(name, type, action, children, otherwise);
+            ValidateAction(parsed);
+            result.Add(parsed);
+        }
+        return result;
+    }
+
+    private static void ValidateAction(FlowAction a)
+    {
+        string? Text(string key) => a.Settings[key] is JsonValue v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null;
+        void Require(bool ok, string message) { if (!ok) throw new FlowValidationException($"Action '{a.Name}': {message}"); }
+        switch (a.Type)
+        {
+            case "http":
+                Require(Text("connection") is { Length: > 0 }, "'connection' names a configured HTTP connection");
+                Require((Text("method") ?? "GET") is "GET" or "POST" or "PUT" or "PATCH" or "DELETE", "method must be GET, POST, PUT, PATCH or DELETE");
+                Require(Text("path") is { } path && !path.Contains("://", StringComparison.Ordinal) && !path.StartsWith("//", StringComparison.Ordinal),
+                    "'path' must be a relative path under the connection's base address");
+                Require(a.Settings["query"] is null or JsonObject, "'query' must be an object");
+                break;
+            case "database":
+                Require(Text("connection") is { Length: > 0 }, "'connection' names a configured Operations database connection");
+                // SQL text is never templated; values flow only through parameters.
+                Require(Text("commandText") is { Length: > 0 } sql && !sql.Contains("{{", StringComparison.Ordinal), "'commandText' is static SQL; pass values as parameters");
+                Require(a.Settings["parameters"] is null or JsonObject, "'parameters' must be an object");
+                Require((Text("mode") ?? "execute") is "execute" or "query" or "scalar", "mode must be execute, query or scalar");
+                break;
+            case "mail":
+                Require(Text("connection") is { Length: > 0 }, "'connection' names a configured SMTP connection");
+                Require(a.Settings["to"] is JsonArray { Count: > 0 and <= 50 }, "'to' must list 1–50 recipients");
+                Require(Text("subject") is not null && Text("body") is not null, "'subject' and 'body' are required");
+                break;
+            case "compose":
+                Require(a.Settings.ContainsKey("value"), "'value' is required");
+                break;
+            case "condition":
+                Require(a.Settings["if"] is JsonObject { } c && c["op"]?.GetValue<string>() is "equals" or "notEquals" or "greaterThan" or "lessThan" or "contains" or "exists" or "notExists",
+                    "'if' needs an op: equals, notEquals, greaterThan, lessThan, contains, exists or notExists");
+                Require(a.Actions.Count + a.Else.Count > 0, "needs 'actions' or 'else'");
+                break;
+            case "foreach":
+                Require(Text("items") is { Length: > 0 }, "'items' must be an expression that yields an array");
+                Require(a.Actions.Count > 0, "needs nested 'actions'");
+                Require(a.Settings["concurrency"] is null || (a.Settings["concurrency"]!.GetValueKind() == JsonValueKind.Number && a.Settings["concurrency"]!.GetValue<int>() is >= 1 and <= 20),
+                    "'concurrency' must be 1–20");
+                break;
+            case "fail":
+                Require(Text("code") is { } code && ActionName().IsMatch(code), "'code' must be an identifier");
+                break;
+        }
+        if (a.Type is not ("condition" or "foreach") && (a.Actions.Count > 0 || a.Else.Count > 0))
+            throw new FlowValidationException($"Action '{a.Name}': only condition and foreach may nest actions");
+    }
+}
