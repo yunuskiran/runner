@@ -13,8 +13,10 @@ public interface IJobStore
 }
 
 /// <summary>All ownership changes use conditional SQL updates; no process-local locks are required.</summary>
-public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<PackageOptions>? packages = null, IOptions<RunnerOptions>? runner = null, AlertSignals? alerts = null, ClusterClock? clock = null) : IJobStore
+public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<PackageOptions>? packages = null, IOptions<RunnerOptions>? runner = null, AlertSignals? alerts = null, ClusterClock? clock = null,
+    IEnumerable<IJobCompletionParticipant>? participants = null) : IJobStore
 {
+    private readonly IJobCompletionParticipant[] completionParticipants = participants?.ToArray() ?? [];
     private DateTime UtcNow => clock?.UtcNow ?? DateTime.UtcNow;
     private readonly bool packagesEnabled = packages?.Value.Enabled ?? true;
     public Task<Job?> ClaimAsync(string worker, DateTime now, TimeSpan lease, CancellationToken ct) =>
@@ -189,7 +191,8 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     public async Task<bool> CompleteAsync(Job job, DateTime now, string? errorCode, CancellationToken ct, string? resultJson = null)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        if (job.PackageId is null && PlainJobCommands.Supported(db))
+        var participating = completionParticipants.Where(x => x.HasWork(job)).ToArray();
+        if (job.PackageId is null && participating.Length == 0 && PlainJobCommands.Supported(db))
         {
             var plainState = errorCode is null ? JobState.Succeeded : job.Attempts >= job.MaxAttempts ? JobState.DeadLetter : JobState.Pending;
             var plainDelay = TimeSpan.FromSeconds(Math.Min(300, Math.Pow(2, Math.Min(job.Attempts, 8))) + Random.Shared.NextDouble() * 3);
@@ -216,6 +219,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 .SetProperty(x => x.LeaseToken, (Guid?)null).SetProperty(x => x.LeaseUntilUtc, (DateTime?)null), ct) == 1;
         if (!completed) return false;
         if (job.PackageId is not null) await PackageConcurrency.ReleaseAsync(db, job.PackageId, job.LeaseToken, ct);
+        foreach (var participant in participating) await participant.OnCompletingAsync(db, job, state, now, ct);
         var outcome = state == JobState.Pending ? "RetryScheduled" : state.ToString();
         await ExecutionJournal.FinishAttemptAsync(db, job.LeaseToken!.Value, now, outcome, errorCode, ct);
         ExecutionJournal.AddLog(db, job, errorCode is null ? "Execution succeeded" : $"Execution {outcome}: {errorCode}", now, errorCode is null ? "Information" : "Error");
