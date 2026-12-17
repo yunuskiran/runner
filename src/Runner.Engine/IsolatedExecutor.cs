@@ -85,7 +85,7 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
                             if (context.InvokeHostAsync is null) throw new JobExecutionException("host_operation_unknown");
                             reply = HostCallProtocol.Reply(id, "ok", await context.InvokeHostAsync(message.Op, message.Data ?? "null", io.Token));
                         }
-                        catch (JobExecutionException e) { reply = HostCallProtocol.Reply(id, "err", e.Code); }
+                        catch (RunnerOperationException e) { reply = HostCallProtocol.Reply(id, "err", e.Code); }
                         catch (OperationCanceledException) { reply = HostCallProtocol.Reply(id, "cancelled", ""); }
                         catch (Exception) { reply = HostCallProtocol.Reply(id, "err", "host_operation_failed"); }
                         await stdin.WaitAsync(io.Token);
@@ -268,7 +268,7 @@ public static class ChildExecution
         }
         catch (Exception e)
         {
-            await Send(new("error", e is JobExecutionException business ? business.Code : "handler_failed")); return 1;
+            await Send(new("error", e is RunnerOperationException business ? business.Code : "handler_failed")); return 1;
         }
     }
 }

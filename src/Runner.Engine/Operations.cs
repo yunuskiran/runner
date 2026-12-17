@@ -33,7 +33,8 @@ public sealed record DatabaseRequest(string Connection, string CommandText, Json
 public sealed record DatabaseResult(int? AffectedRows, object? Scalar, List<Dictionary<string, object?>>? Rows, bool Truncated);
 public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300);
 public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
-public sealed class JobExecutionException(string code) : Exception(code) { public string Code { get; } = code; }
+/// <summary>A job operation failure with a stable code; plugins observe it as <see cref="Runner.Contracts.RunnerOperationException"/>.</summary>
+public sealed class JobExecutionException(string code) : Runner.Contracts.RunnerOperationException(code);
 
 public sealed class DatabaseCommands(IOptions<OperationOptions> options)
 {

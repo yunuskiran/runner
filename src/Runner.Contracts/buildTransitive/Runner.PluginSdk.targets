@@ -6,4 +6,10 @@
       <RuntimeCopyLocalItems Remove="@(RuntimeCopyLocalItems)" Condition="'%(RuntimeCopyLocalItems.Filename)' == 'Runner.Contracts'" />
     </ItemGroup>
   </Target>
+  <!-- Publish re-resolves package assets; keep the host contract out when the SDK arrives transitively (e.g. via Runner.DbQueue.Abstractions). -->
+  <Target Name="RunnerPluginUseHostContractsOnPublish" AfterTargets="_ResolveCopyLocalAssetsForPublish">
+    <ItemGroup>
+      <_ResolvedCopyLocalPublishAssets Remove="@(_ResolvedCopyLocalPublishAssets)" Condition="'%(_ResolvedCopyLocalPublishAssets.Filename)' == 'Runner.Contracts'" />
+    </ItemGroup>
+  </Target>
 </Project>

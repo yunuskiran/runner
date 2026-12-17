@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Runner.Contracts;
+using Runner.DbQueue.Abstractions;
 
 namespace Example.NuGetPlugin;
 
@@ -14,6 +15,10 @@ public sealed class InvoicePlugin : IRunnerPlugin
         var startedUtc = DateTime.UtcNow;
         await Task.Delay(delay, cancellationToken);
         var finishedUtc = DateTime.UtcNow;
+        // Optional outbox notification: published only if this attempt succeeds (requires the dbqueue module).
+        if (payload.RootElement.TryGetProperty("notifyQueue", out var queue))
+            await context.GetDbQueue().SendAsync(queue.GetString()!, JsonSerializer.Serialize(new { context.JobId, processed = true }),
+                new DbQueueSendOptions(MessageId: context.JobId.ToString()), cancellationToken);
         context.ReportResult?.Invoke(JsonSerializer.Serialize(new { context.JobId, context.Attempt, processed = true, startedUtc, finishedUtc }));
     }
 }

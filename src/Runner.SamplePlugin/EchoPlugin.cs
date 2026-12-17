@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Runner.Contracts;
+using Runner.DbQueue.Abstractions;
 using Microsoft.Extensions.Logging;
 namespace Runner.SamplePlugin;
 
@@ -13,6 +14,13 @@ public sealed class EchoPlugin(ILogger<EchoPlugin>? logger = null) : IRunnerPlug
         {
             // Demonstrates the host-call channel: forward {"hostOp":..,"request":{..}} and report the host's JSON response.
             context.ReportResult?.Invoke(await invoke(operation.GetString()!, payload.RootElement.GetProperty("request").GetRawText(), cancellationToken));
+            return;
+        }
+        if (payload.RootElement.TryGetProperty("dbqueueSend", out var send))
+        {
+            // Demonstrates Runner.DbQueue.Abstractions: an outbox send published only if this attempt succeeds.
+            var messageId = await context.GetDbQueue().SendAsync(send.GetProperty("queue").GetString()!, send.GetProperty("body").GetString()!, ct: cancellationToken);
+            context.ReportResult?.Invoke(JsonSerializer.Serialize(new { messageId }));
             return;
         }
         var name = payload.RootElement.TryGetProperty("name", out var value) ? value.GetString() : "world";

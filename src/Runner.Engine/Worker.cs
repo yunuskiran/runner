@@ -147,7 +147,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             execution.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) { error = stopping.IsCancellationRequested ? "shutdown" : "cancelled_or_timed_out"; }
-        catch (JobExecutionException e) { error = e.Code; log.LogError("Job operation failed: {ErrorCode}", error); }
+        catch (RunnerOperationException e) { error = e.Code; log.LogError("Job operation failed: {ErrorCode}", error); }
         catch (Exception e) { error = "handler_failed"; log.LogError("Job handler failed: {ErrorType}", e.GetType().Name); }
         finally
         {

@@ -21,6 +21,10 @@ public sealed class DbQueueModule : IRunnerModule
         services.AddSingleton<DbQueueSessions>();
         services.AddSingleton<DbQueueRelay>();
         services.AddSingleton<IJobCompletionParticipant, DbQueueParticipant>();
+        services.AddSingleton(sp => DbQueueHostOperations.Create(
+            sp.GetRequiredService<DbQueueStore>(), sp.GetRequiredService<DbQueueReceiver>(), sp.GetRequiredService<DbQueueSessions>()));
+        foreach (var name in DbQueueHostOperations.Names)
+            services.AddSingleton<IHostOperation>(sp => sp.GetRequiredService<IReadOnlyList<IHostOperation>>().Single(x => x.Name == name));
         services.AddHostedService<DbQueueBackground>();
     }
 
