@@ -19,6 +19,8 @@ public static partial class DbQueueLimits
 public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWork work, ClusterClock? clock = null)
 {
     private DateTime UtcNow => clock?.UtcNow ?? DateTime.UtcNow;
+    /// <summary>Wakes the relay and waiting receivers after a change made outside a job (for example a requeue).</summary>
+    public void Pulse() => work.Pulse();
 
     /// <summary>Stages a message for the calling attempt; it is published only if that attempt succeeds. Returns the MessageId.</summary>
     public async Task<string> SendAsync(HostCall call, SendRequest request, CancellationToken ct)
@@ -26,11 +28,7 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         Validate(request);
         var job = call.Job;
         await using var db = await factory.CreateDbContextAsync(ct);
-        var queue = await db.Set<DbQueueEntity>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Queue, ct)
-            ?? throw DbQueueLimits.Error("dbqueue_unknown_queue");
-        if (!queue.Enabled) throw DbQueueLimits.Error("dbqueue_queue_disabled");
-        if (queue.RequiresSession && string.IsNullOrEmpty(request.SessionId)) throw DbQueueLimits.Error("dbqueue_session_required");
-        if (!queue.RequiresSession && request.SessionId is not null) throw DbQueueLimits.Error("dbqueue_session_not_enabled");
+        var queue = await CheckQueueAsync(db, request, ct);
         var messageId = request.MessageId ?? Guid.NewGuid().ToString("N");
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await JobStore.EnsureLeaseAsync(db, job, UtcNow, ct);
@@ -38,16 +36,29 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         // A repeated send of the same MessageId within one attempt is a no-op (for example a replayed step).
         if (await db.Set<DbQueueMessage>().AnyAsync(x => x.SourceLeaseToken == job.LeaseToken && x.QueueName == queue.Name &&
                 x.MessageId == messageId && x.State == DbQueueStates.Staged, ct)) return messageId;
-        db.Add(new DbQueueMessage
-        {
-            QueueName = queue.Name, MessageId = messageId, CorrelationId = request.CorrelationId, SessionId = request.SessionId,
-            Body = request.Body, PropertiesJson = request.Properties is { Count: > 0 } p ? JsonSerializer.Serialize(p) : null,
-            State = DbQueueStates.Staged, EnqueuedUtc = UtcNow, VisibleUtc = UtcNow, DelaySeconds = request.DelaySeconds,
-            TtlSeconds = request.TtlSeconds, SourceJobId = job.Id, SourceLeaseToken = job.LeaseToken
-        });
+        var row = NewRow(queue, request, messageId);
+        row.SourceJobId = job.Id; row.SourceLeaseToken = job.LeaseToken;
+        db.Add(row);
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
         return messageId;
     }
+
+    private static async Task<DbQueueEntity> CheckQueueAsync(RunnerDb db, SendRequest request, CancellationToken ct)
+    {
+        var queue = await db.Set<DbQueueEntity>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Queue, ct)
+            ?? throw DbQueueLimits.Error("dbqueue_unknown_queue");
+        if (!queue.Enabled) throw DbQueueLimits.Error("dbqueue_queue_disabled");
+        if (queue.RequiresSession && string.IsNullOrEmpty(request.SessionId)) throw DbQueueLimits.Error("dbqueue_session_required");
+        if (!queue.RequiresSession && request.SessionId is not null) throw DbQueueLimits.Error("dbqueue_session_not_enabled");
+        return queue;
+    }
+
+    private DbQueueMessage NewRow(DbQueueEntity queue, SendRequest request, string messageId) => new()
+    {
+        QueueName = queue.Name, MessageId = messageId, CorrelationId = request.CorrelationId, SessionId = request.SessionId,
+        Body = request.Body, PropertiesJson = request.Properties is { Count: > 0 } p ? JsonSerializer.Serialize(p) : null,
+        State = DbQueueStates.Staged, EnqueuedUtc = UtcNow, VisibleUtc = UtcNow, DelaySeconds = request.DelaySeconds, TtlSeconds = request.TtlSeconds
+    };
 
     private static void Validate(SendRequest request)
     {
@@ -76,20 +87,46 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         foreach (var row in rows)
         {
             if (!queues.TryGetValue(row.QueueName, out var queue)) { db.Remove(row); continue; } // Queue deleted meanwhile.
-            if (queue.DuplicateWindowSeconds > 0)
-            {
-                var seen = await db.Set<DbQueueDuplicate>().SingleOrDefaultAsync(x => x.QueueName == row.QueueName && x.MessageId == row.MessageId, ct);
-                if (seen is not null && seen.ExpiresUtc > now) { db.Remove(row); continue; }
-                if (seen is null) db.Add(new DbQueueDuplicate { QueueName = row.QueueName, MessageId = row.MessageId, ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds) });
-                else seen.ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds);
-            }
-            row.State = DbQueueStates.Ready;
-            row.EnqueuedUtc = now;
-            row.VisibleUtc = now.AddSeconds(row.DelaySeconds ?? 0);
-            var ttl = row.TtlSeconds ?? queue.DefaultTtlSeconds;
-            row.ExpiresUtc = ttl is { } seconds ? now.AddSeconds(seconds) : null;
-            row.SourceLeaseToken = null;
+            if (!await PublishAsync(db, queue, row, now, ct)) db.Remove(row);
         }
+    }
+
+    /// <summary>Makes a row Ready, honouring the duplicate window. Returns false when the MessageId is a recent duplicate.</summary>
+    private static async Task<bool> PublishAsync(RunnerDb db, DbQueueEntity queue, DbQueueMessage row, DateTime now, CancellationToken ct)
+    {
+        if (queue.DuplicateWindowSeconds > 0)
+        {
+            var seen = await db.Set<DbQueueDuplicate>().SingleOrDefaultAsync(x => x.QueueName == row.QueueName && x.MessageId == row.MessageId, ct);
+            if (seen is not null && seen.ExpiresUtc > now) return false;
+            if (seen is null) db.Add(new DbQueueDuplicate { QueueName = row.QueueName, MessageId = row.MessageId, ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds) });
+            else seen.ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds);
+        }
+        row.State = DbQueueStates.Ready;
+        row.EnqueuedUtc = now;
+        row.VisibleUtc = now.AddSeconds(row.DelaySeconds ?? 0);
+        var ttl = row.TtlSeconds ?? queue.DefaultTtlSeconds;
+        row.ExpiresUtc = ttl is { } seconds ? now.AddSeconds(seconds) : null;
+        row.SourceLeaseToken = null;
+        return true;
+    }
+
+    /// <summary>
+    /// Publishes immediately, outside any job (the dashboard's Operator test send). There is no outbox here: the message
+    /// is visible once this call returns. Returns the MessageId and whether it was published (false: duplicate).
+    /// </summary>
+    public async Task<(string MessageId, bool Published)> SendDirectAsync(SendRequest request, CancellationToken ct)
+    {
+        Validate(request);
+        await using var db = await factory.CreateDbContextAsync(ct);
+        var queue = await CheckQueueAsync(db, request, ct);
+        var row = NewRow(queue, request, request.MessageId ?? Guid.NewGuid().ToString("N"));
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (!await PublishAsync(db, queue, row, UtcNow, ct)) return (row.MessageId, false);
+        db.Add(row);
+        try { await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct); }
+        catch (DbUpdateException) { return (row.MessageId, false); } // A concurrent send of the same MessageId won the duplicate record.
+        work.Pulse();
+        return (row.MessageId, true);
     }
 
     /// <summary>Bounded cleanup: staged sends of attempts that no longer hold a running lease, and expired duplicate records.</summary>

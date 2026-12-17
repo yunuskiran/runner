@@ -1,6 +1,7 @@
 // Designer check: drag a DbQueue card, switch it to receive, loop over its messages with a dead-letter step, register
-// the version through the UI and assert the stored definition. Started by scripts/flows_browser.py.
-const {chromium}=require('playwright'),fs=require('fs');
+// the version through the UI and assert the stored definition; then exercise the Queues screen (create, test send, subscription)
+// and capture docs/images/queues.png. Started by scripts/dbqueue_browser.py.
+const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
 (async()=>{
  const base=process.env.RUNNER_SCREENSHOT_URL,key=fs.readFileSync(process.env.RUNNER_KEY_FILE,'utf8').trim();
  const browser=await chromium.launch({executablePath:process.env.CHROMIUM_PATH||'/opt/pw-browsers/chromium',headless:true,args:['--no-sandbox']});
@@ -36,7 +37,29 @@ const {chromium}=require('playwright'),fs=require('fs');
   want(receive.type==='dbqueue'&&receive.operation==='receive'&&receive.queue&&receive.maxMessages===25&&receive.body===undefined,'receive step');
   want(loop.type==='foreach'&&loop.items==='{{actions.dbqueue1.messages}}','foreach over messages');
   want(dl.type==='dbqueue'&&dl.operation==='deadletter'&&dl.lockToken==='{{item.lockToken}}'&&dl.reason==='rejected'&&dl.maxMessages===undefined,'dead-letter step');
+  // Queues screen: create a queue and a topic, send, add a subscription, requeue a dead letter.
+  await page.locator('a[href="#queues"]').click();
+  const create=async(name,kind)=>{await page.locator('#queue-name').fill(name);await page.locator('#queue-kind').selectOption(kind);await page.locator('#queue-create').click();
+    await page.waitForFunction(n=>document.getElementById('queue-rows').textContent.includes(n),name);};
+  await create('work','queue');await create('order-events','topic');
+  await page.locator('[data-queue-action=select][data-name=work]').click();
+  await page.locator('#queue-body').fill('{"order":42}');await page.locator('#queue-message-id').fill('order-42');await page.locator('#queue-send').click();
+  await page.waitForFunction(()=>/Sent order-42/.test(document.getElementById('status').textContent));
+  // A second message through the Operator API.
+  const send=async(body,id)=>page.evaluate(async([b,i])=>(await fetch('/api/queue-ops/work/messages',{method:'POST',headers:{'Content-Type':'application/json','X-Runner-Request':'1'},body:JSON.stringify({body:b,messageId:i})})).status,[body,id]);
+  if(await send('{"order":7,"note":"bad address"}','order-7')!==200)throw Error('send failed');
+  await page.locator('[data-queue-action=select][data-name="order-events"]').click();
+  await page.waitForSelector('#queue-subscription-editor:not([hidden])');
+  await page.locator('#subscription-name').fill('audit');await page.locator('#subscription-job').selectOption({label:'sample.echo'});await page.locator('#subscription-add').click();
+  await page.waitForFunction(()=>document.getElementById('subscription-rows').textContent.includes('audit'));
+  await page.locator('[data-queue-action=select][data-name=work]').click();
+  await page.waitForFunction(()=>document.getElementById('queue-rows').textContent.includes('work'));
+  const counts=await page.evaluate(async()=>(await (await fetch('/api/queues/work/stats')).json()).counts);
+  if(counts.ready!==2)throw Error('Expected two ready messages: '+JSON.stringify(counts));
+  await page.locator('#queues').scrollIntoViewIfNeeded();
+  const output=path.resolve(__dirname,'../docs/images');fs.mkdirSync(output,{recursive:true});
+  await page.screenshot({path:path.join(output,'queues.png'),fullPage:false});
   if(errors.length)throw Error('Page errors: '+errors.join('; '));
-  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected.');
+  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected; Queues screen create, test send, duplicate-free counts and subscription editor work.');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

@@ -11,6 +11,7 @@ public sealed class DbQueueModule : IRunnerModule
     public string Name => "dbqueue";
     public string Title => "Queues";
     public IReadOnlyList<string> AdminWritePrefixes => ["/api/queues"];
+    public void MapEndpoints(Microsoft.AspNetCore.Routing.RouteGroupBuilder api) => api.MapDbQueue();
     public ModuleDashboard Dashboard => new(typeof(DbQueueModule).Assembly, "Runner.DbQueue.queues.js");
 
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
@@ -25,6 +26,7 @@ public sealed class DbQueueModule : IRunnerModule
             sp.GetRequiredService<DbQueueStore>(), sp.GetRequiredService<DbQueueReceiver>(), sp.GetRequiredService<DbQueueSessions>()));
         foreach (var name in DbQueueHostOperations.Names)
             services.AddSingleton<IHostOperation>(sp => sp.GetRequiredService<IReadOnlyList<IHostOperation>>().Single(x => x.Name == name));
+        services.AddSingleton<DbQueueAdmin>();
         services.AddHostedService<DbQueueBackground>();
     }
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box smoke test: launch a real host with isolated state, assert behavior, clean up."""
-import http.cookiejar, json, os, pathlib, re, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.error
+import uuid, http.cookiejar, json, os, pathlib, re, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.error
 import http.server, threading, hmac, hashlib
 root = pathlib.Path(__file__).resolve().parents[1]
 dotnet = os.environ.get('DOTNET_COMMAND', 'dotnet')
@@ -9,6 +9,7 @@ with socket.socket() as sock:
 base = f'http://127.0.0.1:{port}'
 key = secrets.token_hex(32)
 operator_key = secrets.token_hex(32)
+viewer_key = secrets.token_hex(32)
 operations = os.environ.get('SMOKE_OPERATIONS', 'false').lower() == 'true'
 deliveries = []
 class AlertReceiver(http.server.BaseHTTPRequestHandler):
@@ -24,9 +25,9 @@ receiver=http.server.ThreadingHTTPServer(('127.0.0.1',0),AlertReceiver) if opera
 if receiver: threading.Thread(target=receiver.serve_forever,daemon=True).start()
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Development', ASPNETCORE_URLS=base,
-               Security__ApiKey=key, Security__ApiKeys__smokeoperator__Role='Operator', Security__ApiKeys__smokeoperator__Key=operator_key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
+               Security__ApiKey=key, Security__ApiKeys__smokeoperator__Role='Operator', Security__ApiKeys__smokeoperator__Key=operator_key, Security__ApiKeys__smokeviewer__Role='Viewer', Security__ApiKeys__smokeviewer__Key=viewer_key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
                Storage__ConnectionString='Data Source='+tmp+'/jobs.db;Default Timeout=30', Runner__PollMilliseconds='100',
-               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2')
+               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Modules__dbqueue__Enabled=os.environ.get('SMOKE_DBQUEUE', 'true'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2')
     if os.environ.get('SMOKE_MSSQL') and os.environ.get('SMOKE_POSTGRES'):raise ValueError('Select one smoke storage provider')
     if os.environ.get('SMOKE_MSSQL'):env.update(Storage__Provider='Mssql',Storage__ConnectionString=os.environ['SMOKE_MSSQL'])
     if os.environ.get('SMOKE_POSTGRES'):
@@ -70,10 +71,36 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request('/api/jobs',headers={'X-Runner-Key':'bad'})[0]==401
         # Role prefixes match like routing does (case-insensitive segments): an Operator must not reach Admin paths by changing case.
         operator={'X-Runner-Key':operator_key}
-        for path in ['/api/flows','/api/FLOWS/','/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows','/api/Integrations']:
+        for path in ['/api/flows','/api/FLOWS/','/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows','/api/Integrations']+(['/api/Queues','/api/QUEUES/x/subscriptions'] if os.environ.get('SMOKE_DBQUEUE', 'true').lower() == 'true' else []):
             assert request(path,'POST',{},auth=False,headers=operator)[0]==403, path
         assert request('/api/Audit',auth=False,headers=operator)[0]==403
         assert request('/api/jobs?page=0',auth=False,headers=operator)[0]==200
+        dbqueue = os.environ.get('SMOKE_DBQUEUE', 'true').lower() == 'true'
+        if not dbqueue:
+            assert request('/api/queues')[0] == 404 and request('/api/queue-ops/x/messages','POST',{'body':'x'})[0] == 404
+            assert 'dbqueue' not in [m['name'] for m in request('/api/modules')[1]]
+        else:
+            viewer={'X-Runner-Key':viewer_key}
+            queue='smoke.'+secrets.token_hex(6)
+            assert request('/api/queues','POST',{'name':queue,'kind':'queue'},auth=False,headers=operator)[0]==403
+            assert request('/api/queues','POST',{'name':queue,'kind':'queue'})[0]==201
+            assert request(f'/api/queue-ops/{queue}/messages','POST',{'body':'x'},auth=False,headers=viewer)[0]==403
+            assert request(f'/api/queue-ops/{queue}/deadletters/{uuid.uuid4()}/requeue','POST',auth=False,headers=viewer)[0]==403
+            assert request(f'/api/queues/{queue}/deadletters',auth=False,headers=viewer)[0]==200
+            code, sent=request(f'/api/queue-ops/{queue}/messages','POST',{'body':'{"n":1}','messageId':'smoke-1'},auth=False,headers=operator)
+            assert code==200 and sent=={'messageId':'smoke-1','published':True}, sent
+            assert request(f'/api/queue-ops/{queue}/messages','POST',{'body':'{"n":1}','messageId':'smoke-1'},auth=False,headers=operator)[1]['published'] is False
+            assert request(f'/api/queues/{queue}/stats')[1]['counts']['ready']==1
+            # Receive through a flow job: the message is completed when the flow succeeds.
+            flow={'actions':[{'name':'r','type':'dbqueue','operation':'receive','queue':queue,'maxMessages':5},
+                             {'name':'each','type':'foreach','items':'{{actions.r.messages}}','actions':[{'name':'seen','type':'compose','value':'{{item.body}}'}]}]}
+            assert request('/api/flows','POST',{'name':queue,'version':1,'definition':flow})[0]==201
+            code, drain=request('/api/jobs','POST',{'type':'runner.flow','payload':{'flow':queue,'version':1},'maxAttempts':1}); assert code==201,drain
+            wait_job(drain['id'],'Succeeded')
+            assert request(f'/api/queues/{queue}/stats')[1]['counts']=={'ready':0,'locked':0,'scheduled':0,'deadLetter':0,'staged':0}
+            audit=json.dumps(request('/api/audit?page=0')[1])
+            assert '{\\"n\\":1}' not in audit and '"n":1' not in audit, 'audit must not contain message bodies'
+            print('PASS: DbQueue roles (Admin definitions, Operator test send, Viewer read-only), duplicate window, flow receive completes on success, body-free audit')
         assert request('/api/jobs','POST',{},headers={'X-Runner-Request':''})[0]==400
         scripting = os.environ.get('SMOKE_SCRIPTING', 'false').lower() == 'true'
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
