@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies versions 2–6, including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -412,6 +412,18 @@ dotnet Runner.Host.dll --upgrade-platform
 
 This applies the version 2 functions, version 3 attempt/log/alert tables and version 4 package management tables when needed, preserves existing jobs/functions, and records applied versions. It is safe to rerun. Fresh databases include the new tables; the development script handles bootstrap/upgrade. Use a separate DDL deployment identity, then run with a restricted DML identity.
 
+## Core and modules
+
+Runner is a small core (jobs, leases, schedules, workflows, nodes, packages, security) plus optional modules: ready-to-run operations, C# scripting, flows and data integration. Each module ships its own tables, endpoints, validation and dashboard screen, and can be turned off with `Modules__<name>__Enabled=false`. See [docs/modules.md](docs/modules.md).
+
+## Automation flows
+
+Chain HTTP calls, loops, conditions, database commands and mail into durable, checkpointed jobs, defined and scheduled from the dashboard **Flows** screen. See [docs/flows.md](docs/flows.md).
+
+## Scheduled data integration
+
+ODI-style database → database and endpoint → database loads with incremental watermarks, batched insert/upsert and cron schedules, defined from the dashboard **Integrations** screen. See [docs/integration.md](docs/integration.md).
+
 ## Database-registered C# functions (Roslyn)
 
 Enable scripting explicitly on **all** participating API and worker instances:
@@ -553,6 +565,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Runner__Concurrency` | 4, allowed range 1–128 |
 | `Runner__PollMilliseconds` | 1000, minimum 100; adaptive idle delay starts here |
 | `Runner__MaxIdlePollSeconds` | 30; cap on cross-node discovery latency while idle |
+| `Runner__BusyPollMilliseconds` | 50, 0–PollMilliseconds; first retry delay after work was found (doubles until PollMilliseconds) |
 | `Runner__NodeHeartbeatSeconds` | 10; shared node status and database clock sampling |
 | `Runner__SchedulerSeconds` | 5; leased scheduler/recovery cycle |
 | `Runner__MaintenanceSeconds` | 300; normal retention interval, faster bounded catch-up when needed |
@@ -613,7 +626,7 @@ For initial schema setup, run `dotnet Runner.Host.dll --schema` in the publish d
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records schema versions 2, 3, 4, 5 and 6, and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
+The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records schema versions 2 through 7 plus module versions (8: flows, 9: integration, 10: scripting function registry), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
 
 Before production, validate database backup and restore procedures, resource limits and load behavior, TLS, network policy, secret rotation, the telemetry collector, alert thresholds for queue age/dead-letter/lease loss, schema rollout, graceful draining, and plugin contract compatibility. Share cookie keys across replicas and manage encryption at rest through the platform or KMS. Rotating an API key does not revoke existing eight-hour cookies; rotate Security__SessionVersion consistently across replicas to reject old sessions on their next request. Built-in identity supports named Viewer/Operator/Admin keys, OIDC role mapping and durable audit intents/outcomes; configure organizational identity and protected audit export as described in [cluster operations](docs/platform.md). Restrict access before exposing the service to the public internet.
 

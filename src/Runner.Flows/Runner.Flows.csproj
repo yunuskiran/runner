@@ -1,0 +1,1 @@
+<Project Sdk="Microsoft.NET.Sdk"><ItemGroup><ProjectReference Include="../Runner.Engine/Runner.Engine.csproj"/><FrameworkReference Include="Microsoft.AspNetCore.App"/></ItemGroup><ItemGroup><EmbeddedResource Include="Migrations/*.sql"/><EmbeddedResource Include="flows.js" LogicalName="Runner.Flows.flows.js"/></ItemGroup></Project>

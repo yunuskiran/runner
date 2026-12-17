@@ -1,6 +1,6 @@
 let sessionRoles = null;
 const $ = id => document.getElementById(id);
-let page = 0, refreshing = false, scriptingEnabled = false, functionPage = 0, selectedFunction = null, resources = null, alertPage = 0, packagesEnabled = false, packagePage = 0, versionPage = 0, selectedPackage = null, selectedPackageVersion = null, packageFiles = [], packageChannels = [], renderedPolicyKey = null;
+let page = 0, refreshing = false, alertPage = 0, packagesEnabled = false, packagePage = 0, versionPage = 0, selectedPackage = null, selectedPackageVersion = null, packageFiles = [], packageChannels = [], renderedPolicyKey = null;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, x => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 async function api(path, method='GET', body) {
   const r = await fetch('/api'+path, {method, headers:{'Content-Type':'application/json','X-Runner-Request':'1'}, body:body === undefined ? undefined : JSON.stringify(body)});
@@ -21,7 +21,7 @@ async function refresh() {
     $('rows').innerHTML=jobs.length?jobs.map(j=>`<tr><td><strong>${esc(j.type)}</strong><small>${esc(j.id)}</small></td><td><span class="badge ${esc(j.state.toLowerCase())}">${esc(j.state)}</span>${j.cancellationRequested?'<small>Cancellation requested</small>':''}${j.errorCode?`<small>${esc(j.errorCode)}</small>`:''}</td><td>${j.attempts} <span class="muted">/ ${j.maxAttempts}</span></td><td>${esc(new Date(j.createdUtc).toLocaleString())}</td><td>${['Pending','Running','Blocked'].includes(j.state)?`<button class="text" data-action="cancel" data-id="${j.id}">Cancel</button>`:['DeadLetter','Cancelled'].includes(j.state)?`<button class="text" data-action="retry" data-id="${j.id}">Retry</button>`:'—'}<button class="text" data-action="details" data-id="${j.id}">Details</button></td></tr>`).join(''):'<tr><td colspan="5" class="empty">No jobs here yet. Dispatch one to get started.</td></tr>';
     $('page').textContent=`Page ${page+1}`; $('prev').disabled=page===0; $('next').disabled=jobs.length<50;
     $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.type)}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · next ${esc(new Date(s.nextUtc).toLocaleString())}</span><button class="text" data-schedule="${s.id}">Delete</button></div>`).join(''):'<p>No recurring schedules.</p>';
-    if(scriptingEnabled) await refreshFunctions();
+    for(const hook of moduleRefreshHooks) await hook();
     await refreshOperations();
     if(packagesEnabled) await refreshPackages();
     await refreshPlatform();
@@ -43,64 +43,18 @@ $('logout').onclick=()=>act(async()=>{await api('/logout','POST');location.href=
 api('/handlers').then(h=>{$('handler').innerHTML=h.map(x=>`<option>${esc(x)}</option>`).join('');if(h.includes('sample.echo'))$('handler').value='sample.echo';return refresh();}).catch(e=>status(e.message,true));
 setInterval(()=>{if(!document.hidden)refresh();},15000);
 
-async function refreshFunctions() {
-  const functions = await api(`/functions?page=${functionPage}`);
-  if(selectedFunction && functions.some(f=>f.id===selectedFunction.id)) {
-    selectedFunction.enabled=functions.find(f=>f.id===selectedFunction.id).enabled;
-    $('run-function').disabled=!selectedFunction.enabled;
-  }
-  $('function-rows').innerHTML=functions.length ? functions.map(f=>`<tr><td><strong>${esc(f.name)}</strong><small>${esc(f.id)}</small></td><td>v${f.version}</td><td><span class="badge ${f.enabled?'succeeded':'cancelled'}">${f.enabled?'Enabled':'Disabled'}</span><small>${esc(f.sourceHash.slice(0,16))}…</small></td><td><button class="text" data-function="${f.id}" data-function-action="select">Select / source</button><button class="text" data-function="${f.id}" data-function-action="${f.enabled?'disable':'enable'}">${f.enabled?'Disable':'Enable'}</button></td></tr>`).join('') : '<tr><td colspan="4" class="empty">No functions registered. Compile your first version above.</td></tr>';
-  $('functions-page').textContent=`Page ${functionPage+1}`; $('functions-prev').disabled=functionPage===0; $('functions-next').disabled=functions.length<50;
-}
-function selectFunction(f) {
-  selectedFunction=f; $('selected-function').value=`${f.name} · v${f.version}`; $('run-function').disabled=!f.enabled;
-  $('function-name').value=f.name; $('function-version').value=f.version+1; $('function-source').value=f.source;
-}
-$('register-function').onsubmit=e=>{e.preventDefault();act(async()=>{
-  $('register-button').disabled=true; $('compile-diagnostics').textContent='Compiling…';
-  try {const f=await api('/functions','POST',{name:$('function-name').value,version:Number($('function-version').value),source:$('function-source').value});selectFunction(f);$('compile-diagnostics').textContent='Compiled successfully. Immutable version registered.';}
-  catch(error){$('compile-diagnostics').textContent=error.message;throw error;}
-  finally{$('register-button').disabled=false;}
-},'Function version registered.');};
-$('run-function').onclick=()=>act(async()=>{
-  if(!selectedFunction?.enabled)throw Error('Select an enabled function version first.');
-  await api('/jobs','POST',{type:'runner.script',payload:{functionId:selectedFunction.id,arguments:JSON.parse($('function-arguments').value)},maxAttempts:5});
-},'Function run queued. Open job details to inspect its JSON result.');
-$('function-rows').onclick=e=>{const b=e.target.closest('[data-function]');if(!b)return;act(async()=>{
-  if(b.dataset.functionAction==='select')selectFunction(await api(`/functions/${b.dataset.function}`));
-  else await api(`/functions/${b.dataset.function}`,'PATCH',{enabled:b.dataset.functionAction==='enable'});
-},'Function registry updated.');};
-$('functions-prev').onclick=()=>{functionPage=Math.max(0,functionPage-1);act(refreshFunctions,'Function registry updated.');};
-$('functions-next').onclick=()=>{functionPage++;act(refreshFunctions,'Function registry updated.');};
 $('close-detail').onclick=()=>$('job-detail').close();
-api('/scripting').then(async config=>{
-  scriptingEnabled=config.enabled; $('function-workspace').hidden=!config.enabled;
-  $('scripting-status').textContent=config.enabled?'Trusted operator mode · C# runs with host privileges. Only register reviewed code.':'Scripting is disabled. Set Scripting__Enabled=true on all workers to enable the registry.';
-  if(config.enabled)await refreshFunctions();
-}).catch(e=>status(e.message,true));
 
-function connectionOptions() {
-  const connections=resources?.connections.filter(x=>x.provider===$('db-provider').value)||[];
-  $('db-connection').innerHTML=connections.map(c=>`<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
-  $('db-submit').disabled=!connections.length;
-}
 async function refreshOperations() {
   const [report,alerts]=await Promise.all([api('/reports/summary?hours=24'),api(`/alerts?page=${alertPage}`)]);
   $('report-rows').innerHTML=report.length?report.map(r=>`<tr><td>${esc(r.jobType)}</td><td>${esc(r.outcome)}</td><td>${r.count}</td><td>${Math.round(r.averageDurationMs)} ms</td></tr>`).join(''):'<tr><td colspan="4" class="empty">Reports appear as jobs execute.</td></tr>';
   $('alert-list').innerHTML=alerts.length?alerts.map(a=>`<div class="alert-item"><div><strong>${esc(a.jobType)}</strong><small>${esc(a.errorCode)} · ${esc(new Date(a.createdUtc).toLocaleString())}</small><small>${esc(a.deliveryState)} · ${a.deliveryAttempts} delivery attempts${a.acknowledged?' · Acknowledged':''}</small></div><div>${a.acknowledged?'':`<button class="text" data-alert="${a.id}" data-alert-action="acknowledge">Acknowledge</button>`}${a.deliveryState==='Parked'?`<button class="text" data-alert="${a.id}" data-alert-action="redeliver">Retry delivery</button>`:''}</div></div>`).join(''):'<p>No alerts. Terminal failures are recorded here automatically.</p>';
   $('alerts-page').textContent=`Page ${alertPage+1}`;$('alerts-prev').disabled=alertPage===0;$('alerts-next').disabled=alerts.length<50;
 }
-$('db-provider').onchange=connectionOptions;
-$('database-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.database',maxAttempts:Number($('db-attempts').value),payload:{connection:$('db-connection').value,commandText:$('db-command').value,parameters:JSON.parse($('db-parameters').value),mode:$('db-mode').value,timeoutSeconds:Number($('db-timeout').value)}}),'Database command queued.');};
-$('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),payload:{application:$('process-application').value,arguments:JSON.parse($('process-arguments').value),timeoutSeconds:Number($('process-timeout').value)}}),'Application run queued.');};
 $('alert-list').onclick=e=>{const b=e.target.closest('[data-alert]');if(b)act(()=>api(`/alerts/${b.dataset.alert}/${b.dataset.alertAction}`,'POST'),'Alert updated.');};
 $('alerts-prev').onclick=()=>{alertPage=Math.max(0,alertPage-1);act(refreshOperations,'Alerts updated.');};
 $('alerts-next').onclick=()=>{alertPage++;act(refreshOperations,'Alerts updated.');};
 api('/resources').then(r=>{
-  resources=r;connectionOptions();
-  $('process-application').innerHTML=r.applications.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}${a.acceptsArguments?' · arguments allowed':''}</option>`).join('');
-  $('process-submit').disabled=!r.applications.length;
-  $('resource-status').textContent=`${r.connections.length} database connections · ${r.applications.length} applications configured. Configure named resources securely in Operations settings.`;
   $('alert-status').textContent=r.webhookConfigured?'Durable alert inbox · webhook delivery configured.':'Durable alert inbox · no webhook configured; alerts remain available here.';
 }).catch(e=>status(e.message,true));
 
@@ -189,7 +143,7 @@ function applyPermissions() {
   if(!sessionRoles)return;
   const admin=sessionRoles.includes('Admin'),operator=sessionRoles.includes('Operator');
   for(const form of document.querySelectorAll('form')) {
-    const needed=['package-install','register-function'].includes(form.id)?admin:operator;
+    const needed=['package-install','register-function','flow-form','integration-form'].includes(form.id)?admin:operator;
     if(!needed)for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;
   }
   for(const selector of ['[data-action="cancel"]','[data-action="retry"]','[data-alert]','#package-run','#package-schedule','#run-function'])
@@ -209,3 +163,15 @@ $('workflow-list').onclick=e=>{const b=e.target.closest('[data-workflow]');if(b)
 $('audit-refresh').onclick=()=>act(async()=>{const entries=await api('/audit');$('audit-list').innerHTML=entries.map(a=>`<div class="package-item"><div><strong>${esc(a.actor)}</strong><small>${esc(a.method)} ${esc(a.path)} · ${a.statusCode??'Incomplete'} · ${esc(new Date(a.startedUtc).toLocaleString())}</small></div></div>`).join('')||'<p>No audit entries.</p>';},'Audit trail loaded.');
 $('package-placement').onclick=()=>act(async()=>{if(!selectedPackageVersion)throw Error('Select a package version first.');$('detail-title').textContent='Plugin compatibility by server';$('job-detail-content').textContent=JSON.stringify(await api('/packages/'+encodeURIComponent(selectedPackage)+'/versions/'+encodeURIComponent(selectedPackageVersion)+'/placement'),null,2);$('job-detail').showModal();},'Compatibility report loaded.');
 api('/session').then(session=>{sessionRoles=session.roles;$('session-identity').textContent=`${session.name} · ${session.roles.join(', ')}`;applyPermissions();}).catch(e=>{sessionRoles=[];applyPermissions();status(e.message,true);});
+
+// Modules (scripting, operations, flows, integration, ...) ship their own screens as /modules/{name}.js.
+const moduleRefreshHooks = [];
+function mountModule(id, title, html, onRefresh) {
+  const link=document.createElement('a'); link.href='#'+id; link.textContent=title;
+  document.querySelector('nav').appendChild(link);
+  $('module-panels').insertAdjacentHTML('beforeend', html);
+  if(onRefresh) moduleRefreshHooks.push(onRefresh);
+  applyPermissions();
+}
+api('/modules').then(modules=>{for(const m of modules){const s=document.createElement('script');s.src=m.script;s.defer=true;document.body.appendChild(s);}})
+  .catch(e=>status(e.message,true));

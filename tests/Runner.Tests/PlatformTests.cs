@@ -195,9 +195,20 @@ public sealed partial class StoreTests
     [Fact] public void Idle_backoff_is_bounded_and_resets_after_work()
     {
         var backoff = new IdleBackoff(1000, 30);
-        Assert.InRange(backoff.Next().TotalSeconds, .8, 1);
-        for (int i = 0; i < 20; i++) Assert.InRange(backoff.Next().TotalSeconds, 0, 30);
-        backoff.Reset(); Assert.InRange(backoff.Next().TotalSeconds, .8, 1);
+        Assert.InRange(backoff.Next().TotalSeconds, .9, 1.1);
+        for (int i = 0; i < 20; i++) Assert.InRange(backoff.Next().TotalSeconds, 0, 33);
+        backoff.Reset(); Assert.InRange(backoff.Next().TotalSeconds, .9, 1.1);
+    }
+
+    [Fact] public void Busy_backoff_rechecks_quickly_after_work_then_returns_to_idle_cadence()
+    {
+        var backoff = new IdleBackoff(1000, 30, 50);
+        Assert.InRange(backoff.Next().TotalSeconds, .9, 1.1); // A cold node never starts hot.
+        backoff.Reset();
+        foreach (var step in new[] { 50d, 100, 200, 400, 800 }) Assert.InRange(backoff.Next().TotalMilliseconds, step * .9, step * 1.1);
+        Assert.InRange(backoff.Next().TotalSeconds, .9, 1.1);
+        for (int i = 0; i < 20; i++) Assert.InRange(backoff.Next().TotalSeconds, 0, 33);
+        Assert.InRange(new IdleBackoff(1000, 30, 0).Next().TotalSeconds, .9, 1.1);
     }
 
     [Fact] public async Task Lease_clock_uses_database_time_and_ignores_local_wall_clock_jumps()

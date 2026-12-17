@@ -84,7 +84,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
     private async Task Dispatch(CancellationToken ct)
     {
         var tasks = new List<Task>();
-        var backoff = new IdleBackoff(config.PollMilliseconds, config.MaxIdlePollSeconds);
+        var backoff = new IdleBackoff(config.PollMilliseconds, config.MaxIdlePollSeconds, config.BusyPollMilliseconds);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -137,7 +137,9 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             await using var scope = scopes.CreateAsyncScope();
             if (!catalog.Types.TryGetValue(job.Type, out var type)) throw new InvalidOperationException("Unknown handler");
             var handler = (IJobHandler)scope.ServiceProvider.GetRequiredService(type);
-            await handler.ExecuteAsync(new JobContext(job.Id, job.Payload, job.Attempts) { WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct), ReportResult = json =>
+            await handler.ExecuteAsync(new JobContext(job.Id, job.Payload, job.Attempts) { WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct),
+                LoadCheckpointsAsync = ct => store.LoadCheckpointsAsync(job.Id, ct),
+                SaveCheckpointAsync = (key, value, ct) => store.SaveCheckpointAsync(job, key, value, ct), ReportResult = json =>
             {
                 if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidOperationException("Job result exceeds 64 KiB");
                 using var parsed = System.Text.Json.JsonDocument.Parse(json);
@@ -170,7 +172,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(config.HeartbeatSeconds), ct);
-                if (!await store.RenewAsync(job.Id, job.LeaseToken!.Value, nodes.UtcNow, TimeSpan.FromSeconds(config.LeaseSeconds), ct))
+                if (!await store.RenewAsync(job, nodes.UtcNow, TimeSpan.FromSeconds(config.LeaseSeconds), ct))
                 { await execution.CancelAsync(); return; }
             }
         }

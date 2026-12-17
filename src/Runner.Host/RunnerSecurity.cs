@@ -93,15 +93,29 @@ public sealed class RunnerSecurity
         builder.Services.AddAuthorization();
     }
 
+    /// <summary>Core Admin-only write paths plus those each registered module declares.</summary>
+    private static string[] AdminWritePrefixes => [.. new[] { "/api/packages", "/api/nodes" }, .. RunnerModules.All.SelectMany(x => x.AdminWritePrefixes)];
+
+    /// <summary>
+    /// Role a request needs. Routing matches literal segments case-insensitively, so the prefixes must too:
+    /// an ordinal match let <c>POST /api/Flows</c> reach an Admin-only endpoint with the Operator role.
+    /// </summary>
+    internal static string RequiredRole(PathString path, bool write, bool logout)
+    {
+        bool Under(string prefix) => path.StartsWithSegments(prefix, StringComparison.OrdinalIgnoreCase);
+        if (Under("/api/audit") || (write && AdminWritePrefixes.Any(Under))) return "Admin";
+        return write && !logout ? "Operator" : "Viewer";
+    }
+
     public static async Task EnforceAndAuditAsync(HttpContext context, RequestDelegate next)
     {
         if (!context.Request.Path.StartsWithSegments("/api")) { await next(context); return; }
         if (context.User.Identity?.IsAuthenticated != true) { context.Response.StatusCode = 401; return; }
         var path = context.Request.Path.Value ?? "";
         var write = context.Request.Method is not ("GET" or "HEAD");
-        var role = path.StartsWith("/api/audit", StringComparison.Ordinal) || (write && new[] { "/api/packages", "/api/functions", "/api/nodes" }
-            .Any(x => path.StartsWith(x, StringComparison.Ordinal))) ? "Admin" : write && path != "/api/logout" ? "Operator" : "Viewer";
-        var allowed = path == "/api/logout" || context.User.IsInRole(role);
+        var logout = context.Request.Path.Equals("/api/logout", StringComparison.OrdinalIgnoreCase);
+        var role = RequiredRole(context.Request.Path, write, logout);
+        var allowed = logout || context.User.IsInRole(role);
         if (!write && allowed) { await next(context); return; }
         var factory = context.RequestServices.GetRequiredService<IDbContextFactory<RunnerDb>>();
         await using var db = await factory.CreateDbContextAsync(context.RequestAborted);

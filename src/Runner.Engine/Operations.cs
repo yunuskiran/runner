@@ -226,33 +226,3 @@ public sealed class ApplicationCommands(IOptions<OperationOptions> options)
         return (text.ToString(), truncated);
     }
 }
-
-public sealed class DatabaseJobHandler(DatabaseCommands commands) : IJobHandler
-{
-    public const string JobType = "runner.database";
-    public string Type => JobType;
-    public async Task ExecuteAsync(JobContext context, CancellationToken ct)
-    {
-        var request = JsonSerializer.Deserialize<DatabaseRequest>(context.Payload, JsonSerializerOptions.Web)
-            ?? throw new JobExecutionException("invalid_database_operation");
-        context.ReportResult?.Invoke(JsonSerializer.Serialize(await commands.RunAsync(request, ct)));
-    }
-}
-public sealed class ProcessJobHandler(ApplicationCommands commands) : IJobHandler
-{
-    public const string JobType = "runner.process";
-    public string Type => JobType;
-    public async Task ExecuteAsync(JobContext context, CancellationToken ct)
-    {
-        var request = JsonSerializer.Deserialize<ProcessRequest>(context.Payload, JsonSerializerOptions.Web)
-            ?? throw new JobExecutionException("invalid_application_operation");
-        var result = await commands.ExecuteAsync(request, context, ct);
-        context.ReportResult?.Invoke(JsonSerializer.Serialize(result));
-    }
-}
-
-public sealed class FunctionApplications(ApplicationCommands commands, JobContext context)
-{
-    public Task<ProcessResult> RunAsync(string application, string[]? arguments = null, CancellationToken cancellationToken = default) =>
-        commands.ExecuteAsync(new ProcessRequest(application, arguments), context, cancellationToken);
-}

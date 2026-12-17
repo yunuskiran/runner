@@ -24,6 +24,15 @@ public sealed class JobLog
     public string Level { get; set; } = "Information";
     public string Message { get; set; } = "";
 }
+/// <summary>Durable, lease-fenced key/value progress for one job, kept across retries until the job is retained away.</summary>
+public sealed class JobCheckpoint
+{
+    public Guid JobId { get; set; }
+    public string Key { get; set; } = "";
+    public string ValueJson { get; set; } = "null";
+    public Guid LeaseToken { get; set; }
+    public DateTime CreatedUtc { get; set; }
+}
 public sealed class JobAlert
 {
     public Guid Id { get; set; }
@@ -67,10 +76,4 @@ public static class ExecutionJournal
             WHERE "Id"={token} AND "Outcome"='Running'
             """, ct);
     }
-}
-
-public sealed class FunctionLog(JobContext context)
-{
-    public Task InfoAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Information", message, ct) ?? Task.CompletedTask;
-    public Task WarningAsync(string message, CancellationToken ct = default) => context.WriteLogAsync?.Invoke("Warning", message, ct) ?? Task.CompletedTask;
 }

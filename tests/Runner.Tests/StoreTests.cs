@@ -112,8 +112,8 @@ public sealed partial class StoreTests : IAsyncLifetime
         await SchemaUpgrade.ApplyFunctionsAsync(db);
         await SchemaUpgrade.ApplyFunctionsAsync(db);
         Assert.Equal(original.Id, (await db.Jobs.SingleAsync()).Id);
-        db.Functions.Add(new FunctionDefinition { Name = "upgraded", Version = 1, Source = "return 1;", SourceHash = ScriptCompiler.Hash("return 1;") });
-        await db.SaveChangesAsync(); Assert.Equal(1, await db.Functions.CountAsync());
+        db.Set<FunctionDefinition>().Add(new FunctionDefinition { Name = "upgraded", Version = 1, Source = "return 1;", SourceHash = ScriptCompiler.Hash("return 1;") });
+        await db.SaveChangesAsync(); Assert.Equal(1, await db.Set<FunctionDefinition>().CountAsync());
     }
     [Fact] public async Task Script_handler_loads_pinned_function_and_returns_json()
     {
@@ -121,7 +121,7 @@ public sealed partial class StoreTests : IAsyncLifetime
         var function = new FunctionDefinition { Name = "double", Version = 1,
             Source = "return new { value = Arguments.GetProperty(\"x\").GetInt32() * 2, attempt = Attempt };" };
         function.SourceHash = ScriptCompiler.Hash(function.Source);
-        await using (var db = factory.CreateDbContext()) { db.Functions.Add(function); await db.SaveChangesAsync(); }
+        await using (var db = factory.CreateDbContext()) { db.Set<FunctionDefinition>().Add(function); await db.SaveChangesAsync(); }
         var handler = new ScriptFunctionHandler(factory, compiler, Microsoft.Extensions.Options.Options.Create(new ScriptingOptions { Enabled = true }));
         string? output = null;
         var payload = System.Text.Json.JsonSerializer.Serialize(new { functionId = function.Id, arguments = new { x = 21 } });
@@ -130,7 +130,7 @@ public sealed partial class StoreTests : IAsyncLifetime
         Assert.Equal(42, result.RootElement.GetProperty("value").GetInt32());
         Assert.Equal(2, result.RootElement.GetProperty("attempt").GetInt32());
         await using var verify = factory.CreateDbContext();
-        await verify.Functions.ExecuteUpdateAsync(s => s.SetProperty(x => x.Enabled, false));
+        await verify.Set<FunctionDefinition>().ExecuteUpdateAsync(s => s.SetProperty(x => x.Enabled, false));
         await Assert.ThrowsAsync<InvalidOperationException>(() => handler.ExecuteAsync(new Runner.Contracts.JobContext(Guid.NewGuid(), payload, 1), default));
     }
     [Fact] public async Task Result_is_committed_only_by_current_owner()
@@ -143,8 +143,8 @@ public sealed partial class StoreTests : IAsyncLifetime
     [Fact] public async Task Function_versions_are_unique()
     {
         await using var db = factory.CreateDbContext();
-        db.Functions.Add(new FunctionDefinition { Name = "same", Version = 1 }); await db.SaveChangesAsync();
-        db.Functions.Add(new FunctionDefinition { Name = "same", Version = 1 });
+        db.Set<FunctionDefinition>().Add(new FunctionDefinition { Name = "same", Version = 1 }); await db.SaveChangesAsync();
+        db.Set<FunctionDefinition>().Add(new FunctionDefinition { Name = "same", Version = 1 });
         await Assert.ThrowsAsync<DbUpdateException>(() => db.SaveChangesAsync());
     }
     [Fact] public async Task Central_journal_and_alert_commit_with_terminal_failure()

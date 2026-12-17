@@ -8,6 +8,7 @@ with socket.socket() as sock:
     sock.bind(('127.0.0.1', 0)); port = sock.getsockname()[1]
 base = f'http://127.0.0.1:{port}'
 key = secrets.token_hex(32)
+operator_key = secrets.token_hex(32)
 operations = os.environ.get('SMOKE_OPERATIONS', 'false').lower() == 'true'
 deliveries = []
 class AlertReceiver(http.server.BaseHTTPRequestHandler):
@@ -23,7 +24,7 @@ receiver=http.server.ThreadingHTTPServer(('127.0.0.1',0),AlertReceiver) if opera
 if receiver: threading.Thread(target=receiver.serve_forever,daemon=True).start()
 with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Development', ASPNETCORE_URLS=base,
-               Security__ApiKey=key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
+               Security__ApiKey=key, Security__ApiKeys__smokeoperator__Role='Operator', Security__ApiKeys__smokeoperator__Key=operator_key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
                Storage__ConnectionString='Data Source='+tmp+'/jobs.db;Default Timeout=30', Runner__PollMilliseconds='100',
                Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2')
     if os.environ.get('SMOKE_MSSQL') and os.environ.get('SMOKE_POSTGRES'):raise ValueError('Select one smoke storage provider')
@@ -67,9 +68,15 @@ with tempfile.TemporaryDirectory() as tmp:
         else: raise RuntimeError('Host did not become ready')
         assert request('/api/jobs',auth=False)[0]==401
         assert request('/api/jobs',headers={'X-Runner-Key':'bad'})[0]==401
+        # Role prefixes match like routing does (case-insensitive segments): an Operator must not reach Admin paths by changing case.
+        operator={'X-Runner-Key':operator_key}
+        for path in ['/api/flows','/api/FLOWS/','/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows','/api/Integrations']:
+            assert request(path,'POST',{},auth=False,headers=operator)[0]==403, path
+        assert request('/api/Audit',auth=False,headers=operator)[0]==403
+        assert request('/api/jobs?page=0',auth=False,headers=operator)[0]==200
         assert request('/api/jobs','POST',{},headers={'X-Runner-Request':''})[0]==400
         scripting = os.environ.get('SMOKE_SCRIPTING', 'false').lower() == 'true'
-        assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin'})
+        assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting
         if not scripting: assert request('/api/functions')[0] == 404

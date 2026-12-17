@@ -61,7 +61,9 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<ExecutionAttempt> Attempts => Set<ExecutionAttempt>();
     public DbSet<JobLog> JobLogs => Set<JobLog>();
     public DbSet<JobAlert> Alerts => Set<JobAlert>();
-    public DbSet<FunctionDefinition> Functions => Set<FunctionDefinition>();
+    public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
+        optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
     protected override void OnModelCreating(ModelBuilder b)
     {
         b.Entity<WorkerNode>().HasKey(x => x.Id);
@@ -98,9 +100,6 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<JobLog>().HasIndex(x => x.TimestampUtc);
         b.Entity<JobAlert>().HasIndex(x => new { x.DeliveryState, x.NextDeliveryUtc });
         b.Entity<JobAlert>().HasIndex(x => x.CreatedUtc);
-        b.Entity<FunctionDefinition>().HasIndex(x => new { x.Name, x.Version }).IsUnique();
-        b.Entity<FunctionDefinition>().Property(x => x.Name).HasMaxLength(120);
-        b.Entity<FunctionDefinition>().Property(x => x.SourceHash).HasMaxLength(64);
         b.Entity<Job>().HasIndex(x => new { x.State, x.AvailableUtc });
         b.Entity<Job>().HasIndex(x => x.LeaseUntilUtc);
         b.Entity<Job>().HasIndex(x => x.CreatedUtc);
@@ -109,6 +108,10 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<Job>().Property(x => x.Type).HasMaxLength(120);
         b.Entity<Job>().Property(x => x.IdempotencyKey).HasMaxLength(160);
         b.Entity<Schedule>().HasIndex(x => new { x.Enabled, x.NextUtc });
+        b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });
+        b.Entity<JobCheckpoint>().Property(x => x.Key).HasMaxLength(400);
+        // Module entities are added before provider conventions so they get the same collation/UTC handling.
+        foreach (var module in RunnerModules.All) module.ConfigureModel(b);
         if (Database.IsSqlServer()) b.HasDefaultSchema("dbo");
         if (Database.IsSqlServer())
             foreach (var entity in b.Model.GetEntityTypes())
@@ -134,6 +137,8 @@ public sealed class RunnerOptions
     public string? InstanceName { get; set; }
     public int Concurrency { get; set; } = 4;
     public int PollMilliseconds { get; set; } = 1000;
+    /// <summary>First re-poll delay after a node claimed work (doubling up to <see cref="PollMilliseconds"/>); 0 disables.</summary>
+    public int BusyPollMilliseconds { get; set; } = 50;
     public int LeaseSeconds { get; set; } = 60;
     public int HeartbeatSeconds { get; set; } = 15;
     public int JobTimeoutSeconds { get; set; } = 300;
