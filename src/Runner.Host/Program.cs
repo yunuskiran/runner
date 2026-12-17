@@ -1,4 +1,5 @@
 using Runner.Flows;
+using Runner.Integration;
 using OpenTelemetry.Logs;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
@@ -85,6 +86,7 @@ builder.Services.AddSingleton<PackageManager>();
 builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
 builder.Services.AddRunnerFlows(builder.Configuration);
+builder.Services.AddRunnerIntegration();
 builder.Services.AddSingleton<JobStore>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
 PluginLoader.AddPlugins(builder.Services, (builder.Configuration.GetSection("Plugins").Get<string[]>() ?? [])
@@ -210,6 +212,7 @@ app.MapPost("/login", async (HttpContext c, IAntiforgery af) =>
 app.MapGet("/style.css", () => Results.File(Path.Combine(app.Environment.WebRootPath, "style.css"), "text/css"));
 app.MapGet("/app.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "app.js"), "text/javascript")).RequireAuthorization();
 app.MapGet("/flows.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "flows.js"), "text/javascript")).RequireAuthorization();
+app.MapGet("/integrations.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "integrations.js"), "text/javascript")).RequireAuthorization();
 app.MapGet("/", () => Results.File(Path.Combine(app.Environment.WebRootPath, "index.html"), "text/html")).RequireAuthorization();
 var api = app.MapGroup("/api").RequireAuthorization();
 api.MapFunctions();
@@ -217,6 +220,7 @@ api.MapOperations();
 api.MapPackages();
 api.MapPlatform();
 api.MapFlows();
+api.MapIntegrations();
 api.MapPost("/logout", async (HttpContext c) => { await c.SignOutAsync(); return Results.NoContent(); });
 api.MapGet("/handlers", (HandlerCatalog c) => c.Types.Keys.Order());
 api.MapGet("/stats", async (DashboardCache cache, CancellationToken ct) =>

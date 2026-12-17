@@ -14,7 +14,7 @@ namespace Runner.Tests;
 internal static class TestModules
 {
     // Register before any RunnerDb is created so every test database includes module tables.
-    [ModuleInitializer] internal static void Register() => RunnerModules.Register(new FlowsModule());
+    [ModuleInitializer] internal static void Register() { RunnerModules.Register(new FlowsModule()); RunnerModules.Register(new Runner.Integration.IntegrationModule()); }
 }
 
 public sealed class FlowDefinitionTests

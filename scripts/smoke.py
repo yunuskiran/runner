@@ -70,13 +70,13 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request('/api/jobs',headers={'X-Runner-Key':'bad'})[0]==401
         # Role prefixes match like routing does (case-insensitive segments): an Operator must not reach Admin paths by changing case.
         operator={'X-Runner-Key':operator_key}
-        for path in ['/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows']:
+        for path in ['/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows','/api/Integrations']:
             assert request(path,'POST',{},auth=False,headers=operator)[0]==403, path
         assert request('/api/Audit',auth=False,headers=operator)[0]==403
         assert request('/api/jobs?page=0',auth=False,headers=operator)[0]==200
         assert request('/api/jobs','POST',{},headers={'X-Runner-Request':''})[0]==400
         scripting = os.environ.get('SMOKE_SCRIPTING', 'false').lower() == 'true'
-        assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow'})
+        assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting
         if not scripting: assert request('/api/functions')[0] == 404
