@@ -13,7 +13,13 @@ public sealed class DbQueueModule : IRunnerModule
     public IReadOnlyList<string> AdminWritePrefixes => ["/api/queues"];
     public ModuleDashboard Dashboard => new(typeof(DbQueueModule).Assembly, "Runner.DbQueue.queues.js");
 
-    public void ConfigureServices(IServiceCollection services, IConfiguration configuration) { }
+    public void ConfigureServices(IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddSingleton<DbQueueWork>();
+        services.AddSingleton<DbQueueStore>();
+        services.AddSingleton<IJobCompletionParticipant, DbQueueParticipant>();
+        services.AddHostedService<DbQueueBackground>();
+    }
 
     public void ConfigureModel(ModelBuilder builder)
     {

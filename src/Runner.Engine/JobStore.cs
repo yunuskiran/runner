@@ -317,19 +317,28 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         using (System.Text.Json.JsonDocument.Parse(valueJson)) { }
         await using var db = await factory.CreateDbContextAsync(ct);
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        if (job.PackageId is not null)
-        {
-            await PackageConcurrency.LockAsync(db, job.PackageId, ct);
-            if (!await PackageConcurrency.OwnsLeaseAsync(db, job.PackageId, job.LeaseToken!.Value, UtcNow, ct))
-                throw new OperationCanceledException("Plugin lease is no longer owned");
-        }
-        var owned = await db.Jobs.Where(x => x.Id == job.Id && x.State == JobState.Running && x.LeaseToken == job.LeaseToken &&
-            x.LeaseUntilUtc > UtcNow && !x.CancellationRequested)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Worker, x => x.Worker), ct);
-        if (owned != 1) throw new OperationCanceledException("Job lease is no longer owned");
+        await EnsureLeaseAsync(db, job, UtcNow, ct);
         if (await db.Checkpoints.AnyAsync(x => x.JobId == job.Id && x.Key == key, ct)) return;
         db.Checkpoints.Add(new JobCheckpoint { JobId = job.Id, Key = key, ValueJson = valueJson, LeaseToken = job.LeaseToken!.Value, CreatedUtc = UtcNow });
         await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+    }
+
+    /// <summary>
+    /// Inside the caller's transaction: locks the attempt's job row (and its plugin channel) and proves this attempt still
+    /// owns a valid lease, so writes made in the same transaction are fenced. Throws <see cref="OperationCanceledException"/> otherwise.
+    /// </summary>
+    public static async Task EnsureLeaseAsync(RunnerDb db, Job job, DateTime now, CancellationToken ct)
+    {
+        if (job.PackageId is not null)
+        {
+            await PackageConcurrency.LockAsync(db, job.PackageId, ct);
+            if (!await PackageConcurrency.OwnsLeaseAsync(db, job.PackageId, job.LeaseToken!.Value, now, ct))
+                throw new OperationCanceledException("Plugin lease is no longer owned");
+        }
+        var owned = await db.Jobs.Where(x => x.Id == job.Id && x.State == JobState.Running && x.LeaseToken == job.LeaseToken &&
+            x.LeaseUntilUtc > now && !x.CancellationRequested)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.Worker, x => x.Worker), ct);
+        if (owned != 1) throw new OperationCanceledException("Job lease is no longer owned");
     }
 
     public async Task RecoverAsync(DateTime now, CancellationToken ct)

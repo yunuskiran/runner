@@ -1,0 +1,110 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Microsoft.EntityFrameworkCore;
+using Runner.Engine;
+namespace Runner.DbQueue;
+
+public sealed record SendRequest(string Queue, string Body, string? MessageId, string? CorrelationId, string? SessionId,
+    IReadOnlyDictionary<string, string>? Properties, int? DelaySeconds, int? TtlSeconds);
+
+public static partial class DbQueueLimits
+{
+    public const int MaxBodyBytes = 256 * 1024, MaxPropertiesBytes = 16 * 1024, MaxIdLength = 128, MaxBatch = 100, MaxReasonLength = 256;
+    [GeneratedRegex("^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex Name();
+    public static JobExecutionException Error(string code) => new(code);
+}
+
+/// <summary>Lease-fenced sends staged by an attempt (transactional outbox) and bounded maintenance.</summary>
+public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWork work, ClusterClock? clock = null)
+{
+    private DateTime UtcNow => clock?.UtcNow ?? DateTime.UtcNow;
+
+    /// <summary>Stages a message for the calling attempt; it is published only if that attempt succeeds. Returns the MessageId.</summary>
+    public async Task<string> SendAsync(HostCall call, SendRequest request, CancellationToken ct)
+    {
+        Validate(request);
+        var job = call.Job;
+        await using var db = await factory.CreateDbContextAsync(ct);
+        var queue = await db.Set<DbQueueEntity>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Queue, ct)
+            ?? throw DbQueueLimits.Error("dbqueue_unknown_queue");
+        if (!queue.Enabled) throw DbQueueLimits.Error("dbqueue_queue_disabled");
+        if (queue.RequiresSession && string.IsNullOrEmpty(request.SessionId)) throw DbQueueLimits.Error("dbqueue_session_required");
+        if (!queue.RequiresSession && request.SessionId is not null) throw DbQueueLimits.Error("dbqueue_session_not_enabled");
+        var messageId = request.MessageId ?? Guid.NewGuid().ToString("N");
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        await JobStore.EnsureLeaseAsync(db, job, UtcNow, ct);
+        work.Mark(job.LeaseToken!.Value);
+        // A repeated send of the same MessageId within one attempt is a no-op (for example a replayed step).
+        if (await db.Set<DbQueueMessage>().AnyAsync(x => x.SourceLeaseToken == job.LeaseToken && x.QueueName == queue.Name &&
+                x.MessageId == messageId && x.State == DbQueueStates.Staged, ct)) return messageId;
+        db.Add(new DbQueueMessage
+        {
+            QueueName = queue.Name, MessageId = messageId, CorrelationId = request.CorrelationId, SessionId = request.SessionId,
+            Body = request.Body, PropertiesJson = request.Properties is { Count: > 0 } p ? JsonSerializer.Serialize(p) : null,
+            State = DbQueueStates.Staged, EnqueuedUtc = UtcNow, VisibleUtc = UtcNow, DelaySeconds = request.DelaySeconds,
+            TtlSeconds = request.TtlSeconds, SourceJobId = job.Id, SourceLeaseToken = job.LeaseToken
+        });
+        await db.SaveChangesAsync(ct); await transaction.CommitAsync(ct);
+        return messageId;
+    }
+
+    private static void Validate(SendRequest request)
+    {
+        if (!DbQueueLimits.Name().IsMatch(request.Queue ?? "")) throw DbQueueLimits.Error("dbqueue_unknown_queue");
+        if (request.Body is null) throw DbQueueLimits.Error("dbqueue_invalid_request");
+        if (Encoding.UTF8.GetByteCount(request.Body) > DbQueueLimits.MaxBodyBytes) throw DbQueueLimits.Error("dbqueue_body_too_large");
+        foreach (var id in new[] { request.MessageId, request.CorrelationId, request.SessionId })
+            if (id is not null && (id.Length is 0 or > DbQueueLimits.MaxIdLength)) throw DbQueueLimits.Error("dbqueue_invalid_request");
+        if (request.DelaySeconds is < 0 or > 31 * 86400 || request.TtlSeconds is <= 0 or > 366 * 86400) throw DbQueueLimits.Error("dbqueue_invalid_request");
+        if (request.Properties is { Count: > 0 } p && Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(p)) > DbQueueLimits.MaxPropertiesBytes)
+            throw DbQueueLimits.Error("dbqueue_properties_too_large");
+    }
+
+    /// <summary>
+    /// Publishes this attempt's staged sends (on success) or discards them (otherwise). Runs inside the job's completion
+    /// transaction, so a message becomes visible exactly when the sending attempt commits success.
+    /// </summary>
+    internal static async Task CompleteSendsAsync(RunnerDb db, Job job, bool succeeded, DateTime now, CancellationToken ct)
+    {
+        var staged = db.Set<DbQueueMessage>().Where(x => x.SourceLeaseToken == job.LeaseToken && x.State == DbQueueStates.Staged);
+        if (!succeeded) { await staged.ExecuteDeleteAsync(ct); return; }
+        var rows = await staged.OrderBy(x => x.SequenceNumber).ToListAsync(ct);
+        if (rows.Count == 0) return;
+        var names = rows.Select(x => x.QueueName).Distinct().ToArray();
+        var queues = await db.Set<DbQueueEntity>().AsNoTracking().Where(x => names.Contains(x.Name)).ToDictionaryAsync(x => x.Name, ct);
+        foreach (var row in rows)
+        {
+            if (!queues.TryGetValue(row.QueueName, out var queue)) { db.Remove(row); continue; } // Queue deleted meanwhile.
+            if (queue.DuplicateWindowSeconds > 0)
+            {
+                var seen = await db.Set<DbQueueDuplicate>().SingleOrDefaultAsync(x => x.QueueName == row.QueueName && x.MessageId == row.MessageId, ct);
+                if (seen is not null && seen.ExpiresUtc > now) { db.Remove(row); continue; }
+                if (seen is null) db.Add(new DbQueueDuplicate { QueueName = row.QueueName, MessageId = row.MessageId, ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds) });
+                else seen.ExpiresUtc = now.AddSeconds(queue.DuplicateWindowSeconds);
+            }
+            row.State = DbQueueStates.Ready;
+            row.EnqueuedUtc = now;
+            row.VisibleUtc = now.AddSeconds(row.DelaySeconds ?? 0);
+            var ttl = row.TtlSeconds ?? queue.DefaultTtlSeconds;
+            row.ExpiresUtc = ttl is { } seconds ? now.AddSeconds(seconds) : null;
+            row.SourceLeaseToken = null;
+        }
+    }
+
+    /// <summary>Bounded cleanup: staged sends of attempts that no longer hold a running lease, and expired duplicate records.</summary>
+    public async Task<int> MaintainAsync(DateTime now, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        var orphaned = await db.Set<DbQueueMessage>().AsNoTracking()
+            .Where(m => m.State == DbQueueStates.Staged && !db.Jobs.Any(j => j.Id == m.SourceJobId && j.LeaseToken == m.SourceLeaseToken &&
+                j.State == JobState.Running && j.LeaseUntilUtc > now))
+            .OrderBy(m => m.SequenceNumber).Select(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
+        var removed = orphaned.Count == 0 ? 0 : await db.Set<DbQueueMessage>()
+            .Where(m => orphaned.Contains(m.SequenceNumber) && m.State == DbQueueStates.Staged).ExecuteDeleteAsync(ct);
+        var expiries = await db.Set<DbQueueDuplicate>().AsNoTracking().Where(x => x.ExpiresUtc <= now).OrderBy(x => x.ExpiresUtc)
+            .Select(x => x.ExpiresUtc).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
+        if (expiries.Count > 0) { var cutoff = expiries[^1]; removed += await db.Set<DbQueueDuplicate>().Where(x => x.ExpiresUtc <= cutoff).ExecuteDeleteAsync(ct); }
+        return removed;
+    }
+}
