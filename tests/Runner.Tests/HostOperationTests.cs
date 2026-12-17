@@ -60,14 +60,14 @@ public sealed class HostOperationTests : IAsyncLifetime
         var echo = new Echo();
         var job = await Claimed();
         string? result = null;
-        var context = JobContexts.Create(job, store, new HostOperationRegistry([echo]), json => result = json) with { Payload = """{"op":"test.echo","request":{"n":7}}""" };
-        await executor.ExecuteAsync(context, fixture, new PackageInfo("host.echo", "1.0.0", "Runner.SamplePlugin.dll", "Runner.SamplePlugin.HostCallPlugin", "", DateTime.UtcNow), null, default);
+        var context = JobContexts.Create(job, store, new HostOperationRegistry([echo]), json => result = json) with { Payload = """{"hostOp":"test.echo","request":{"n":7}}""" };
+        await executor.ExecuteAsync(context, fixture, new PackageInfo("host.echo", "1.0.0", "Runner.SamplePlugin.dll", "Runner.SamplePlugin.EchoPlugin", "", DateTime.UtcNow), null, default);
         Assert.Equal("""{"n":7}""", result);
         Assert.Equal(job.LeaseToken, echo.Last!.Job.LeaseToken);
 
-        var failing = JobContexts.Create(job, store, new HostOperationRegistry([echo]), _ => { }) with { Payload = """{"op":"test.missing","request":{}}""" };
+        var failing = JobContexts.Create(job, store, new HostOperationRegistry([echo]), _ => { }) with { Payload = """{"hostOp":"test.missing","request":{}}""" };
         var error = await Assert.ThrowsAsync<JobExecutionException>(() =>
-            executor.ExecuteAsync(failing, fixture, new PackageInfo("host.echo", "1.0.0", "Runner.SamplePlugin.dll", "Runner.SamplePlugin.HostCallPlugin", "", DateTime.UtcNow), null, default));
+            executor.ExecuteAsync(failing, fixture, new PackageInfo("host.echo", "1.0.0", "Runner.SamplePlugin.dll", "Runner.SamplePlugin.EchoPlugin", "", DateTime.UtcNow), null, default));
         Assert.Equal("host_operation_unknown", error.Code);
     }
 }

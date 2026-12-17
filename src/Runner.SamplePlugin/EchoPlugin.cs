@@ -9,6 +9,12 @@ public sealed class EchoPlugin(ILogger<EchoPlugin>? logger = null) : IRunnerPlug
     public async Task ExecuteAsync(JobContext context, CancellationToken cancellationToken)
     {
         using var payload = JsonDocument.Parse(context.Payload);
+        if (payload.RootElement.TryGetProperty("hostOp", out var operation) && context.InvokeHostAsync is { } invoke)
+        {
+            // Demonstrates the host-call channel: forward {"hostOp":..,"request":{..}} and report the host's JSON response.
+            context.ReportResult?.Invoke(await invoke(operation.GetString()!, payload.RootElement.GetProperty("request").GetRawText(), cancellationToken));
+            return;
+        }
         var name = payload.RootElement.TryGetProperty("name", out var value) ? value.GetString() : "world";
         if (context.WriteLogAsync is { } log) await log("Information", "Dashboard-installed plugin executed", cancellationToken);
         logger?.LogInformation("Echo plugin business log");
