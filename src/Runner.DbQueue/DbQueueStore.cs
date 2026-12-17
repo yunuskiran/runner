@@ -105,6 +105,6 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         var expiries = await db.Set<DbQueueDuplicate>().AsNoTracking().Where(x => x.ExpiresUtc <= now).OrderBy(x => x.ExpiresUtc)
             .Select(x => x.ExpiresUtc).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         if (expiries.Count > 0) { var cutoff = expiries[^1]; removed += await db.Set<DbQueueDuplicate>().Where(x => x.ExpiresUtc <= cutoff).ExecuteDeleteAsync(ct); }
-        return removed;
+        return removed + await DbQueueReceiver.MaintainAsync(db, now, ct);
     }
 }

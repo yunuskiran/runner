@@ -8,7 +8,9 @@ public sealed class DbQueueParticipant(DbQueueWork work) : IJobCompletionPartici
 
     public async Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct)
     {
-        await DbQueueStore.CompleteSendsAsync(db, job, finalState == JobState.Succeeded, now, ct);
+        var succeeded = finalState == JobState.Succeeded;
+        await DbQueueStore.CompleteSendsAsync(db, job, succeeded, now, ct);
+        await DbQueueReceiver.CompleteLocksAsync(db, job, succeeded, ct);
         work.Clear(job.LeaseToken);
     }
 }
