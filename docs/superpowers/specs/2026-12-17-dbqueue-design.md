@@ -15,7 +15,7 @@ başarısız/yeniden denenen job'lar mesaj sızdırmaz veya çoğaltmaz.
 - Merkezi, isimli kuyruklar (Runner DB'de), Service Bus'a benzer anlamlarla:
   peek-lock alma, complete / abandon / dead-letter, teslim sayısı, en çok teslim, zamanlanmış mesaj (görünür olma zamanı),
   TTL, `MessageId` ile tekrar önleme, korelasyon ID, uygulama özellikleri (string sözlük).
-- **Plugin paketi** `Runner.DbQueue` (NuGet, `artifacts/nuget`): `IDbQueue` abstraction'ı (`SendAsync`, `ReceiveAsync`,
+- **Plugin paketi** `Runner.DbQueue.Abstractions` (NuGet; modül projesi `Runner.DbQueue` ile karışmasın diye, `artifacts/nuget`): `IDbQueue` abstraction'ı (`SendAsync`, `ReceiveAsync`,
   `CompleteAsync`, `AbandonAsync`, `DeadLetterAsync`, `RenewLockAsync`) ve `JobContext` üzerinden erişim (`context.GetDbQueue()`).
 - **Flow bileşeni** `dbqueue` (tasarımcıda "DbQueue"): kuyruğa mesaj gönderir (outbox ile).
 - İki varlık türü, oluşturulurken seçilir ve sonradan değişmez (Service Bus gibi):
@@ -146,7 +146,7 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
 - `Runner.Contracts`'a **tek** isteğe bağlı genel delege eklenir:
   `Func<string, string, CancellationToken, Task<string>>? InvokeHostAsync` (işlem adı, JSON istek → JSON yanıt).
   Böylece yeni paket plugin çıktısında taşınabilir; yalnız `Runner.Contracts` host'la paylaşılır.
-- `Runner.DbQueue` paketi (Contracts'a bağımlı) `IDbQueue` + kayıtlar (`DbQueueMessage`, `SendOptions`) + `context.GetDbQueue()`.
+- `Runner.DbQueue.Abstractions` paketi (Contracts'a bağımlı) `IDbQueue` + kayıtlar (`DbQueueMessage`, `SendOptions`) + `context.GetDbQueue()`.
   Host tarafında `dbqueue.*` işlemleri modül tarafından kaydedilen `IHostOperation` ile karşılanır.
 - Process-mode: IPC'ye istek/yanıt mesajı (`host` türü, ID'li) eklenir; boyut sınırı ve ebeveyn tarafı fencing korunur.
 
@@ -170,7 +170,7 @@ Kullanıcı 1'i seçti ve kapsamı "sadece Runner içi" olarak belirledi.
   `GET/POST/DELETE /api/queues/{name}/subscriptions` (yalnız topic), `GET /api/queues/{name}/deadletters` (gövde önizlemesi kısaltılmış;
   topic'te başarısız abonelik job'ları), `POST .../deadletters/{id}/requeue` (teslim sayısını sıfırlar; topic'te job retry),
   `DELETE .../deadletters/{id}`, `POST /api/queues/{name}/messages` (test gönderimi, Operator).
-- Yazma: kuyruk/abonelik tanımı Admin; requeue/sil/test gönderimi Operator. Denetim kaydı gövdesiz.
+- Yazma: kuyruk/abonelik tanımı Admin (`/api/queues`); requeue/sil/test gönderimi Operator ve `/api/queue-ops/...` altında (Admin öneki eşleşmesin diye). Denetim kaydı gövdesiz.
 - Dashboard sekmesi "Kuyruklar": liste + sayaçlar, oluşturma formu, abonelik ekleme (hedef seçimi açılır listeden), dead-letter tablosu.
 
 ### DB yükü
