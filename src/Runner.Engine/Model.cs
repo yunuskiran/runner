@@ -137,6 +137,8 @@ public sealed class RunnerOptions
     public string? InstanceName { get; set; }
     public int Concurrency { get; set; } = 4;
     public int PollMilliseconds { get; set; } = 1000;
+    /// <summary>First re-poll delay after a node claimed work (doubling up to <see cref="PollMilliseconds"/>); 0 disables.</summary>
+    public int BusyPollMilliseconds { get; set; } = 50;
     public int LeaseSeconds { get; set; } = 60;
     public int HeartbeatSeconds { get; set; } = 15;
     public int JobTimeoutSeconds { get; set; } = 300;

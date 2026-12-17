@@ -70,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
         assert request('/api/jobs',headers={'X-Runner-Key':'bad'})[0]==401
         # Role prefixes match like routing does (case-insensitive segments): an Operator must not reach Admin paths by changing case.
         operator={'X-Runner-Key':operator_key}
-        for path in ['/api/flows','/api/Flows','/api/FLOWS/','/api/Packages','/api/Nodes/x/drain']:
+        for path in ['/api/flows','/api/FLOWS/','/api/functions','/api/Functions','/api/FUNCTIONS/','/api/Packages','/api/Nodes/x/drain','/api/Flows','/api/Integrations']:
             assert request(path,'POST',{},auth=False,headers=operator)[0]==403, path
         assert request('/api/Audit',auth=False,headers=operator)[0]==403
         assert request('/api/jobs?page=0',auth=False,headers=operator)[0]==200

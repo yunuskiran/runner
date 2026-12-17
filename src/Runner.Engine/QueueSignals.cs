@@ -17,12 +17,28 @@ public sealed class QueueSignals
     }
 }
 
-public sealed class IdleBackoff(int minimumMilliseconds, int maximumSeconds)
+/// <summary>
+/// Jittered (±10%, mean equal to the configured delay) exponential idle delay from <c>minimumMilliseconds</c> to <c>maximumSeconds</c>. With a positive
+/// <c>busyMilliseconds</c>, the first misses after work (<see cref="Reset"/>) start lower and double until they reach the
+/// minimum, so a node that just drained its window re-checks a trickling queue quickly. A node that stays idle
+/// returns to the configured minimum/maximum cadence after a handful of polls, so steady idle traffic is unchanged.
+/// </summary>
+public sealed class IdleBackoff(int minimumMilliseconds, int maximumSeconds, int busyMilliseconds = 0)
 {
     private int misses;
-    public void Reset() => misses = 0;
-    public TimeSpan Next() => TimeSpan.FromMilliseconds(Math.Min(maximumSeconds * 1000,
-        minimumMilliseconds * Math.Pow(2, Math.Min(misses++, 16))) * (0.8 + Random.Shared.NextDouble() * 0.2));
+    private bool busy;
+    public void Reset() { misses = 0; busy = busyMilliseconds > 0 && busyMilliseconds < minimumMilliseconds; }
+    public TimeSpan Next()
+    {
+        if (busy)
+        {
+            var hot = busyMilliseconds * Math.Pow(2, Math.Min(misses, 16));
+            if (hot < minimumMilliseconds) { misses++; return TimeSpan.FromMilliseconds(hot * (0.9 + Random.Shared.NextDouble() * 0.2)); }
+            busy = false; misses = 0;
+        }
+        return TimeSpan.FromMilliseconds(Math.Min(maximumSeconds * 1000,
+            minimumMilliseconds * Math.Pow(2, Math.Min(misses++, 16))) * (0.9 + Random.Shared.NextDouble() * 0.2));
+    }
 }
 
 public sealed class AlertSignals
