@@ -75,6 +75,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             var bodies = new Dictionary<Guid, Job>();
             var blockedPackages = new HashSet<string>(StringComparer.Ordinal);
             var claimed = 0;
+            var plain = PlainJobCommands.Supported(db);
             for (var index = 0; index < ids.Count; index++)
             {
                 ct.ThrowIfCancellationRequested();
@@ -89,6 +90,20 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 if (!bodies.Remove(ids[index], out var candidate)) continue;
                 now = clockNow();
                 if (candidate.PackageId is { } blockedId && blockedPackages.Contains(blockedId)) continue;
+                if (candidate.PackageId is null && plain)
+                {
+                    // Package-free jobs have no channel row to lock: one fenced batch claims and journals atomically.
+                    if (mayClaim?.Invoke() == false) yield break;
+                    now = clockNow();
+                    var fastToken = Guid.NewGuid();
+                    if (!await PlainJobCommands.ClaimAsync(db, candidate, fastToken, worker, now, now + lease, capabilities is not null, ct)) continue;
+                    var claimedJob = candidate;
+                    claimedJob.State = JobState.Running; claimedJob.LeaseToken = fastToken; claimedJob.LeaseUntilUtc = now + lease;
+                    claimedJob.ResultJson = null; claimedJob.Worker = worker; claimedJob.Attempts++;
+                    yield return claimedJob;
+                    if (++claimed >= capacity) yield break;
+                    continue;
+                }
                 await using var transaction = await db.Database.BeginTransactionAsync(ct);
                 var id = candidate.Id;
                 PluginChannel? channel = null;
@@ -138,6 +153,22 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     {
         await using var db = await factory.CreateDbContextAsync(ct);
         var packageId = await db.Jobs.Where(x => x.Id == id).Select(x => x.PackageId).SingleOrDefaultAsync(ct);
+        return await RenewCoreAsync(db, id, packageId, token, now, lease, ct);
+    }
+
+    /// <summary>Renews with the claimed job's immutable package ID, skipping the lookup; package-free renewals are one fenced UPDATE.</summary>
+    public async Task<bool> RenewAsync(Job job, DateTime now, TimeSpan lease, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await RenewCoreAsync(db, job.Id, job.PackageId, job.LeaseToken!.Value, now, lease, ct);
+    }
+
+    private static async Task<bool> RenewCoreAsync(RunnerDb db, Guid id, string? packageId, Guid token, DateTime now, TimeSpan lease, CancellationToken ct)
+    {
+        if (packageId is null)
+            return await db.Jobs.Where(x => x.Id == id && x.PackageId == null && x.State == JobState.Running && x.LeaseToken == token &&
+                    x.LeaseUntilUtc > now && !x.CancellationRequested)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseUntilUtc, now + lease), ct) == 1;
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         if (packageId is not null)
         {
@@ -158,6 +189,17 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     public async Task<bool> CompleteAsync(Job job, DateTime now, string? errorCode, CancellationToken ct, string? resultJson = null)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
+        if (job.PackageId is null && PlainJobCommands.Supported(db))
+        {
+            var plainState = errorCode is null ? JobState.Succeeded : job.Attempts >= job.MaxAttempts ? JobState.DeadLetter : JobState.Pending;
+            var plainDelay = TimeSpan.FromSeconds(Math.Min(300, Math.Pow(2, Math.Min(job.Attempts, 8))) + Random.Shared.NextDouble() * 3);
+            var plainOutcome = plainState == JobState.Pending ? "RetryScheduled" : plainState.ToString();
+            var done = await PlainJobCommands.CompleteAsync(db, job, plainState, errorCode, errorCode == null ? resultJson : null, now, now + plainDelay,
+                plainOutcome, errorCode is null ? "Information" : "Error", errorCode is null ? "Execution succeeded" : $"Execution {plainOutcome}: {errorCode}",
+                plainState == JobState.DeadLetter, ct);
+            if (done && plainState == JobState.DeadLetter) alerts?.Pulse();
+            return done;
+        }
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         if (job.PackageId is not null)
         {
