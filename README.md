@@ -553,6 +553,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Runner__Concurrency` | 4, allowed range 1–128 |
 | `Runner__PollMilliseconds` | 1000, minimum 100; adaptive idle delay starts here |
 | `Runner__MaxIdlePollSeconds` | 30; cap on cross-node discovery latency while idle |
+| `Runner__BusyPollMilliseconds` | 50, 0–PollMilliseconds; first retry delay after work was found (doubles until PollMilliseconds) |
 | `Runner__NodeHeartbeatSeconds` | 10; shared node status and database clock sampling |
 | `Runner__SchedulerSeconds` | 5; leased scheduler/recovery cycle |
 | `Runner__MaintenanceSeconds` | 300; normal retention interval, faster bounded catch-up when needed |

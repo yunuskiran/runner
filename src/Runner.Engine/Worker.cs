@@ -84,7 +84,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
     private async Task Dispatch(CancellationToken ct)
     {
         var tasks = new List<Task>();
-        var backoff = new IdleBackoff(config.PollMilliseconds, config.MaxIdlePollSeconds);
+        var backoff = new IdleBackoff(config.PollMilliseconds, config.MaxIdlePollSeconds, config.BusyPollMilliseconds);
         try
         {
             while (!ct.IsCancellationRequested)
@@ -170,7 +170,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             while (true)
             {
                 await Task.Delay(TimeSpan.FromSeconds(config.HeartbeatSeconds), ct);
-                if (!await store.RenewAsync(job.Id, job.LeaseToken!.Value, nodes.UtcNow, TimeSpan.FromSeconds(config.LeaseSeconds), ct))
+                if (!await store.RenewAsync(job, nodes.UtcNow, TimeSpan.FromSeconds(config.LeaseSeconds), ct))
                 { await execution.CancelAsync(); return; }
             }
         }
