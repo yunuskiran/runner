@@ -23,6 +23,13 @@ public sealed record ChildMessage(string Kind, string? Data, string? Level = nul
 public static class HostCallProtocol
 {
     public const int MaxCalls = 2000;
+    /// <summary>Longest child protocol line the parent accepts.</summary>
+    public const int MaxLineChars = 3 * 1024 * 1024;
+    // Lines are read by the parent's JSON reader, never rendered: escaping only what JSON requires keeps a host request
+    // (at most 1 MiB of valid JSON) within twice its size, so it cannot exceed MaxLineChars.
+    private static readonly JsonSerializerOptions Lines = new() { Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    /// <summary>One child protocol line: <c>{token}:{json}</c>.</summary>
+    public static string Frame(string token, ChildMessage message) => token + ":" + JsonSerializer.Serialize(message, Lines);
     public static string Reply(long id, string status, string data) => $"host:{id}:{status}:{Convert.ToBase64String(Encoding.UTF8.GetBytes(data))}";
     public static bool TryParse(string line, out long id, out string status, out string data)
     {
@@ -98,7 +105,7 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
                     if (message.Kind == "log" && context.WriteLogAsync is not null)
                         await context.WriteLogAsync(message.Level ?? "Information", message.Data ?? "", io.Token);
                     else if (message.Kind == "result") context.ReportResult?.Invoke(message.Data ?? "null");
-                    else if (message.Kind == "error") failure = message.Data;
+                    else if (message.Kind == "error") failure = ErrorCodes.Safe(message.Data);
                     else if (message.Kind == "finished") finished = true;
                 }
             }
@@ -160,7 +167,7 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
             for (int i = 0; i < count; i++)
             {
                 if (buffer[i] == '\n') { yield return line.ToString().TrimEnd('\r'); line.Clear(); }
-                else { line.Append(buffer[i]); if (line.Length > 3 * 1024 * 1024) throw new JobExecutionException("executor_output_limit"); }
+                else { line.Append(buffer[i]); if (line.Length > HostCallProtocol.MaxLineChars) throw new JobExecutionException("executor_output_limit"); }
             }
         }
     }
@@ -212,7 +219,7 @@ public static class ChildExecution
         async Task Send(ChildMessage message)
         {
             await gate.WaitAsync();
-            try { await protocol.WriteLineAsync(request.ProtocolToken + ":" + JsonSerializer.Serialize(message)); await protocol.FlushAsync(); }
+            try { await protocol.WriteLineAsync(HostCallProtocol.Frame(request.ProtocolToken, message)); await protocol.FlushAsync(); }
             finally { gate.Release(); }
         }
         var context = new JobContext(request.JobId, request.Payload, request.Attempt)

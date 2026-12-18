@@ -67,7 +67,7 @@ public sealed partial class StoreTests
         await Add(); var job = (await Claim())!;
         await queue.SendAsync(new HostCall(job), Send("orders"), default);
         Assert.False(await jobs.CompleteAsync(job, now.AddSeconds(31), null, default));
-        await queue.MaintainAsync(now.AddSeconds(31), default);
+        await queue.MaintainAsync(now.AddSeconds(61), default); // Past the lease and the clock-skew grace.
         Assert.Empty(await Messages("orders"));
     }
 
@@ -132,5 +132,27 @@ public sealed partial class StoreTests
             Assert.All(completed, Assert.True);
         }
         Assert.Equal(5, (await Messages("orders")).Count(x => x.State == DbQueueStates.Ready));
+    }
+
+    [Fact] public async Task Maintenance_forgets_leases_of_attempts_that_ended_without_completion()
+    {
+        var work = new DbQueueWork();
+        var queue = new DbQueueStore(factory, work);
+        await CreateQueue("orders");
+        await Add(); var job = (await Claim())!;
+        await queue.SendAsync(new HostCall(job), Send("orders"), default);
+        Assert.True(work.Has(job.LeaseToken));
+        await queue.MaintainAsync(now.AddMinutes(5), default); // The attempt's lease ran out; it never completed here.
+        Assert.False(work.Has(job.LeaseToken));
+    }
+
+    [Fact] public async Task Staged_sends_survive_maintenance_just_after_lease_expiry()
+    {
+        var (queue, _) = QueueHarness();
+        await CreateQueue("orders");
+        await Add(); var job = (await Claim())!;
+        await queue.SendAsync(new HostCall(job), Send("orders"), default);
+        await queue.MaintainAsync(now.AddSeconds(31), default); // 1 s past the lease: a completing worker's clock may lag.
+        Assert.Equal(DbQueueStates.Staged, Assert.Single(await Messages("orders")).State);
     }
 }

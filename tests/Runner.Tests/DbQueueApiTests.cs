@@ -127,4 +127,42 @@ public sealed partial class StoreTests
         var requeue = await admin.RequeueAsync("work", operatorView.Id);
         Assert.DoesNotContain("secret-", JsonSerializer.Serialize(requeue.Audit));
     }
+
+    [Fact] public async Task Queue_update_changes_only_the_given_settings()
+    {
+        var admin = Admin();
+        await admin.CreateQueueAsync(NewQueue("orders") with { LockSeconds = 120, DefaultTtlSeconds = 3600 });
+        Assert.Equal(204, (await admin.UpdateQueueAsync("orders", new QueueSettings(Enabled: false))).Status);
+        var view = (await admin.StatsAsync("orders"))!;
+        Assert.Equal((false, 120, 10, 3600, 600), (view.Enabled, view.LockSeconds, view.MaxDeliveryCount, view.DefaultTtlSeconds, view.DuplicateWindowSeconds));
+        Assert.Equal(204, (await admin.UpdateQueueAsync("orders", new QueueSettings(DefaultTtlSeconds: 0))).Status); // 0 clears the default TTL.
+        Assert.Null((await admin.StatsAsync("orders"))!.DefaultTtlSeconds);
+        Assert.Equal(400, (await admin.UpdateQueueAsync("orders", new QueueSettings(LockSeconds: 1))).Status);
+    }
+
+    [Fact] public async Task Deleting_a_queue_removes_its_messages_subscriptions_and_sessions()
+    {
+        var admin = Admin();
+        await admin.CreateQueueAsync(NewQueue("events", DbQueueKinds.Topic, session: true));
+        await admin.CreateSubscriptionAsync("events", new SubscriptionInput("audit", "job", "sample.echo", null, null, null, 3));
+        await admin.CreateQueueAsync(NewQueue("keep"));
+        await using (var db = factory.CreateDbContext())
+        {
+            db.AddRange(new DbQueueMessage { QueueName = "events", MessageId = "m1", Body = "{}", SessionId = "s1", State = DbQueueStates.Ready },
+                new DbQueueMessage { QueueName = "keep", MessageId = "k1", Body = "{}", State = DbQueueStates.Ready },
+                new DbQueueSessionRow { QueueName = "events", SubscriptionId = "", SessionId = "s1" },
+                new DbQueueDuplicate { QueueName = "events", MessageId = "m1", ExpiresUtc = now.AddHours(1) });
+            await db.SaveChangesAsync();
+        }
+        var deleted = await admin.DeleteQueueAsync("events");
+        Assert.Equal(204, deleted.Status);
+        Assert.DoesNotContain("m1", JsonSerializer.Serialize(deleted.Audit));
+        Assert.Equal(404, (await admin.DeleteQueueAsync("events")).Status);
+        await using var check = factory.CreateDbContext();
+        Assert.Equal(["keep"], await check.Set<DbQueueEntity>().Select(x => x.Name).ToListAsync());
+        Assert.Equal(["k1"], await check.Set<DbQueueMessage>().Select(x => x.MessageId).ToListAsync());
+        Assert.Empty(await check.Set<DbQueueSubscription>().ToListAsync());
+        Assert.Empty(await check.Set<DbQueueSessionRow>().ToListAsync());
+        Assert.Empty(await check.Set<DbQueueDuplicate>().ToListAsync());
+    }
 }

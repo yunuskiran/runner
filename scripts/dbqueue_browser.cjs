@@ -1,5 +1,6 @@
 // Designer check: drag a DbQueue card, switch it to receive, loop over its messages with a dead-letter step, register
-// the version through the UI and assert the stored definition; then exercise the Queues screen (create, test send, subscription)
+// the version through the UI and assert the stored definition; then exercise the Queues screen (create, test send, subscription,
+// settings edit, delete)
 // and capture docs/images/queues.png. Started by scripts/dbqueue_browser.py.
 const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
 (async()=>{
@@ -62,7 +63,21 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#queues').scrollIntoViewIfNeeded();
   const output=path.resolve(__dirname,'../docs/images');fs.mkdirSync(output,{recursive:true});
   await page.screenshot({path:path.join(output,'queues.png'),fullPage:false});
+  // Settings editor: only changed fields are sent, the rest keep their value; TTL 0 clears the default time to live.
+  await page.waitForSelector('#queue-settings-editor:not([hidden])');
+  if(await page.locator('#queue-edit-lock').inputValue()!=='60')throw Error('Editor not filled from the selected queue');
+  await page.locator('#queue-edit-lock').fill('90');await page.locator('#queue-edit-ttl').fill('0');await page.locator('#queue-settings-save').click();
+  await page.waitForFunction(()=>/Queue updated/.test(document.getElementById('status').textContent));
+  const edited=await page.evaluate(async()=>(await (await fetch('/api/queues/work/stats')).json()));
+  if(edited.lockSeconds!==90||edited.maxDeliveryCount!==10||edited.defaultTtlSeconds!==null||edited.duplicateWindowSeconds!==600)throw Error('Settings update: '+JSON.stringify(edited));
+  // Delete a queue (Admin, with confirmation): it leaves the list.
+  await page.locator('[data-queue-action=select][data-name="order-events"]').click();
+  await page.waitForFunction(()=>document.getElementById('queue-selected').value.startsWith('order-events'));
+  page.once('dialog',d=>d.accept());await page.locator('#queue-delete').click();
+  await page.waitForFunction(()=>/Queue deleted/.test(document.getElementById('status').textContent));
+  if(await page.locator('[data-queue-action=select][data-name="order-events"]').count())throw Error('Deleted queue still listed');
+  if(await page.evaluate(async()=>(await fetch('/api/queues/order-events/stats')).status)!==404)throw Error('Deleted queue still readable');
   if(errors.length)throw Error('Page errors: '+errors.join('; '));
-  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected; Queues screen create, test send, duplicate-free counts and subscription editor work.');
+  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected; Queues screen create, test send, duplicate-free counts, subscription editor, partial settings update and queue deletion work.');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});

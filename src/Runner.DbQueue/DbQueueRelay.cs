@@ -13,11 +13,12 @@ namespace Runner.DbQueue;
 /// transaction. Session topics keep one job in flight per subscription and session, in send order.
 /// </summary>
 public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWork work, IEnumerable<IJobPayloadValidator> validators,
-    IOptions<RunnerOptions>? runner = null)
+    IOptions<RunnerOptions>? runner = null, IOptions<PackageOptions>? packages = null)
 {
     public const string KeyPrefix = "dbqueue:";
     public const string FlowJobType = "runner.flow";
     private readonly IJobPayloadValidator[] validators = validators.ToArray();
+    private readonly bool packagesEnabled = packages?.Value.Enabled ?? true;
 
     public async Task<int> FanOutAsync(DateTime now, CancellationToken ct)
     {
@@ -104,8 +105,8 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         return progressed;
     }
 
-    private static IQueryable<DbQueueMessage> DeliverableQuery(RunnerDb db, DateTime now) =>
-        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: false));
+    private IQueryable<DbQueueMessage> DeliverableQuery(RunnerDb db, DateTime now) =>
+        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: false, packagesEnabled));
 
     private (string Type, string Payload, string? PackageId, string? Version)? Target(DbQueueSubscription subscription, DbQueueMessage copy,
         IReadOnlyDictionary<string, PluginChannel> channels)
@@ -174,9 +175,10 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
                 try { await create.SaveChangesAsync(ct); } catch (DbUpdateException) { }
             }
         }
-        return await db.Set<DbQueueSessionRow>().Where(x => x.QueueName == queue && x.SubscriptionId == key && x.SessionId == session &&
-                (x.InFlightJobId == null || !db.Jobs.Any(j => j.Id == x.InFlightJobId && j.State != JobState.Succeeded &&
-                    j.State != JobState.DeadLetter && j.State != JobState.Cancelled)))
+        // Free means no job in flight: a terminal delivery clears it in its completion transaction, and maintenance clears jobs
+        // that ended another way. The update does not read Jobs, so it cannot wait on a completing job's row while holding
+        // this session row (the completion updates this row next: opposite lock order).
+        return await db.Set<DbQueueSessionRow>().Where(x => x.QueueName == queue && x.SubscriptionId == key && x.SessionId == session && x.InFlightJobId == null)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.InFlightJobId, jobId).SetProperty(x => x.UpdatedUtc, now), ct) == 1;
     }
 
@@ -199,10 +201,10 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
     /// no job in flight. Held copies are filtered in SQL so a busy session or a held subscription cannot fill the batch
     /// and stall other subscriptions. The SQL text is static; <c>now</c> is the only parameter.
     /// </summary>
-    private static Task<List<DbQueueMessage>> CopiesAsync(RunnerDb db, DateTime now, CancellationToken ct) =>
-        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: true)).AsNoTracking().ToListAsync(ct);
+    private Task<List<DbQueueMessage>> CopiesAsync(RunnerDb db, DateTime now, CancellationToken ct) =>
+        db.Set<DbQueueMessage>().FromSql(CopiesSql(db, now, locked: true, packagesEnabled)).AsNoTracking().ToListAsync(ct);
 
-    private static FormattableString CopiesSql(RunnerDb db, DateTime now, bool locked)
+    private static FormattableString CopiesSql(RunnerDb db, DateTime now, bool locked, bool packagesEnabled)
     {
         var mssql = db.Database.IsSqlServer();
         var npgsql = db.Database.IsNpgsql();
@@ -217,7 +219,10 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
         var where =
             $" WHERE {C("m", "State")} = {Str(DbQueueStates.Ready)} AND {C("m", "VisibleUtc")} <= {{0}}" +
             $" AND {C("m", "SubscriptionId")} IN (SELECT {C("s", "Id")} FROM {T("DbQueueSubscriptions")} s WHERE {True(C("s", "Enabled"))}" +
-            $" AND ({C("s", "PackageId")} IS NULL OR EXISTS (SELECT 1 FROM {T("PluginChannels")} c WHERE {C("c", "PackageId")} = {C("s", "PackageId")} AND {C("c", "ActiveVersion")} IS NOT NULL AND {True(C("c", "Enabled"))})))" +
+            // Packages:Enabled=false holds package subscriptions, as schedule dispatch does.
+            (packagesEnabled
+                ? $" AND ({C("s", "PackageId")} IS NULL OR EXISTS (SELECT 1 FROM {T("PluginChannels")} c WHERE {C("c", "PackageId")} = {C("s", "PackageId")} AND {C("c", "ActiveVersion")} IS NOT NULL AND {True(C("c", "Enabled"))})))"
+                : $" AND {C("s", "PackageId")} IS NULL)") +
             $" AND ({C("m", "SessionId")} IS NULL" +
             $" OR NOT EXISTS (SELECT 1 FROM {T("DbQueues")} q WHERE {C("q", "Name")} = {C("m", "QueueName")} AND {True(C("q", "RequiresSession"))})" +
             $" OR (NOT EXISTS (SELECT 1 FROM {T("DbQueueMessages")} p WHERE {C("p", "SubscriptionId")} = {C("m", "SubscriptionId")} AND {C("p", "SessionId")} = {C("m", "SessionId")}" +

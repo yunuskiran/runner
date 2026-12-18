@@ -178,9 +178,16 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 }
                 if (response is null)
                 {
-                    // Session queue: lock the named session, or the next free one; nothing free yields no messages.
-                    var accepted = (await DbQueueAsync(run.Context, "acceptSession", new JsonObject { ["queue"] = queue, ["sessionId"] = sessionId }, ct))?["session"];
-                    if (accepted is not JsonObject session) return new JsonObject { ["messages"] = new JsonArray(), ["sessionId"] = null };
+                    // Session queue: lock the named session, or the next free one, waiting up to maxWaitSeconds for one to be free.
+                    var deadline = DateTime.UtcNow.AddSeconds(wait);
+                    JsonNode? accepted;
+                    while ((accepted = (await DbQueueAsync(run.Context, "acceptSession", new JsonObject { ["queue"] = queue, ["sessionId"] = sessionId }, ct))?["session"]) is not JsonObject)
+                    {
+                        var remaining = deadline - DateTime.UtcNow;
+                        if (remaining <= TimeSpan.Zero) return new JsonObject { ["messages"] = new JsonArray(), ["sessionId"] = null };
+                        await Task.Delay(remaining < TimeSpan.FromMilliseconds(500) ? remaining : TimeSpan.FromMilliseconds(500), ct);
+                    }
+                    var session = (JsonObject)accepted;
                     sessionId = session["sessionId"]!.GetValue<string>();
                     sessionLock = session["sessionLock"]!.GetValue<string>();
                     response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait, ["sessionLock"] = sessionLock }, ct);

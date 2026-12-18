@@ -67,18 +67,20 @@ public sealed class OrderPlugin : IRunnerPlugin
 
 A job started by a topic subscription reads its message with `context.ReadDelivery()`. Its fields are `Queue`, `Subscription`, `MessageId`, `CorrelationId`, `SessionId`, `SequenceNumber`, `Properties`, `Body` and `EnqueuedUtc`.
 
-Errors throw `RunnerOperationException` with a stable `Code`. If one escapes, the attempt fails with that code.
+Errors throw `RunnerOperationException` with a stable `Code`. If one escapes, the attempt fails with that code. A code is stored only when it is an identifier (`^[a-z0-9_.-]{1,64}$`); any other code, which could carry a message or a secret, is stored as `handler_failed`. This applies to every plugin's `RunnerOperationException`, in-process and in process mode.
+
+The bundled sample plugin (`sample.echo`) forwards only host operations whose name starts with `test.`, and fails with `host_operation_not_allowed` for others, so a job payload cannot use it to reach DbQueue.
 
 ## Flows
 
-The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. Keep a flow run shorter than the queue's lock (60 s by default): flows do not renew locks, so once maintenance releases a lapsed lock another consumer can receive the same message (at least once). The designer's **DbQueue** card lists queues from `GET /api/queues`.
+The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. Keep a flow run shorter than the queue's lock (60 s by default): flows do not renew locks, so once maintenance releases a lapsed lock another consumer can receive the same message (at least once). A session `receive` without a `sessionId` waits up to `maxWaitSeconds` for a session to become free, polling at most every 500 ms, and returns no messages when none frees up in time. The designer's **DbQueue** card lists queues from `GET /api/queues`.
 
 ## Topics and subscriptions
 
 A topic subscription targets one of the following:
 
 - a **job type** (for example a handler);
-- a **plugin package**: the job runs the package's active version, pinned when the job is created, and copies wait while the package has no active version;
+- a **plugin package**: the job runs the package's active version, pinned when the job is created. Copies wait while the package has no active version, its channel is disabled, or package support is off on the node (`Packages:Enabled=false`);
 - a **flow version**: the job type is `runner.flow` and the payload is `{flow, version, input}`, where `input` is the delivery.
 
 Each copy becomes a job with the subscription's `MaxAttempts` (default 5). Deleting a subscription removes its undelivered copies; jobs that already started keep running. A copy whose target rejects the payload is dead-lettered as `target_rejected: …`. A delivery job that runs out of attempts appears in the topic's dead letters as a `job`; **Retry job** retries it.
@@ -88,8 +90,12 @@ Each copy becomes a job with the subscription's `MaxAttempts` (default 5). Delet
 | Route | Role |
 |---|---|
 | `GET /api/queues`, `GET /api/queues/{name}/stats`, `GET /api/queues/{name}/subscriptions`, `GET /api/queues/{name}/deadletters` | Viewer (dead-letter body previews, 512 characters, for Operator and Admin only) |
-| `POST /api/queues`, `PUT /api/queues/{name}`, `POST/DELETE /api/queues/{name}/subscriptions[/{subscription}]` | Admin |
+| `POST /api/queues`, `PUT /api/queues/{name}`, `DELETE /api/queues/{name}`, `POST/DELETE /api/queues/{name}/subscriptions[/{subscription}]` | Admin |
 | `POST /api/queue-ops/{name}/messages` (test send, published at once), `POST /api/queue-ops/{name}/deadletters/{id}/requeue`, `DELETE /api/queue-ops/{name}/deadletters/{id}` | Operator |
+
+`PUT /api/queues/{name}` is a partial update: it changes only the fields in the body (`enabled`, `lockSeconds`, `maxDeliveryCount`, `defaultTtlSeconds`, `duplicateWindowSeconds`) and keeps the others. `defaultTtlSeconds: 0` removes the default time to live. The dashboard's **Settings** editor sends only the fields you changed.
+
+`DELETE /api/queues/{name}` removes the queue or topic with all its messages (ready, scheduled, locked and dead-lettered), subscriptions with their undelivered copies, session rows and duplicate records, in one transaction. It cannot be undone. Delivery jobs that a topic already created keep running. A job that later sends to, or settles a message of, the deleted queue fails with `dbqueue_unknown_queue` or `dbqueue_lock_lost`. The dashboard asks for confirmation first.
 
 Audit intent is persisted before every write, as for the rest of the API. Audit details name the queue, message ID and sizes, never the body. Requeue resets the delivery count; for a topic delivery job it retries the job through the same admission check as `/api/jobs/{id}/retry`.
 
@@ -110,6 +116,7 @@ Audit intent is persisted before every write, as for the rest of the API. Audit 
 | Delay | 0 – 31 days |
 | Dead-letter reason | ≤ 256 characters |
 | Host call payload | ≤ 1 MiB per request or response |
+| Host calls per attempt in process mode | 2000 (beyond that the attempt fails with `host_call_limit`) |
 
 ## Error codes
 
@@ -128,7 +135,7 @@ Audit intent is persisted before every write, as for the rest of the API. Audit 
 ## Operations and database load
 
 - A background relay on every node fans out topic messages and creates delivery jobs in batches of up to 100 rows. When idle it backs off from 1 s to 30 s and wakes early when a send, requeue or completion happens on that node.
-- Maintenance runs every 15 s on each node, in bounded batches. It deletes staged sends of attempts that lost their lease, releases locks whose owner is gone or expired, dead-letters expired messages, and removes expired duplicate records and idle session rows.
+- Maintenance runs every 15 s on each node, in bounded batches. It deletes staged sends of attempts that lost their lease (30 s after the lease expired, as a grace for clock skew between nodes), forgets the node's record of attempts that ended without completing, releases locks whose owner is gone or expired, dead-letters expired messages, and removes expired duplicate records and idle session rows.
 - Multi-instance deployments use PostgreSQL or SQL Server. SQLite is single-node.
 
 ## Upgrading

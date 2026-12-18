@@ -154,4 +154,16 @@ public sealed partial class StoreTests
         Assert.True(await RunFlow(flow, null, null, api: api));
         Assert.Empty(await Messages("work"));
     }
+
+    [Fact] public async Task Flow_session_receive_waits_for_a_session_to_become_available()
+    {
+        await CreateQueue("orders", session: true);
+        await Publish("orders", "late", visible: DateTime.UtcNow.AddMilliseconds(800), session: "s1");
+        await Add(attempts: 3);
+        const string flow = """
+            {"actions":[{"name":"r","type":"dbqueue","operation":"receive","queue":"orders","maxWaitSeconds":5}]}
+            """;
+        Assert.True(await RunFlow(flow, null, null));
+        Assert.Empty(await Messages("orders")); // Received within the wait, then completed by the successful run.
+    }
 }
