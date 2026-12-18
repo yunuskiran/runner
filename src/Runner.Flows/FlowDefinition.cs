@@ -29,10 +29,12 @@ public sealed class FlowValidationException(string message) : Exception(message)
 public static partial class FlowParser
 {
     public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail"];
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue"];
 
     [GeneratedRegex("^[A-Za-z][A-Za-z0-9_]{0,63}$")] public static partial Regex ActionName();
     [GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex FlowName();
+    /// <summary>DbQueue names share the flow-name rule; a queue is always a literal so validation and the designer can see it.</summary>
+    public static Regex QueueName() => FlowName();
 
     public static FlowDocument Parse(string json)
     {
@@ -109,6 +111,32 @@ public static partial class FlowParser
                 Require(a.Settings["concurrency"] is null || (a.Settings["concurrency"]!.GetValueKind() == JsonValueKind.Number && a.Settings["concurrency"]!.GetValue<int>() is >= 1 and <= 20),
                     "'concurrency' must be 1–20");
                 break;
+            case "dbqueue":
+            {
+                int? Number(string key) => a.Settings[key] is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) ? n : null;
+                bool Absent(string key) => a.Settings[key] is null;
+                Require(Text("queue") is { } queue && QueueName().IsMatch(queue), "'queue' names a DbQueue (a literal name, not a template)");
+                switch (Text("operation"))
+                {
+                    case "send":
+                        Require(a.Settings.ContainsKey("body"), "'body' is required");
+                        Require(a.Settings["properties"] is null or JsonObject, "'properties' must be an object");
+                        Require(Absent("delaySeconds") || Number("delaySeconds") is >= 0 and <= 31 * 86400, "'delaySeconds' must be 0–2678400");
+                        break;
+                    case "receive":
+                        Require(Absent("maxMessages") || Number("maxMessages") is >= 1 and <= 100, "'maxMessages' must be 1–100");
+                        Require(Absent("maxWaitSeconds") || Number("maxWaitSeconds") is >= 0 and <= 20, "'maxWaitSeconds' must be 0–20");
+                        break;
+                    case "deadletter":
+                        Require(Text("lockToken") is { Length: > 0 }, "'lockToken' is required (for example {{item.lockToken}})");
+                        Require(Text("reason") is null or { Length: <= 256 }, "'reason' must be at most 256 characters");
+                        break;
+                    default:
+                        Require(false, "operation must be send, receive or deadletter");
+                        break;
+                }
+                break;
+            }
             case "fail":
                 Require(Text("code") is { } code && ActionName().IsMatch(code), "'code' must be an identifier");
                 break;

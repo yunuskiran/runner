@@ -8,7 +8,8 @@ using Runner.Contracts;
 namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
-    IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows) : BackgroundService
+    IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
+    HostOperationRegistry? host = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -137,18 +138,16 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             await using var scope = scopes.CreateAsyncScope();
             if (!catalog.Types.TryGetValue(job.Type, out var type)) throw new InvalidOperationException("Unknown handler");
             var handler = (IJobHandler)scope.ServiceProvider.GetRequiredService(type);
-            await handler.ExecuteAsync(new JobContext(job.Id, job.Payload, job.Attempts) { WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct),
-                LoadCheckpointsAsync = ct => store.LoadCheckpointsAsync(job.Id, ct),
-                SaveCheckpointAsync = (key, value, ct) => store.SaveCheckpointAsync(job, key, value, ct), ReportResult = json =>
+            await handler.ExecuteAsync(JobContexts.Create(job, store, host, json =>
             {
                 if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidOperationException("Job result exceeds 64 KiB");
                 using var parsed = System.Text.Json.JsonDocument.Parse(json);
                 resultJson = json;
-            } }, execution.Token);
+            }), execution.Token);
             execution.Token.ThrowIfCancellationRequested();
         }
         catch (OperationCanceledException) { error = stopping.IsCancellationRequested ? "shutdown" : "cancelled_or_timed_out"; }
-        catch (JobExecutionException e) { error = e.Code; log.LogError("Job operation failed: {ErrorCode}", error); }
+        catch (RunnerOperationException e) { error = e.Code; log.LogError("Job operation failed: {ErrorCode}", error); }
         catch (Exception e) { error = "handler_failed"; log.LogError("Job handler failed: {ErrorType}", e.GetType().Name); }
         finally
         {

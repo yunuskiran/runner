@@ -349,6 +349,12 @@
         "resolved": "9.0.21",
         "contentHash": "zyXIA630BG8DQnWzzS6WATjnnzXdelvJaW9U/qajt+09JV7Xvu8YuvQdwLldmPF4W5jYS76811eGcDdXxGYmfw=="
       },
+      "runner.dbqueue": {
+        "type": "Project",
+        "dependencies": {
+          "Runner.Engine": "[1.0.0, )"
+        }
+      },
       "runner.engine": {
         "type": "Project",
         "dependencies": {

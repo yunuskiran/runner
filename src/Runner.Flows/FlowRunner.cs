@@ -28,18 +28,23 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
     private sealed class Run(Func<string, string, CancellationToken, Task>? save, IReadOnlyDictionary<string, string> saved, JobContext context)
     {
         private int executed, replayed;
+        // A retry may receive different messages, so once a receive ran, checkpoints recorded by an earlier attempt no
+        // longer describe this attempt's work: later steps run live and are not recorded.
+        private volatile bool live;
+        public void GoLive() => live = true;
+        public JobContext Context => context;
         public int Executed => Volatile.Read(ref executed);
         public int Replayed => Volatile.Read(ref replayed);
         public bool TryReplay(string path, out JsonNode? output)
         {
             output = null;
-            if (!saved.TryGetValue(path, out var json)) return false;
+            if (live || !saved.TryGetValue(path, out var json)) return false;
             output = JsonNode.Parse(json)?["output"]; Interlocked.Increment(ref replayed); return true;
         }
         public async Task RecordAsync(string path, JsonNode? output, CancellationToken ct)
         {
             Interlocked.Increment(ref executed);
-            if (save is null) return;
+            if (save is null || live) return;
             var json = new JsonObject { ["output"] = output?.DeepClone() }.ToJsonString();
             if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxCheckpointBytes) throw new JobExecutionException("flow_output_too_large");
             await save(path, json, ct);
@@ -129,8 +134,78 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 await connectors.SendMailAsync(request, ct);
                 return new JsonObject { ["sent"] = true, ["recipients"] = request.To.Count + request.Cc.Count };
             }
+            case "dbqueue":
+                return await QueueAsync(s, scope, run, ct);
             default: throw new JobExecutionException("flow_unknown_action");
         }
+    }
+
+    /// <summary>
+    /// DbQueue through the generic host call (Flows does not reference the module). Sends are an outbox and dead-letters
+    /// apply on success; a retried attempt receives again because a failed attempt's locks are released.
+    /// </summary>
+    private static async Task<JsonNode?> QueueAsync(JsonObject s, FlowScope scope, Run run, CancellationToken ct)
+    {
+        var queue = s["queue"]!.GetValue<string>();
+        string? Templated(string key) => s[key] is null ? null : FlowTemplate.Render(s[key]!.GetValue<string>(), scope);
+        switch (s["operation"]!.GetValue<string>())
+        {
+            case "send":
+            {
+                var body = FlowTemplate.Evaluate(s["body"], scope);
+                var request = new JsonObject
+                {
+                    ["queue"] = queue,
+                    ["body"] = body is JsonValue text && text.GetValueKind() == JsonValueKind.String ? text.GetValue<string>() : body?.ToJsonString() ?? "null",
+                    ["messageId"] = Templated("messageId"), ["correlationId"] = Templated("correlationId"), ["sessionId"] = Templated("sessionId"),
+                    ["properties"] = s["properties"] is JsonObject p ? new JsonObject(p.Select(x => KeyValuePair.Create(x.Key, (JsonNode?)FlowTemplate.Format(FlowTemplate.Evaluate(x.Value, scope))))) : null,
+                    ["delaySeconds"] = s["delaySeconds"]?.GetValue<int>()
+                };
+                return await DbQueueAsync(run.Context, "send", request, ct);
+            }
+            case "receive":
+            {
+                run.GoLive();
+                var max = s["maxMessages"]?.GetValue<int>() ?? 1;
+                var wait = s["maxWaitSeconds"]?.GetValue<int>() ?? 0;
+                var sessionId = Templated("sessionId");
+                string? sessionLock = null;
+                JsonNode? response = null;
+                if (sessionId is null)
+                {
+                    try { response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait }, ct); }
+                    catch (RunnerOperationException e) when (e.Code == "dbqueue_session_required") { }
+                }
+                if (response is null)
+                {
+                    // Session queue: lock the named session, or the next free one; nothing free yields no messages.
+                    var accepted = (await DbQueueAsync(run.Context, "acceptSession", new JsonObject { ["queue"] = queue, ["sessionId"] = sessionId }, ct))?["session"];
+                    if (accepted is not JsonObject session) return new JsonObject { ["messages"] = new JsonArray(), ["sessionId"] = null };
+                    sessionId = session["sessionId"]!.GetValue<string>();
+                    sessionLock = session["sessionLock"]!.GetValue<string>();
+                    response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait, ["sessionLock"] = sessionLock }, ct);
+                }
+                var messages = response!["messages"]!.AsArray();
+                // Record "complete" now, while the lock is fresh: the completion transaction applies it only if the whole run
+                // succeeds (a failed run returns the messages), and a later deadletter step replaces it. A step that outlasts
+                // the queue's LockSeconds therefore does not fail the run; the message may then be redelivered (at least once).
+                foreach (var message in messages)
+                    await DbQueueAsync(run.Context, "complete", new JsonObject { ["queue"] = queue, ["lockToken"] = message!["lockToken"]!.GetValue<string>() }, ct);
+                return new JsonObject { ["messages"] = messages.DeepClone(), ["sessionId"] = sessionLock is null ? null : sessionId };
+            }
+            default:
+            {
+                var lockToken = Templated("lockToken")!;
+                await DbQueueAsync(run.Context, "deadletter", new JsonObject { ["queue"] = queue, ["lockToken"] = lockToken, ["reason"] = Templated("reason") ?? "flow" }, ct);
+                return new JsonObject { ["deadLettered"] = true };
+            }
+        }
+    }
+
+    private static async Task<JsonNode?> DbQueueAsync(JobContext context, string operation, JsonObject request, CancellationToken ct)
+    {
+        var invoke = context.InvokeHostAsync ?? throw new JobExecutionException("dbqueue_unavailable");
+        return JsonNode.Parse(await invoke("dbqueue." + operation, request.ToJsonString(), ct));
     }
 }
 

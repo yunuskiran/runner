@@ -2,6 +2,12 @@
   "version": 1,
   "dependencies": {
     "net11.0": {
+      "runner.dbqueue.abstractions": {
+        "type": "Project",
+        "dependencies": {
+          "Runner.PluginSdk": "[0.1.0, )"
+        }
+      },
       "Runner.PluginSdk": {
         "type": "Project"
       }

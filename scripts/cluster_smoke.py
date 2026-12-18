@@ -89,6 +89,42 @@ with tempfile.TemporaryDirectory() as tmp:
         assert recovered['attempts']==2,recovered
         assert recovered['worker'].split(':')[0]!=owner
         print('PASS: two host processes, plugin attribute default, no sequential overlap, parallel overlap on both nodes, active-mode guard, and lease takeover after worker death.')
+        # DbQueue across two processes: relays on both nodes create exactly one job per message and subscription,
+        # and a consumer killed mid-receive leaves its message to be redelivered once to the retry.
+        start(owner+'-restarted')
+        topic='cluster.events.'+secrets.token_hex(3);work='cluster.work.'+secrets.token_hex(3)
+        assert api('/api/queues','POST',{'name':topic,'kind':'topic'})[0]==201 and api('/api/queues','POST',{'name':work,'kind':'queue'})[0]==201
+        for name in ['audit','billing']:assert api(f'/api/queues/{topic}/subscriptions','POST',{'name':name,'targetKind':'job','jobType':'sample.echo'})[0]==201
+        bases=[url for process,url in nodes.values() if process.poll() is None];assert len(bases)==2
+        for n in range(20):assert api(f'/api/queue-ops/{topic}/messages','POST',{'body':json.dumps({'n':n}),'messageId':f'm{n}'},base=bases[n%2])[1]['published']
+        def echo_jobs():
+            rows,page=[],0
+            while True:
+                batch=api(f'/api/jobs?page={page}')[1];rows+=[r for r in batch if r['type']=='sample.echo'];page+=1
+                if len(batch)<50:return rows
+        deadline=time.time()+60
+        while time.time()<deadline:
+            jobs=echo_jobs()
+            if len(jobs)>=40 and all(r['state']=='Succeeded' for r in jobs):break
+            time.sleep(.5)
+        time.sleep(3);jobs=echo_jobs()
+        assert len(jobs)==40 and all(r['state']=='Succeeded' for r in jobs),(len(jobs),[r['state'] for r in jobs])
+        stats=api(f'/api/queues/{topic}/stats')[1]['counts'];assert stats=={'ready':0,'locked':0,'scheduled':0,'deadLetter':0,'staged':0},stats
+        assert api(f'/api/queue-ops/{work}/messages','POST',{'body':'{"order":1}','messageId':'order-1'})[1]['published']
+        code,job=api('/api/jobs','POST',{'type':'runner.plugin','payload':{'packageId':package,'version':'1.0.0','payload':{'receiveQueue':work,'delayMs':8000}},'maxAttempts':3})
+        assert code==201,job
+        deadline=time.time()+20
+        while time.time()<deadline:
+            row=api('/api/jobs/'+job['id'])[1]
+            if row['state']=='Running' and api(f'/api/queues/{work}/stats')[1]['counts']['locked']==1:break
+            time.sleep(.1)
+        else:raise AssertionError('Consumer did not lock the message')
+        victim=row['worker'].split(':')[0];nodes[victim][0].kill();nodes[victim][0].wait()
+        consumed=done([job['id']],90)[0]
+        assert consumed['attempts']==2,consumed
+        assert json.loads(consumed['resultJson'])['received']==[{'MessageId':'order-1','DeliveryCount':2}],consumed['resultJson']
+        stats=api(f'/api/queues/{work}/stats')[1]['counts'];assert stats=={'ready':0,'locked':0,'scheduled':0,'deadLetter':0,'staged':0},stats
+        print('PASS: DbQueue on two processes: 20 topic messages x 2 subscriptions = exactly 40 delivery jobs; consumer killed mid-receive, message redelivered once (deliveryCount 2) and completed by the retry.')
     except:
         for log in logs:log.flush();log.seek(0);print(log.read())
         raise

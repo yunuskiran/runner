@@ -14,7 +14,7 @@ namespace Runner.Tests;
 internal static class TestModules
 {
     // Register before any RunnerDb is created so every test database includes module tables.
-    [ModuleInitializer] internal static void Register() { foreach (var module in new IRunnerModule[] { new OperationsModule(), new ScriptingModule(), new FlowsModule(), new Runner.Integration.IntegrationModule() }) RunnerModules.Register(module); }
+    [ModuleInitializer] internal static void Register() { foreach (var module in new IRunnerModule[] { new OperationsModule(), new ScriptingModule(), new FlowsModule(), new Runner.Integration.IntegrationModule(), new Runner.DbQueue.DbQueueModule() }) RunnerModules.Register(module); }
 }
 
 public sealed class FlowDefinitionTests
@@ -75,17 +75,19 @@ internal sealed class FakeApi : HttpMessageHandler, IHttpClientFactory
 {
     public int Calls;
     public readonly List<string> Paths = [];
+    public Func<Task>? OnCall;
     public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
-    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+    protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
+        if (OnCall is not null) await OnCall();
         Interlocked.Increment(ref Calls);
         lock (Paths) Paths.Add(request.RequestUri!.PathAndQuery);
         var path = request.RequestUri!.AbsolutePath;
         var json = path.EndsWith("/orders", StringComparison.Ordinal) ? """{"items":[{"id":1},{"id":2},{"id":3}]}"""
             : path.Contains("/orders/", StringComparison.Ordinal) ? $$"""{"id":{{path.Split('/')[^1]}},"total":{{int.Parse(path.Split('/')[^1]) * 10}}}"""
             : null;
-        return Task.FromResult(json is null ? new HttpResponseMessage(HttpStatusCode.NotFound)
-            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") });
+        return json is null ? new HttpResponseMessage(HttpStatusCode.NotFound)
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
     }
 }
 

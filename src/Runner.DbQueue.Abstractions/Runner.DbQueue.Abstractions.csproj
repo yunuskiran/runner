@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <PackageId>Runner.DbQueue.Abstractions</PackageId>
+    <VersionPrefix>0.1.0</VersionPrefix>
+    <Authors>yunuskiran</Authors>
+    <Description>IDbQueue for Runner plugins: a Service Bus–style queue in the Runner database (outbox send, peek-lock receive, sessions). Ships inside the plugin; Runner.Contracts is supplied by the host.</Description>
+    <PackageTags>runner;plugin;queue;outbox;dotnet</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <RepositoryType>git</RepositoryType>
+    <RepositoryUrl>https://github.com/yunuskiran/runner</RepositoryUrl>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <IncludeSymbols>true</IncludeSymbols>
+    <SymbolPackageFormat>snupkg</SymbolPackageFormat>
+    <IsPackable>true</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="/" />
+    <!-- Flow the SDK build assets so a plugin referencing only this package still leaves Runner.Contracts to the host. -->
+    <ProjectReference Include="../Runner.Contracts/Runner.Contracts.csproj" PrivateAssets="none" />
+  </ItemGroup>
+</Project>

@@ -26,7 +26,7 @@ with tempfile.TemporaryDirectory() as tmp:
             except urllib.error.HTTPError as e:
                 data=e.read();return e.code,json.loads(data) if data else None
         fixture=root/'src/Runner.SamplePlugin/bin/Release/net11.0'
-        files={f.name:f.read_bytes() for f in fixture.iterdir() if f.is_file() and f.name.startswith('Runner.SamplePlugin.')}
+        files={f.name:f.read_bytes() for f in fixture.iterdir() if f.is_file() and f.name.startswith(('Runner.SamplePlugin.','Runner.DbQueue.Abstractions.'))}
         files['assets/example.txt']=b'large upload asset\n'*16000
         package='smoke.echo.'+secrets.token_hex(4)
         def install(version,content):

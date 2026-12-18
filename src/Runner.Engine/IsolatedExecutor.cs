@@ -17,7 +17,23 @@ public sealed class ExecutionOptions
 
 public sealed record ChildRequest(Guid JobId, int Attempt, string Payload, string? Directory, string? EntryAssembly,
     string? EntryType, string? Source, OperationOptions Operations, string ProtocolToken);
-public sealed record ChildMessage(string Kind, string? Data, string? Level = null);
+public sealed record ChildMessage(string Kind, string? Data, string? Level = null, long? Id = null, string? Op = null);
+
+/// <summary>Host-call replies written to the child's stdin: <c>host:{id}:{ok|err|cancelled}:{base64}</c>.</summary>
+public static class HostCallProtocol
+{
+    public const int MaxCalls = 2000;
+    public static string Reply(long id, string status, string data) => $"host:{id}:{status}:{Convert.ToBase64String(Encoding.UTF8.GetBytes(data))}";
+    public static bool TryParse(string line, out long id, out string status, out string data)
+    {
+        id = 0; status = data = "";
+        var parts = line.Split(':', 4);
+        if (parts.Length != 4 || parts[0] != "host" || !long.TryParse(parts[1], out id)) return false;
+        status = parts[2];
+        try { data = Encoding.UTF8.GetString(Convert.FromBase64String(parts[3])); } catch (FormatException) { return false; }
+        return true;
+    }
+}
 
 /// <summary>Crash/timeout isolation for trusted code. It does not restrict OS permissions or network access.</summary>
 public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOptions<OperationOptions> operations)
@@ -43,6 +59,7 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
         using var process = new Process { StartInfo = start };
         string? failure = null;
         bool finished = false;
+        using var stdin = new SemaphoreSlim(1);
         try
         {
             ct.ThrowIfCancellationRequested(); process.Start();
@@ -51,13 +68,33 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
             var errors = DrainErrors();
             async Task ReadOutput()
             {
-                int records = 0;
+                int records = 0, hostCalls = 0; long ordinaryBytes = 0;
                 await foreach (var line in Lines(process.StandardOutput, io.Token))
                 {
                     if (!line.StartsWith(token + ":", StringComparison.Ordinal)) continue;
-                    if (++records > 205) throw new JobExecutionException("executor_output_limit");
                     var message = JsonSerializer.Deserialize<ChildMessage>(line[(token.Length + 1)..])
                         ?? throw new JobExecutionException("executor_protocol_invalid");
+                    if (message.Kind == "host")
+                    {
+                        // Host calls run parent-side with the parent's lease-fenced context; the child never sees the DB.
+                        if (++hostCalls > HostCallProtocol.MaxCalls) throw new JobExecutionException("host_call_limit");
+                        if (message.Id is not { } id || message.Op is null) throw new JobExecutionException("executor_protocol_invalid");
+                        string reply;
+                        try
+                        {
+                            if (context.InvokeHostAsync is null) throw new JobExecutionException("host_operation_unknown");
+                            reply = HostCallProtocol.Reply(id, "ok", await context.InvokeHostAsync(message.Op, message.Data ?? "null", io.Token));
+                        }
+                        catch (RunnerOperationException e) { reply = HostCallProtocol.Reply(id, "err", e.Code); }
+                        catch (OperationCanceledException) { reply = HostCallProtocol.Reply(id, "cancelled", ""); }
+                        catch (Exception) { reply = HostCallProtocol.Reply(id, "err", "host_operation_failed"); }
+                        await stdin.WaitAsync(io.Token);
+                        try { await process.StandardInput.WriteLineAsync(reply.AsMemory(), io.Token); await process.StandardInput.FlushAsync(io.Token); }
+                        finally { stdin.Release(); }
+                        continue;
+                    }
+                    ordinaryBytes += line.Length;
+                    if (++records > 205 || ordinaryBytes > 2 * 1024 * 1024) throw new JobExecutionException("executor_output_limit");
                     if (message.Kind == "log" && context.WriteLogAsync is not null)
                         await context.WriteLogAsync(message.Level ?? "Information", message.Data ?? "", io.Token);
                     else if (message.Kind == "result") context.ReportResult?.Invoke(message.Data ?? "null");
@@ -72,7 +109,9 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
             }
             var payload = JsonSerializer.Serialize(request);
             if (Encoding.UTF8.GetByteCount(payload) > 1048576) throw new JobExecutionException("executor_input_limit");
-            await process.StandardInput.WriteLineAsync(payload.AsMemory(), ct); await process.StandardInput.FlushAsync(ct);
+            await stdin.WaitAsync(ct);
+            try { await process.StandardInput.WriteLineAsync(payload.AsMemory(), ct); await process.StandardInput.FlushAsync(ct); }
+            finally { stdin.Release(); }
             var exit = process.WaitForExitAsync(ct);
             // A failed pipe/log sink must also terminate the child, rather than waiting for a hung process.
             var pending = new List<Task> { exit, output, errors };
@@ -116,11 +155,12 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
             var count = await reader.ReadAsync(buffer.AsMemory(), ct);
             if (count == 0) { if (line.Length > 0) yield return line.ToString(); yield break; }
             total += count;
-            if (total > 2 * 1024 * 1024) throw new JobExecutionException("executor_output_limit");
+            // Ordinary output is capped at 2 MiB by the reader; host-call traffic has its own call and payload limits.
+            if (total > 64L * 1024 * 1024) throw new JobExecutionException("executor_output_limit");
             for (int i = 0; i < count; i++)
             {
                 if (buffer[i] == '\n') { yield return line.ToString().TrimEnd('\r'); line.Clear(); }
-                else { line.Append(buffer[i]); if (line.Length > 262144) throw new JobExecutionException("executor_output_limit"); }
+                else { line.Append(buffer[i]); if (line.Length > 3 * 1024 * 1024) throw new JobExecutionException("executor_output_limit"); }
             }
         }
     }
@@ -142,6 +182,8 @@ public static class ChildExecution
         var request = JsonSerializer.Deserialize<ChildRequest>(input) ?? throw new InvalidOperationException("Missing child request");
         var inputPipe = Console.In;
         using var cancellation = new CancellationTokenSource();
+        var pendingCalls = new System.Collections.Concurrent.ConcurrentDictionary<long, TaskCompletionSource<string>>();
+        long nextCall = 0;
         // EOF also terminates a child whose parent crashed, without a DB heartbeat in every executor.
         var watchdog = new Thread(() =>
         {
@@ -152,6 +194,12 @@ public static class ChildExecution
                     var command = inputPipe.ReadLine();
                     if (command is null) Environment.Exit(137);
                     if (command == "cancel") cancellation.Cancel();
+                    else if (HostCallProtocol.TryParse(command, out var id, out var status, out var data) && pendingCalls.TryRemove(id, out var call))
+                    {
+                        if (status == "ok") call.TrySetResult(data);
+                        else if (status == "cancelled") call.TrySetCanceled();
+                        else call.TrySetException(new JobExecutionException(data));
+                    }
                 }
             }
             catch { Environment.Exit(137); }
@@ -180,6 +228,16 @@ public static class ChildExecution
                 if (Encoding.UTF8.GetByteCount(json) > 65536) throw new JobExecutionException("executor_result_limit");
                 using var parsed = JsonDocument.Parse(json);
                 Send(new("result", json)).GetAwaiter().GetResult();
+            },
+            InvokeHostAsync = async (operation, requestJson, ct) =>
+            {
+                if (Encoding.UTF8.GetByteCount(requestJson) > HostOperationRegistry.MaxPayloadBytes) throw new JobExecutionException("host_payload_limit");
+                var id = Interlocked.Increment(ref nextCall);
+                var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+                pendingCalls[id] = reply;
+                using var registration = ct.Register(() => { pendingCalls.TryRemove(id, out _); reply.TrySetCanceled(ct); });
+                await Send(new("host", requestJson, null, id, operation));
+                return await reply.Task;
             }
         };
         var services = new ServiceCollection().AddLogging(x => { x.ClearProviders(); x.AddProvider(new ChildLogProvider(context)); });
@@ -210,7 +268,7 @@ public static class ChildExecution
         }
         catch (Exception e)
         {
-            await Send(new("error", e is JobExecutionException business ? business.Code : "handler_failed")); return 1;
+            await Send(new("error", e is RunnerOperationException business ? business.Code : "handler_failed")); return 1;
         }
     }
 }

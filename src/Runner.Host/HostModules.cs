@@ -12,7 +12,7 @@ namespace Runner.Host;
 /// </summary>
 public static class HostModules
 {
-    public static IRunnerModule[] Available => [new OperationsModule(), new ScriptingModule(), new FlowsModule(), new IntegrationModule()];
+    public static IRunnerModule[] Available => [new OperationsModule(), new ScriptingModule(), new FlowsModule(), new IntegrationModule(), new Runner.DbQueue.DbQueueModule()];
 
     /// <summary>Process-mode children start before configuration and the web host; they only need module runners.</summary>
     public static void RegisterChildRunners() => ScriptingModule.RegisterChildRunner();

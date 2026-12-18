@@ -2,7 +2,7 @@
 // The visual designer edits the same definition object the JSON view shows; the server validates either way.
 (() => {
   mountModule('flows', '⟴ Flows', `<section id="flows" class="panel">
-<div class="section-title"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, conditions, database commands and mail · each run is a durable, checkpointed job</p></div><button id="flows-refresh" class="secondary" type="button">Refresh</button></div>
+<div class="section-title"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, conditions, database commands, mail and DbQueue messages · each run is a durable, checkpointed job</p></div><button id="flows-refresh" class="secondary" type="button">Refresh</button></div>
 <p>Connections this server can use: <span id="flow-connections">Loading…</span></p>
 <div class="fd-toolbar"><label>Start from a template<select id="flow-template"></select></label>
 <div class="fd-modes" role="tablist" aria-label="Editor"><button id="flow-mode-designer" class="secondary active" type="button" role="tab" aria-selected="true">Designer</button><button id="flow-mode-json" class="secondary" type="button" role="tab" aria-selected="false">JSON</button></div></div>
@@ -16,7 +16,7 @@
 <div class="function-run"><h3>Run or schedule a version</h3><label>Selected flow<input id="selected-flow" readonly placeholder="Register or select a version"></label><label>Input · JSON object<textarea id="flow-input" rows="4" spellcheck="false">{}</textarea></label><label>Max attempts<input id="flow-attempts" type="number" min="1" max="100" value="3"></label><button id="flow-run" type="button" disabled>Run now →</button><h3>Schedule</h3><div class="form-row"><label>Cron · five fields<input id="flow-cron" maxlength="120" placeholder="0 6 * * *"></label><label>Time zone<input id="flow-timezone" maxlength="120" value="UTC"></label></div><label>Interval · seconds, used when cron is empty<input id="flow-interval" type="number" min="10" max="31536000" value="3600"></label><button id="flow-schedule" type="button" disabled>Add schedule</button><p>Versions are immutable and pinned when a run is queued. Completed HTTP, database and mail steps are checkpointed, so a retried run skips them; external side effects are still at least once.</p></div></div>
 <div class="table-wrap"><table><thead><tr><th>FLOW</th><th>VERSION</th><th>STATE / DEFINITION HASH</th><th>ACTIONS</th></tr></thead><tbody id="flow-rows"></tbody></table></div><div class="pager"><button id="flows-prev" class="secondary" type="button">← Previous</button><span id="flows-page"></span><button id="flows-next" class="secondary" type="button">Next →</button></div></section>`);
 
-  let flowPage = 0, selectedFlow = null, connections = [], mode = 'designer';
+  let flowPage = 0, selectedFlow = null, connections = [], queues = [], mode = 'designer';
   const templates = {
     'orders-sync': {
       title: 'List → foreach → detail → DB → mail',
@@ -52,8 +52,15 @@
     foreach: {icon: '↻', label: 'For each', hint: 'Repeat steps for every item of a list', create: () => ({items: '', concurrency: 1, actions: []})},
     condition: {icon: '◇', label: 'Condition', hint: 'Branch on a comparison', create: () => ({if: {left: '', op: 'equals', right: ''}, actions: [], else: []})},
     compose: {icon: '{ }', label: 'Compose', hint: 'Build a value for later steps', create: () => ({value: ''})},
-    fail: {icon: '■', label: 'Stop with error', hint: 'Fail the run with a code', create: () => ({code: 'stopped'})}
+    fail: {icon: '■', label: 'Stop with error', hint: 'Fail the run with a code', create: () => ({code: 'stopped'})},
+    dbqueue: {icon: '⇶', label: 'DbQueue', hint: 'Send to, receive from or dead-letter a Runner queue', create: () => queueFields('send', queues[0]?.name ?? '')}
   };
+  // Each operation keeps only its own fields, so switching operation never leaves stale settings in the definition.
+  function queueFields(operation, queue) {
+    if (operation === 'receive') return {operation, queue, maxMessages: 10, maxWaitSeconds: 0};
+    if (operation === 'deadletter') return {operation, queue, lockToken: '{{item.lockToken}}', reason: ''};
+    return {operation: 'send', queue, body: ''};
+  }
   const connectionKind = {http: 'http', database: 'database', mail: 'smtp'};
   const ops = ['equals', 'notEquals', 'greaterThan', 'lessThan', 'contains', 'exists', 'notExists'];
   const maxDepth = 4, maxActions = 200, namePattern = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
@@ -103,6 +110,7 @@
       case 'condition': return `${a.if?.left || '?'} ${a.if?.op || ''} ${['exists', 'notExists'].includes(a.if?.op) ? '' : show(a.if?.right)}`;
       case 'compose': return show(a.value).slice(0, 60) || 'empty value';
       case 'fail': return 'code ' + (a.code || '?');
+      case 'dbqueue': return `${a.operation || 'send'} · ${a.queue || '?'}${a.operation === 'receive' ? ` · up to ${a.maxMessages ?? 1}` : ''}`;
       default: return '';
     }
   }
@@ -161,6 +169,8 @@
     const where = find(a); if (!where) return [];
     const refs = ['input', 'run.id'];
     if (where.ancestors.some(x => x.type === 'foreach')) refs.push('item', 'index');
+    // Looping over received messages offers the message fields, including the lock token a dead-letter step needs.
+    if (where.ancestors.some(x => x.type === 'foreach' && /\.messages\s*}}/.test(x.items || ''))) refs.push('item.body', 'item.messageId', 'item.lockToken', 'item.properties', 'item.deliveryCount');
     // Only earlier siblings of the step and of each enclosing step are in scope. Steps nested in an earlier loop live
     // in per-item scopes, and steps in a condition branch may not have run, so they are not offered.
     const levels = [];
@@ -171,6 +181,8 @@
         if (x.type === 'http') level.push(`actions.${n}.body`, `actions.${n}.status`);
         else if (x.type === 'foreach') level.push(`actions.${n}.count`);
         else if (x.type === 'database' || x.type === 'compose') level.push(`actions.${n}`);
+        else if (x.type === 'dbqueue' && x.operation === 'receive') level.push(`actions.${n}.messages`, `actions.${n}.sessionId`);
+        else if (x.type === 'dbqueue' && x.operation !== 'deadletter') level.push(`actions.${n}.messageId`);
       }
       levels.unshift(level);
     }
@@ -222,6 +234,7 @@
       }
       case 'compose': html += area('Value · JSON or text', 'value', show(a.value), 'smart', 6); break;
       case 'fail': html += field('Error code', 'code', a.code || '', 'text', 'pattern="[A-Za-z][A-Za-z0-9_]{0,63}"'); break;
+      case 'dbqueue': html += queueProps(a); break;
     }
     const refs = references(a);
     html += `<div class="fd-refs"><span>Insert a value into the focused field</span><div>${refs.map(r => `<button type="button" class="fd-ref" data-ref="${esc(r)}">${esc(r)}</button>`).join('')}</div></div>`;
@@ -230,11 +243,33 @@
     lastField = null;
   }
 
+  function queueSelect(a) {
+    const names = queues.filter(q => a.operation === 'send' || q.kind !== 'topic').map(q => q.name);
+    if (a.queue && !names.includes(a.queue)) names.unshift(a.queue);
+    if (!names.length) return `<p class="fd-warn">No DbQueue is listed. An Admin creates queues on the Queues screen; the name is fixed in the flow.</p>${field('Queue name', 'queue', a.queue || '', 'text', 'maxlength="120" pattern="[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}"')}`;
+    return select('Queue', 'queue', a.queue || '', names.map(n => ({value: n, text: n + (queues.some(q => q.name === n) ? '' : ' · not found on this server')})));
+  }
+  function queueProps(a) {
+    let html = select('Operation', 'operation', a.operation || 'send', [{value: 'send', text: 'Send · published when the run succeeds'},
+      {value: 'receive', text: 'Receive · completed when the run succeeds'}, {value: 'deadletter', text: 'Dead-letter a received message'}]) + queueSelect(a);
+    if (a.operation === 'receive')
+      return html + `<div class="form-row">${field('Messages · 1–100', 'maxMessages', a.maxMessages ?? 1, 'number', 'type="number" min="1" max="100"')}${field('Wait · 0–20 s', 'maxWaitSeconds', a.maxWaitSeconds ?? 0, 'number', 'type="number" min="0" max="20"')}</div>`
+        + field('Session · empty takes the next free session', 'sessionId', a.sessionId || '')
+        + '<p>Loop over <code>{{actions.' + esc(a.name) + '.messages}}</code> with <strong>For each</strong>. Messages not dead-lettered are completed when the run succeeds; a failed run returns them to the queue.</p>';
+    if (a.operation === 'deadletter')
+      return html + field('Lock token', 'lockToken', a.lockToken || '', 'text', 'placeholder="{{item.lockToken}}"') + field('Reason · up to 256 characters', 'reason', a.reason || '', 'text', 'maxlength="256"');
+    return html + area('Body · JSON or text', 'body', show(a.body), 'smart', 5)
+      + `<div class="form-row">${field('Message ID · for duplicate detection', 'messageId', a.messageId || '')}${field('Session', 'sessionId', a.sessionId || '')}</div>`
+      + field('Correlation ID', 'correlationId', a.correlationId || '') + keyValues('Properties', 'properties', a.properties)
+      + field('Delay · seconds', 'delaySeconds', a.delaySeconds ?? '', 'number', 'type="number" min="0" max="2678400"');
+  }
+
   function setProp(a, path, value) {
     const keys = path.split('.'); let target = a;
     for (const k of keys.slice(0, -1)) target = target[k] ??= {};
     const last = keys.at(-1);
-    if (value === undefined || value === '' && ['cc', 'body', 'html'].includes(last)) delete target[last]; else target[last] = value;
+    const optional = ['cc', 'body', 'html', 'messageId', 'correlationId', 'sessionId', 'reason'];
+    if (value === undefined || value === '' && optional.includes(last) && !(a.type === 'dbqueue' && last === 'body')) delete target[last]; else target[last] = value;
   }
   function readField(el) {
     switch (el.dataset.kind) {
@@ -269,7 +304,12 @@
   });
   // Selects and checkboxes can change which fields apply (method → body, op → right), so they re-render the panel.
   $('fd-props').addEventListener('change', e => {
-    if (e.target.matches('select,[type=checkbox]') && selected && canEdit()) { setProp(selected, e.target.dataset.prop, readField(e.target)); changed(); renderProps(); }
+    if (!e.target.matches('select,[type=checkbox]') || !selected || !canEdit()) return;
+    if (selected.type === 'dbqueue' && e.target.dataset.prop === 'operation') {
+      for (const key of Object.keys(selected)) if (!['name', 'type'].includes(key)) delete selected[key];
+      Object.assign(selected, queueFields(e.target.value, $('fd-props').querySelector('[data-prop="queue"]')?.value ?? ''));
+    } else setProp(selected, e.target.dataset.prop, readField(e.target));
+    changed(); renderProps();
   });
   $('fd-props').addEventListener('click', e => {
     if (!selected || !canEdit()) return;
@@ -406,8 +446,9 @@
   const selectedVersion = () => { if (!selectedFlow) throw Error('Select a flow version first.'); return selectedFlow; };
 
   async function refreshFlows() {
-    const [flows, available] = await Promise.all([api(`/flows?page=${flowPage}`), api('/flows/connections')]);
-    connections = available;
+    // The queue list is optional: it is empty when the dbqueue module is disabled.
+    const [flows, available, queueList] = await Promise.all([api(`/flows?page=${flowPage}`), api('/flows/connections'), api('/queues').catch(() => [])]);
+    connections = available; queues = Array.isArray(queueList) ? queueList : [];
     $('flow-connections').innerHTML = connections.length
       ? connections.map(c => `<span class="tag">${esc(c.kind)} · ${esc(c.name)}${c.ready ? '' : ' · incomplete settings'}</span>`).join(' ')
       : 'No connections configured. Add Flows:Http, Flows:Smtp or Operations:Connections entries in configuration.';

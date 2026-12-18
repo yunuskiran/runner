@@ -48,6 +48,7 @@ POST /api/jobs
 | `condition` | `if: {left, op, right}`, `actions`, `else` | — |
 | `foreach` | `items` (expression yielding an array, at most 10,000 items), `concurrency` 1–20, `actions` | `count` |
 | `fail` | `code` | the job fails with `flow_fail_<code>` |
+| `dbqueue` | `operation` (`send`/`receive`/`deadletter`) and a literal `queue`; see [DbQueue](#dbqueue) | `send`: `messageId`; `receive`: `messages`, `sessionId`; `deadletter`: `deadLettered` |
 
 Templates use `{{ path }}` over these roots:
 
@@ -64,6 +65,27 @@ Limits per flow:
 - Nesting depth at most 4.
 - Definition size at most 256 KiB.
 - Action names must be unique across the whole flow.
+
+## DbQueue
+
+The `dbqueue` action uses Runner's own queue (the optional `dbqueue` module, see [dbqueue.md](dbqueue.md)). The designer's **DbQueue** card switches its fields with the operation and lists queues from `GET /api/queues`. If the module is disabled, the flow is rejected with `DbQueue module is not enabled`.
+
+- `send`: `body` (template; a non-string value is sent as JSON), optional `messageId`, `correlationId`, `sessionId`, `properties` (string values) and `delaySeconds` (0–2678400). It is an outbox send: the message is published only when the flow job succeeds.
+- `receive`: optional `maxMessages` (1–100, default 1), `maxWaitSeconds` (0–20) and `sessionId`. On a session queue an empty `sessionId` takes the next free session. Loop over `{{actions.<name>.messages}}` with `foreach`. Each message has `messageId`, `lockToken`, `sequenceNumber`, `body`, `correlationId`, `sessionId`, `properties` and `deliveryCount`. Received messages are completed when the run succeeds; keep the run shorter than the queue's lock (60 s by default), since flows do not renew it.
+- `deadletter`: `lockToken` (for example `{{item.lockToken}}`) and an optional `reason` (at most 256 characters).
+
+Settlement follows the run. When every step succeeds, received messages that were not dead-lettered are completed in the same transaction that completes the job. If the run fails, they return to the queue and are delivered again with a higher `deliveryCount`. Receive steps are not checkpointed: a retried run receives again, possibly different messages. For that reason, once a `receive` has run, the steps after it (including those in its `foreach`) are neither replayed from nor recorded as checkpoints. Processing is at least once, so deduplicate external side effects with `messageId`.
+
+```json
+{"actions":[
+  {"name":"r","type":"dbqueue","operation":"receive","queue":"orders","maxMessages":20},
+  {"name":"each","type":"foreach","items":"{{actions.r.messages}}","actions":[
+    {"name":"post","type":"http","connection":"shop","method":"POST","path":"/orders","body":"{{item.body}}","failOnStatus":false},
+    {"name":"bad","type":"condition","if":{"left":"{{actions.post.status}}","op":"equals","right":422},
+     "actions":[{"name":"dl","type":"dbqueue","operation":"deadletter","queue":"orders","lockToken":"{{item.lockToken}}","reason":"rejected by shop"}]}
+  ]}
+]}
+```
 
 ## Connections and safety
 

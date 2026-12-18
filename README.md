@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -414,11 +414,15 @@ This applies the version 2 functions, version 3 attempt/log/alert tables and ver
 
 ## Core and modules
 
-Runner is a small core (jobs, leases, schedules, workflows, nodes, packages, security) plus optional modules: ready-to-run operations, C# scripting, flows and data integration. Each module ships its own tables, endpoints, validation and dashboard screen, and can be turned off with `Modules__<name>__Enabled=false`. See [docs/modules.md](docs/modules.md).
+Runner is a small core (jobs, leases, schedules, workflows, nodes, packages, security) plus optional modules: ready-to-run operations, C# scripting, flows, data integration and DbQueue. Each module ships its own tables, endpoints, validation and dashboard screen, and can be turned off with `Modules__<name>__Enabled=false`. See [docs/modules.md](docs/modules.md).
 
 ## Automation flows
 
 Chain HTTP calls, loops, conditions, database commands and mail into durable, checkpointed jobs, defined and scheduled from the dashboard **Flows** screen. See [docs/flows.md](docs/flows.md).
+
+## DbQueue
+
+A Service Bus–style queue stored in the Runner database, for messaging between plugins and flows inside Runner: queues (peek-lock receive) and topics (each subscription runs every message as a job), sessions for FIFO per key, duplicate detection, delays, time to live and dead letters. Sends are a transactional outbox: they are published only when the sending job succeeds. Plugins use the `Runner.DbQueue.Abstractions` package, flows the **DbQueue** action, and operators the **Queues** screen. See [docs/dbqueue.md](docs/dbqueue.md).
 
 ## Scheduled data integration
 
@@ -626,7 +630,7 @@ For initial schema setup, run `dotnet Runner.Host.dll --schema` in the publish d
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records schema versions 2 through 7 plus module versions (8: flows, 9: integration, 10: scripting function registry), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
+The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records schema versions 2 through 7 plus module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
 
 Before production, validate database backup and restore procedures, resource limits and load behavior, TLS, network policy, secret rotation, the telemetry collector, alert thresholds for queue age/dead-letter/lease loss, schema rollout, graceful draining, and plugin contract compatibility. Share cookie keys across replicas and manage encryption at rest through the platform or KMS. Rotating an API key does not revoke existing eight-hour cookies; rotate Security__SessionVersion consistently across replicas to reject old sessions on their next request. Built-in identity supports named Viewer/Operator/Admin keys, OIDC role mapping and durable audit intents/outcomes; configure organizational identity and protected audit export as described in [cluster operations](docs/platform.md). Restrict access before exposing the service to the public internet.
 
@@ -663,4 +667,4 @@ Store tests cover concurrent claims, lease takeover and fencing, rejection of ex
 
 Package validation also exercises immutable uploads, entry contracts, archive integrity, activation revisions, pause/resume, version-pinned jobs/schedules, rollback/history, and repeatable version 4 upgrades. Run `scripts/package_smoke.py` with `SMOKE_POSTGRES` for PostgreSQL job storage or `SMOKE_MSSQL` for SQL Server job storage. Optional `scripts/package_browser.cjs` uses Playwright/Chromium to select files and a folder outside the application tree, install and run two versions live, disable/roll back, and capture package manager screenshots. Use a disposable development instance and `RUNNER_SCREENSHOT_URL` / `RUNNER_KEY_FILE` as with the other capture tools.
 
-For multi-host validation, pack/verify the SDK first, then run `scripts/cluster_smoke.py` with a dedicated shared test database selected by `SMOKE_POSTGRES` or `SMOKE_MSSQL`. It launches two independent hosts, verifies sequential non-overlap and parallel overlap on both nodes, rejects unsafe live mode changes, kills one owner, and verifies lease takeover. This is a process-level integration test, not a multi-machine partition/chaos benchmark.
+For multi-host validation, pack/verify the SDK first, then run `scripts/cluster_smoke.py` with a dedicated shared test database selected by `SMOKE_POSTGRES` or `SMOKE_MSSQL`. It launches two independent hosts, verifies sequential non-overlap and parallel overlap on both nodes, rejects unsafe live mode changes, kills one owner, and verifies lease takeover. It then checks DbQueue across both processes (exactly one delivery job per topic message and subscription, and a consumer killed mid-receive whose message is redelivered once). This is a process-level integration test, not a multi-machine partition/chaos benchmark.

@@ -26,4 +26,9 @@ public sealed record JobContext(Guid JobId, string Payload, int Attempt)
     /// The first committed value for a key wins. Throws <see cref="OperationCanceledException"/> after lease loss.
     /// </summary>
     public Func<string, string, CancellationToken, Task>? SaveCheckpointAsync { get; init; }
+    /// <summary>
+    /// Optional: invokes a named host operation (for example <c>dbqueue.send</c>) with a JSON request and returns its JSON
+    /// response. The host fences every call with this attempt's lease. Null when the host offers no operations.
+    /// </summary>
+    public Func<string, string, CancellationToken, Task<string>>? InvokeHostAsync { get; init; }
 }
