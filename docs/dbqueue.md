@@ -91,13 +91,15 @@ Each copy becomes a job with the subscription's `MaxAttempts` (default 5). Delet
 |---|---|
 | `GET /api/queues`, `GET /api/queues/{name}/stats`, `GET /api/queues/{name}/subscriptions`, `GET /api/queues/{name}/deadletters` | Viewer (dead-letter body previews, 512 characters, for Operator and Admin only) |
 | `POST /api/queues`, `PUT /api/queues/{name}`, `DELETE /api/queues/{name}`, `POST/DELETE /api/queues/{name}/subscriptions[/{subscription}]` | Admin |
-| `POST /api/queue-ops/{name}/messages` (test send, published at once), `POST /api/queue-ops/{name}/deadletters/{id}/requeue`, `DELETE /api/queue-ops/{name}/deadletters/{id}` | Operator |
+| `POST /api/queue-ops/{name}/messages` (test send, published at once), `POST /api/queue-ops/{name}/deadletters/{id}/requeue`, `DELETE /api/queue-ops/{name}/deadletters/{id}`, `POST /api/queue-ops/{name}/deadletters/requeue-all`, `DELETE /api/queue-ops/{name}/deadletters` | Operator |
 
 `PUT /api/queues/{name}` is a partial update: it changes only the fields in the body (`enabled`, `lockSeconds`, `maxDeliveryCount`, `defaultTtlSeconds`, `duplicateWindowSeconds`) and keeps the others. `defaultTtlSeconds: 0` removes the default time to live. The dashboard's **Settings** editor sends only the fields you changed.
 
 `DELETE /api/queues/{name}` removes the queue or topic with all its messages (ready, scheduled, locked and dead-lettered), subscriptions with their undelivered copies, session rows and duplicate records, in one transaction. It cannot be undone. Delivery jobs that a topic already created keep running. A job that later sends to, or settles a message of, the deleted queue fails with `dbqueue_unknown_queue` or `dbqueue_lock_lost`. The dashboard asks for confirmation first.
 
 Audit intent is persisted before every write, as for the rest of the API. Audit details name the queue, message ID and sizes, never the body. Requeue resets the delivery count; for a topic delivery job it retries the job through the same admission check as `/api/jobs/{id}/retry`.
+
+**Requeue all** and **Delete all** handle at most 1000 dead letters per call, oldest first, and return `{processed, remaining}`; call again until `remaining` is 0. Requeue all returns messages first, then retries dead-lettered delivery jobs one at a time and stops early when the job queue is full or a session has a delivery in flight. Delete all removes dead-lettered messages only; delivery jobs leave through job retention. The audit entry records the queue, the action and the count.
 
 ## Limits and defaults
 

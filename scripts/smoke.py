@@ -86,6 +86,9 @@ with tempfile.TemporaryDirectory() as tmp:
             assert request('/api/queues','POST',{'name':queue,'kind':'queue'})[0]==201
             assert request(f'/api/queue-ops/{queue}/messages','POST',{'body':'x'},auth=False,headers=viewer)[0]==403
             assert request(f'/api/queue-ops/{queue}/deadletters/{uuid.uuid4()}/requeue','POST',auth=False,headers=viewer)[0]==403
+            assert request(f'/api/queue-ops/{queue}/deadletters/requeue-all','POST',auth=False,headers=viewer)[0]==403
+            assert request(f'/api/queue-ops/{queue}/deadletters','DELETE',auth=False,headers=viewer)[0]==403
+            assert request(f'/api/queue-ops/{queue}/deadletters/requeue-all','POST',auth=False,headers=operator)[1]=={'processed':0,'remaining':0}
             assert request(f'/api/queues/{queue}/deadletters',auth=False,headers=viewer)[0]==200
             code, sent=request(f'/api/queue-ops/{queue}/messages','POST',{'body':'{"n":1}','messageId':'smoke-1'},auth=False,headers=operator)
             assert code==200 and sent=={'messageId':'smoke-1','published':True}, sent

@@ -165,4 +165,58 @@ public sealed partial class StoreTests
         Assert.Empty(await check.Set<DbQueueSessionRow>().ToListAsync());
         Assert.Empty(await check.Set<DbQueueDuplicate>().ToListAsync());
     }
+
+    private async Task AddDeadLetters(string queue, int count)
+    {
+        await using var db = factory.CreateDbContext();
+        db.AddRange(Enumerable.Range(0, count).Select(i => new DbQueueMessage { QueueName = queue, MessageId = $"{queue}-{i}", Body = "x",
+            State = DbQueueStates.DeadLetter, DeliveryCount = 10, DeadLetterReason = "max_delivery_exceeded" }));
+        await db.SaveChangesAsync();
+    }
+
+    [Fact] public async Task Requeue_all_moves_message_dead_letters_back_in_batches()
+    {
+        var admin = Admin();
+        await admin.CreateQueueAsync(NewQueue("work"));
+        await AddDeadLetters("work", DbQueueAdmin.BulkBatch + 1);
+        var first = await admin.RequeueAllAsync("work");
+        Assert.Equal((200, new BulkResult(DbQueueAdmin.BulkBatch, 1)), (first.Status, (BulkResult)first.Body!));
+        Assert.Equal(new BulkResult(1, 0), (BulkResult)(await admin.RequeueAllAsync("work")).Body!);
+        await using (var db = factory.CreateDbContext())
+            Assert.True(await db.Set<DbQueueMessage>().AllAsync(x => x.State == DbQueueStates.Ready && x.DeliveryCount == 0 && x.DeadLetterReason == null));
+        Assert.Equal(404, (await admin.RequeueAllAsync("missing")).Status);
+
+        // On a topic, dead-lettered delivery jobs are retried through the admission check.
+        await admin.CreateQueueAsync(NewQueue("events", DbQueueKinds.Topic));
+        await admin.CreateSubscriptionAsync("events", new SubscriptionInput("audit", "job", "sample.echo", null, null, null, null));
+        var subscription = (await admin.SubscriptionsAsync("events"))![0];
+        var failed = new Job { Type = "sample.echo", Payload = "{}", State = JobState.DeadLetter, Attempts = 3, MaxAttempts = 3, ErrorCode = "boom",
+            IdempotencyKey = $"dbqueue:{subscription.Id:N}:{Guid.NewGuid():N}", CreatedUtc = now, AvailableUtc = now, FinishedUtc = now };
+        await using (var db = factory.CreateDbContext()) { db.Jobs.Add(failed); await db.SaveChangesAsync(); }
+        Assert.Equal(new BulkResult(1, 0), (BulkResult)(await admin.RequeueAllAsync("events")).Body!);
+        await using (var db = factory.CreateDbContext()) Assert.Equal(JobState.Pending, (await db.Jobs.SingleAsync(x => x.Id == failed.Id)).State);
+    }
+
+    [Fact] public async Task Purge_dead_letters_leaves_other_queues_untouched()
+    {
+        var admin = Admin();
+        await admin.CreateQueueAsync(NewQueue("work")); await admin.CreateQueueAsync(NewQueue("other"));
+        await AddDeadLetters("work", 3); await AddDeadLetters("other", 2);
+        await using (var db = factory.CreateDbContext())
+        { db.Add(new DbQueueMessage { QueueName = "work", MessageId = "live", Body = "x", State = DbQueueStates.Ready }); await db.SaveChangesAsync(); }
+        var purge = await admin.PurgeDeadLettersAsync("work");
+        Assert.Equal((200, new BulkResult(3, 0)), (purge.Status, (BulkResult)purge.Body!));
+        await using (var db = factory.CreateDbContext())
+        {
+            Assert.Equal(2, await db.Set<DbQueueMessage>().CountAsync(x => x.QueueName == "other" && x.State == DbQueueStates.DeadLetter));
+            Assert.Equal("live", (await db.Set<DbQueueMessage>().SingleAsync(x => x.QueueName == "work")).MessageId);
+        }
+        Assert.Equal(404, (await admin.PurgeDeadLettersAsync("missing")).Status);
+    }
+
+    [Fact] public void Bulk_dead_letter_routes_require_operator()
+    {
+        Assert.Contains("/queue-ops/{name}/deadletters/requeue-all", DbQueueEndpoints.OperatorRoutes);
+        Assert.Contains("/queue-ops/{name}/deadletters", DbQueueEndpoints.OperatorRoutes);
+    }
 }

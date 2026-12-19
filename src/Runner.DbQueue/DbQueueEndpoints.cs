@@ -18,6 +18,8 @@ public sealed record SubscriptionInput(string? Name, string? TargetKind, string?
 public sealed record TestSendInput(string? Body, string? MessageId, string? CorrelationId, string? SessionId, Dictionary<string, string>? Properties, int? DelaySeconds);
 
 public sealed record QueueCounts(int Ready, int Locked, int Scheduled, int DeadLetter, int Staged);
+/// <summary>A bulk dead-letter call's outcome: rows handled now and dead letters still left.</summary>
+public sealed record BulkResult(int Processed, int Remaining);
 public sealed record QueueView(string Name, string Kind, bool RequiresSession, bool Enabled, int LockSeconds, int MaxDeliveryCount, int? DefaultTtlSeconds,
     int DuplicateWindowSeconds, QueueCounts Counts, int Subscriptions);
 public sealed record SubscriptionView(Guid Id, string Name, string TargetKind, string? JobType, string? PackageId, string? FlowName, int? FlowVersion, bool Enabled, int MaxAttempts);
@@ -206,13 +208,7 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
     {
         await using var db = await factory.CreateDbContextAsync(ct);
         var now = UtcNow;
-        var n = await db.Set<DbQueueMessage>().Where(x => x.Id == id && x.QueueName == name && x.State == DbQueueStates.DeadLetter)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, DbQueueStates.Ready).SetProperty(x => x.DeliveryCount, 0)
-                .SetProperty(x => x.DeadLetterReason, (string?)null).SetProperty(x => x.VisibleUtc, now)
-                .SetProperty(x => x.ExpiresUtc, x => x.ExpiresUtc <= now ? null : x.ExpiresUtc)
-                .SetProperty(x => x.LockToken, (Guid?)null).SetProperty(x => x.LockedUntilUtc, (DateTime?)null)
-                .SetProperty(x => x.LockOwnerJobId, (Guid?)null).SetProperty(x => x.LockOwnerLeaseToken, (Guid?)null)
-                .SetProperty(x => x.SettledByLeaseToken, (Guid?)null).SetProperty(x => x.SettleAction, (string?)null).SetProperty(x => x.SettleReason, (string?)null), ct);
+        var n = await RequeueMessagesAsync(db.Set<DbQueueMessage>().Where(x => x.Id == id && x.QueueName == name && x.State == DbQueueStates.DeadLetter), now, ct);
         if (n == 1) { store.Pulse(); return new(204, null, new { queue = name, message = id, action = "requeue" }); }
         var keys = await db.Set<DbQueueSubscription>().AsNoTracking().Where(x => x.QueueName == name).Select(x => x.Id).ToListAsync(ct);
         if (keys.Count == 0) return AdminOutcome.Error(404, "No dead-lettered message or delivery job with this ID");
@@ -244,6 +240,66 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
             : AdminOutcome.Error(404, "No dead-lettered message with this ID");
     }
 
+    public const int BulkBatch = 1000;
+    private static Task<int> RequeueMessagesAsync(IQueryable<DbQueueMessage> messages, DateTime now, CancellationToken ct) =>
+        messages.ExecuteUpdateAsync(s => s.SetProperty(x => x.State, DbQueueStates.Ready).SetProperty(x => x.DeliveryCount, 0)
+            .SetProperty(x => x.DeadLetterReason, (string?)null).SetProperty(x => x.VisibleUtc, now)
+            .SetProperty(x => x.ExpiresUtc, x => x.ExpiresUtc <= now ? null : x.ExpiresUtc)
+            .SetProperty(x => x.LockToken, (Guid?)null).SetProperty(x => x.LockedUntilUtc, (DateTime?)null)
+            .SetProperty(x => x.LockOwnerJobId, (Guid?)null).SetProperty(x => x.LockOwnerLeaseToken, (Guid?)null)
+            .SetProperty(x => x.SettledByLeaseToken, (Guid?)null).SetProperty(x => x.SettleAction, (string?)null).SetProperty(x => x.SettleReason, (string?)null), ct);
+
+    private static IQueryable<DbQueueMessage> DeadMessages(RunnerDb db, string name) =>
+        db.Set<DbQueueMessage>().Where(x => x.QueueName == name && x.State == DbQueueStates.DeadLetter);
+
+    private static async Task<int> DeadLetterJobCountAsync(RunnerDb db, string name, CancellationToken ct)
+    {
+        var keys = await db.Set<DbQueueSubscription>().AsNoTracking().Where(x => x.QueueName == name).Select(x => x.Id).ToListAsync(ct);
+        return keys.Count == 0 ? 0 : await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).CountAsync(x => x.State == JobState.DeadLetter, ct);
+    }
+
+    /// <summary>
+    /// Requeues at most <see cref="BulkBatch"/> dead letters per call, oldest first: messages in one set-based update, then
+    /// dead-lettered topic delivery jobs one by one (each takes admission and session locks) until the batch or job capacity is used.
+    /// </summary>
+    public async Task<AdminOutcome> RequeueAllAsync(string name, CancellationToken ct = default)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        if (!await db.Set<DbQueueEntity>().AnyAsync(x => x.Name == name, ct)) return AdminOutcome.Error(404, "Unknown queue or topic");
+        var now = UtcNow;
+        var ids = await DeadMessages(db, name).OrderBy(x => x.SequenceNumber).Select(x => x.Id).Take(BulkBatch).ToListAsync(ct);
+        var processed = ids.Count == 0 ? 0 : await RequeueMessagesAsync(DeadMessages(db, name).Where(x => ids.Contains(x.Id)), now, ct);
+        if (processed > 0) store.Pulse();
+        if (processed < BulkBatch)
+        {
+            var keys = await db.Set<DbQueueSubscription>().AsNoTracking().Where(x => x.QueueName == name).Select(x => x.Id).ToListAsync(ct);
+            if (keys.Count > 0)
+            {
+                var jobs = await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).AsNoTracking().Where(x => x.State == JobState.DeadLetter).OrderBy(x => x.FinishedUtc)
+                    .Select(x => x.Id).Take(BulkBatch - processed).ToListAsync(ct);
+                foreach (var job in jobs)
+                {
+                    var outcome = await RequeueAsync(name, job, ct);
+                    if (outcome.Status == 204) processed++;
+                    else if (outcome.Status == 409) break; // job queue full or session busy: the rest stays for a later call
+                }
+            }
+        }
+        var remaining = await DeadMessages(db, name).CountAsync(ct) + await DeadLetterJobCountAsync(db, name, ct);
+        return new(200, new BulkResult(processed, remaining), new { queue = name, action = "requeue-all", processed });
+    }
+
+    /// <summary>Deletes at most <see cref="BulkBatch"/> dead-lettered messages per call; delivery jobs leave through job retention.</summary>
+    public async Task<AdminOutcome> PurgeDeadLettersAsync(string name, CancellationToken ct = default)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        if (!await db.Set<DbQueueEntity>().AnyAsync(x => x.Name == name, ct)) return AdminOutcome.Error(404, "Unknown queue or topic");
+        var ids = await DeadMessages(db, name).OrderBy(x => x.SequenceNumber).Select(x => x.Id).Take(BulkBatch).ToListAsync(ct);
+        var processed = ids.Count == 0 ? 0 : await DeadMessages(db, name).Where(x => ids.Contains(x.Id)).ExecuteDeleteAsync(ct);
+        var remaining = await DeadMessages(db, name).CountAsync(ct);
+        return new(200, new BulkResult(processed, remaining), new { queue = name, action = "purge-deadletters", processed });
+    }
+
     /// <summary>Operator test send: published immediately (no job, so no outbox), subject to the queue's duplicate window.</summary>
     public async Task<AdminOutcome> TestSendAsync(string name, TestSendInput input, CancellationToken ct = default)
     {
@@ -261,7 +317,8 @@ public static class DbQueueEndpoints
 {
     /// <summary>Operator actions; they live outside the Admin-only <c>/api/queues</c> prefix on purpose.</summary>
     public static readonly IReadOnlyList<string> OperatorRoutes =
-        ["/queue-ops/{name}/messages", "/queue-ops/{name}/deadletters/{id:guid}/requeue", "/queue-ops/{name}/deadletters/{id:guid}"];
+        ["/queue-ops/{name}/messages", "/queue-ops/{name}/deadletters/{id:guid}/requeue", "/queue-ops/{name}/deadletters/{id:guid}",
+         "/queue-ops/{name}/deadletters/requeue-all", "/queue-ops/{name}/deadletters"];
 
     private static IResult Send(AdminOutcome outcome, HttpContext http)
     {
@@ -292,5 +349,7 @@ public static class DbQueueEndpoints
             Send(input.Body is null ? AdminOutcome.Error(400, "body is required") : await admin.TestSendAsync(name, input, ct), http));
         api.MapPost(OperatorRoutes[1], async (string name, Guid id, DbQueueAdmin admin, HttpContext http, CancellationToken ct) => Send(await admin.RequeueAsync(name, id, ct), http));
         api.MapDelete(OperatorRoutes[2], async (string name, Guid id, DbQueueAdmin admin, HttpContext http, CancellationToken ct) => Send(await admin.DeleteDeadLetterAsync(name, id, ct), http));
+        api.MapPost(OperatorRoutes[3], async (string name, DbQueueAdmin admin, HttpContext http, CancellationToken ct) => Send(await admin.RequeueAllAsync(name, ct), http));
+        api.MapDelete(OperatorRoutes[4], async (string name, DbQueueAdmin admin, HttpContext http, CancellationToken ct) => Send(await admin.PurgeDeadLettersAsync(name, ct), http));
     }
 }

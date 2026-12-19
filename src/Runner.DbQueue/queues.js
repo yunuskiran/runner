@@ -20,7 +20,7 @@
 <div class="table-wrap"><table><thead><tr><th>QUEUE</th><th>STATE</th><th>READY</th><th>SCHEDULED</th><th>LOCKED</th><th>DEAD-LETTER</th><th>ACTIONS</th></tr></thead><tbody id="queue-rows"></tbody></table></div>
 <div class="pager"><button id="queues-prev" class="secondary" type="button">← Previous</button><span id="queues-page"></span><button id="queues-next" class="secondary" type="button">Next →</button></div>
 <div id="queue-subscriptions-wrap" hidden><h3>Subscriptions</h3><div class="table-wrap"><table><thead><tr><th>SUBSCRIPTION</th><th>TARGET</th><th>MAX ATTEMPTS</th><th>ACTIONS</th></tr></thead><tbody id="subscription-rows"></tbody></table></div></div>
-<div id="queue-deadletters-wrap" hidden><h3>Dead letters</h3><div class="table-wrap"><table><thead><tr><th>MESSAGE</th><th>REASON</th><th>DELIVERIES</th><th>PREVIEW · FIRST 512 CHARACTERS</th><th>ACTIONS</th></tr></thead><tbody id="deadletter-rows"></tbody></table></div></div>
+<div id="queue-deadletters-wrap" hidden><h3>Dead letters</h3><div class="actions"><button class="text" id="deadletters-requeue-all" data-deadletter="bulk">Requeue all</button><button class="text" id="deadletters-delete-all" data-deadletter="bulk">Delete all</button></div><div class="table-wrap"><table><thead><tr><th>MESSAGE</th><th>REASON</th><th>DELIVERIES</th><th>PREVIEW · FIRST 512 CHARACTERS</th><th>ACTIONS</th></tr></thead><tbody id="deadletter-rows"></tbody></table></div></div>
 </section>`);
   let page = 0, selected = null, rows = [], current = null;
   const role = r => Array.isArray(sessionRoles) && sessionRoles.includes(r);
@@ -133,6 +133,17 @@
     if (remove && !confirm('Delete this dead-lettered message permanently?')) return;
     act(async () => { await api(`/queue-ops/${path(selected)}/deadletters/${path(b.dataset.id)}${remove ? '' : '/requeue'}`, remove ? 'DELETE' : 'POST'); await refreshQueues(); },
       remove ? 'Dead letter deleted.' : 'Requeued.');
+  };
+  // Bulk actions handle up to 1000 dead letters per click; the result says how many remain.
+  const bulk = async (method, verb) => {
+    try {
+      const r = await api(`/queue-ops/${path(selected)}/deadletters${method === 'POST' ? '/requeue-all' : ''}`, method); await refreshQueues();
+      status(`${verb} ${r.processed} dead letters; ${r.remaining} remaining.`);
+    } catch (e) { status(e.message, true); }
+  };
+  $('deadletters-requeue-all').onclick = () => bulk('POST', 'Requeued');
+  $('deadletters-delete-all').onclick = () => {
+    if (confirm(`Delete up to 1000 dead-lettered messages of ${selected} permanently? Dead-lettered delivery jobs stay in job history.`)) bulk('DELETE', 'Deleted');
   };
   $('queues-prev').onclick = () => { page = Math.max(0, page - 1); refreshQueues().catch(e => status(e.message, true)); };
   $('queues-next').onclick = () => { page++; refreshQueues().catch(e => status(e.message, true)); };

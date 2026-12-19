@@ -66,6 +66,11 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#queues').scrollIntoViewIfNeeded();
   const output=path.resolve(__dirname,'../docs/images');fs.mkdirSync(output,{recursive:true});
   await page.screenshot({path:path.join(output,'queues.png'),fullPage:false});
+  // Bulk dead-letter actions report what they processed and what remains.
+  await page.locator('#deadletters-requeue-all').click();
+  await page.waitForFunction(()=>/Requeued 0 dead letters; 0 remaining/.test(document.getElementById('status').textContent));
+  page.once('dialog',d=>d.accept());await page.locator('#deadletters-delete-all').click();
+  await page.waitForFunction(()=>/Deleted 0 dead letters; 0 remaining/.test(document.getElementById('status').textContent));
   // Settings editor: only changed fields are sent, the rest keep their value; TTL 0 clears the default time to live.
   await page.waitForSelector('#queue-settings-editor:not([hidden])');
   if(await page.locator('#queue-edit-lock').inputValue()!=='60')throw Error('Editor not filled from the selected queue');
@@ -81,6 +86,6 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   if(await page.locator('[data-queue-action=select][data-name="order-events"]').count())throw Error('Deleted queue still listed');
   if(await page.evaluate(async()=>(await fetch('/api/queues/order-events/stats')).status)!==404)throw Error('Deleted queue still readable');
   if(errors.length)throw Error('Page errors: '+errors.join('; '));
-  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected; Queues screen create, test send, duplicate-free counts, subscription editor, partial settings update and queue deletion work.');
+  console.log('PASS: designer DbQueue card (drag, receive, foreach over messages, dead-letter with item.lockToken) registered and stored as expected; Queues screen create, test send, duplicate-free counts, subscription editor, partial settings update, bulk dead-letter actions and queue deletion work.');
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exit(1);});
