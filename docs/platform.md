@@ -175,3 +175,77 @@ dotnet tools/Runner.Recovery/bin/Release/net11.0/Runner.Recovery.dll
 ```
 
 The fault drill requires Linux `/proc` to verify child termination and a loopback-accessible real DB; it cuts connections to one node while its peer retains access. The recovery drill uses the local Docker socket and native `pg_dump/pg_restore` or SQL Server BACKUP/CHECKSUM/RESTORE into **different generated databases**. It does not restore over deployment databases. The load drill includes API/audit/test traffic and asserts fewer than 3.5 EF commands/second across two idle nodes with default timings, independently of their eight slots each. These are development-environment checks, not a production soak, physical multi-site partition test, independent security review, or certified RTO/RPO/capacity target. Review [validation evidence](validation.md) for what actually ran.
+
+## 9. Telemetry: Azure Monitor and OTLP
+
+Exporting is off by default. When on, only Runner jobs and what belongs to them leave the process:
+
+| Signal | Exported | Not exported |
+|---|---|---|
+| Traces | `job.execute` with its child spans (process-mode `job.child`, `host.call`, plugin spans), **only when the job failed or was slow** | Successful fast jobs, HTTP requests, health probes, dashboard polling |
+| Metrics | `Meter("Runner")`: `runner.jobs.finished`, `runner.jobs.duration`, `runner.dbqueue.ready`, `runner.dbqueue.deadletter`, `runner.dbqueue.oldest_ready_age` | CPU, memory, GC, runtime, process and ASP.NET Core metrics |
+| Logs | Warning and above | Information and below (the console still shows them; job logs stay in the database) |
+
+Span tags are IDs, types, attempts and outcome codes (`runner.job.id`, `runner.job.type`, `runner.job.attempt`, `runner.outcome`, `runner.error_code`). Payloads, message bodies, SQL, script source and secrets are never exported. Child-process spans keep only allow-listed tags; URLs are dropped.
+
+### Azure Monitor setup
+
+1. Create a **workspace-based** Application Insights resource on a Log Analytics workspace.
+2. Set the connection string in the environment of every node. It is a secret, so keep it out of committed settings:
+
+   ```bash
+   export APPLICATIONINSIGHTS_CONNECTION_STRING='InstrumentationKey=...;IngestionEndpoint=...'
+   export Telemetry__AzureMonitor__Enabled=true
+   ```
+
+3. Restart the nodes. A missing or malformed connection string logs one startup warning and the node keeps running without the exporter. When Azure Monitor cannot be reached, the exporter retries in memory for a short time and then drops data. It writes no files, and telemetry never blocks or fails a job.
+
+Each node reports `service.name` = `runner` and `service.instance.id` = `Runner:InstanceName` (or the machine name).
+
+### Cost controls
+
+- **Failed or slow traces only.** A successful job keeps its trace only if it ran at least `Telemetry:SlowJobSeconds` (default 30 s). Set a per-type threshold with `Telemetry:SlowJobSecondsByType:<type>`. Each job buffers at most 256 spans, and at most 1000 jobs are buffered at once. Over these caps, spans are dropped.
+- **Job telemetry only**, and **Warning+ logs**, as in the table above.
+- **Daily cap.** Set a daily cap on the Log Analytics workspace (*Usage and estimated costs → Daily cap*) as a backstop. Data past the cap is lost until the next day.
+
+These controls reduce volume. They do not guarantee that a deployment stays within the Log Analytics free allowance (about 5 GB per month). Volume depends on job counts, failure rates and log volume, so measure it:
+
+```kusto
+// Billable volume per table over the last 31 days (Quantity is in MB).
+Usage
+| where TimeGenerated > ago(31d) and IsBillable
+| summarize GB = sum(Quantity) / 1024 by DataType
+| order by GB desc
+```
+
+### Sample queries
+
+```kusto
+// Failed jobs in the last 24 hours (internal spans land in AppDependencies).
+AppDependencies
+| where TimeGenerated > ago(24h) and Name == "job.execute"
+| extend outcome = tostring(Properties["runner.outcome"]), jobType = tostring(Properties["runner.job.type"]), jobId = tostring(Properties["runner.job.id"])
+| where outcome != "succeeded"
+| project TimeGenerated, jobType, jobId, outcome, DurationMs, OperationId
+| order by TimeGenerated desc
+```
+
+```kusto
+// Slowest job types over 7 days. Only failed or slow traces are exported, so this describes the slow tail, not all jobs.
+AppDependencies
+| where TimeGenerated > ago(7d) and Name == "job.execute"
+| extend jobType = tostring(Properties["runner.job.type"])
+| summarize traces = count(), p95Ms = percentile(DurationMs, 95), maxMs = max(DurationMs) by jobType
+| order by p95Ms desc
+```
+
+```kusto
+// Dead-letter growth per queue, hourly.
+AppMetrics
+| where TimeGenerated > ago(24h) and Name == "runner.dbqueue.deadletter"
+| extend queue = tostring(Properties["queue"])
+| summarize deadLetters = max(Max) by queue, bin(TimeGenerated, 1h)
+| render timechart
+```
+
+Alerting on these queries is not set up by Runner. The built-in alert inbox and its webhook are unchanged.
