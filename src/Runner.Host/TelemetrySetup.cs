@@ -1,4 +1,7 @@
+using System.Diagnostics;
 using Azure.Monitor.OpenTelemetry.Exporter;
+using OpenTelemetry;
+using OpenTelemetry.Exporter;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
@@ -49,8 +52,16 @@ public static class TelemetrySetup
             .WithTracing(t =>
             {
                 t.AddSource("Runner"); // job spans only: no HTTP request, health-probe or dashboard-polling spans
-                if (otlp) t.AddOtlpExporter();
-                if (azure is not null) t.AddAzureMonitorTraceExporter(Azure);
+                if (!otlp && azure is null) return;
+                // The exporters sit behind the tail filter: only failed or slow jobs' traces leave the process.
+                var filter = config.GetSection("Telemetry").Get<JobTraceOptions>() ?? new JobTraceOptions();
+                t.AddProcessor(_ =>
+                {
+                    var exporters = new List<BaseProcessor<Activity>>();
+                    if (otlp) exporters.Add(new BatchActivityExportProcessor(new OtlpTraceExporter(new OtlpExporterOptions())));
+                    if (azure is not null) { var o = new AzureMonitorExporterOptions(); Azure(o); exporters.Add(new BatchActivityExportProcessor(new AzureMonitorTraceExporter(o))); }
+                    return new JobTraceFilter(filter, new CompositeProcessor<Activity>(exporters));
+                });
             })
             .WithMetrics(m =>
             {

@@ -123,7 +123,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
     private async Task Run(Job job, CancellationToken stopping)
     {
         using var activity = Activities.StartActivity("job.execute");
-        activity?.SetTag("job.id", job.Id).SetTag("job.type", job.Type).SetTag("job.attempt", job.Attempts);
+        JobTelemetry.Begin(activity, job);
         using var scopeLog = log.BeginScope(new Dictionary<string, object> { ["JobId"] = job.Id, ["JobType"] = job.Type, ["Attempt"] = job.Attempts });
         using var execution = CancellationTokenSource.CreateLinkedTokenSource(stopping);
         cancellations[job.Id] = execution;
@@ -156,11 +156,13 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             try { await heartbeat; } catch (OperationCanceledException) { }
         }
         // On shutdown leave ownership to expire; another process can recover the job.
-        if (stopping.IsCancellationRequested) return;
+        if (stopping.IsCancellationRequested) { JobTelemetry.End(activity, "shutdown"); return; }
         using var finalization = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         var completed = await store.CompleteAsync(job, nodes.UtcNow, error, finalization.Token, resultJson);
         if (!completed) log.LogWarning("Completion rejected: lease lost or cancellation requested");
-        Finished.Add(1, new KeyValuePair<string, object?>("outcome", completed ? error ?? "succeeded" : "lease_lost"));
+        var outcome = completed ? error ?? "succeeded" : "lease_lost";
+        JobTelemetry.End(activity, outcome);
+        Finished.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
         Duration.Record(timer.Elapsed.TotalSeconds);
     }
 
