@@ -141,13 +141,30 @@ public sealed class DbQueueStore(IDbContextFactory<RunnerDb> factory, DbQueueWor
         return (row.MessageId, true);
     }
 
-    /// <summary>Bounded cleanup: staged sends of attempts that no longer hold a running lease, and expired duplicate records.</summary>
+    /// <summary>
+    /// How long past its lease an attempt still counts as running here. A completing worker checks its lease with its own
+    /// sampled clock, which may lag this node's; without the grace its staged sends could be deleted just before it commits.
+    /// </summary>
+    public static readonly TimeSpan LeaseGrace = TimeSpan.FromSeconds(30);
+
+    /// <summary>
+    /// Bounded cleanup: staged sends of attempts that no longer hold a running lease (after <see cref="LeaseGrace"/>),
+    /// expired duplicate records, and in-memory marks of attempts that ended without completing in this process.
+    /// </summary>
     public async Task<int> MaintainAsync(DateTime now, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
+        var alive = now - LeaseGrace;
+        var tracked = work.Snapshot(500);
+        if (tracked.Count > 0)
+        {
+            var running = await db.Jobs.AsNoTracking().Where(j => j.LeaseToken != null && tracked.Contains(j.LeaseToken.Value) &&
+                j.State == JobState.Running && j.LeaseUntilUtc > alive).Select(j => j.LeaseToken!.Value).ToListAsync(ct);
+            foreach (var token in tracked.Except(running)) work.Clear(token);
+        }
         var orphaned = await db.Set<DbQueueMessage>().AsNoTracking()
             .Where(m => m.State == DbQueueStates.Staged && !db.Jobs.Any(j => j.Id == m.SourceJobId && j.LeaseToken == m.SourceLeaseToken &&
-                j.State == JobState.Running && j.LeaseUntilUtc > now))
+                j.State == JobState.Running && j.LeaseUntilUtc > alive))
             .OrderBy(m => m.SequenceNumber).Select(m => m.SequenceNumber).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         var removed = orphaned.Count == 0 ? 0 : await db.Set<DbQueueMessage>()
             .Where(m => orphaned.Contains(m.SequenceNumber) && m.State == DbQueueStates.Staged).ExecuteDeleteAsync(ct);

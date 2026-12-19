@@ -61,4 +61,16 @@ public sealed partial class StoreTests
         await SchemaUpgrade.ApplyAllAsync(db);
         Assert.Subset((await IndexNames(db)).ToHashSet(), HotPathIndexes.ToHashSet());
     }
+
+    [Fact] public async Task Dbqueue_queries_do_not_log_unordered_row_limit_warnings()
+    {
+        // Any unordered Skip/Take in the module probe, maintenance or relay throws instead of logging a warning.
+        var strict = new TestFactory(new DbContextOptionsBuilder<RunnerDb>(dbOptions)
+            .ConfigureWarnings(w => w.Throw(Microsoft.EntityFrameworkCore.Diagnostics.CoreEventId.RowLimitingOperationWithoutOrderByWarning)).Options);
+        await using (var db = strict.CreateDbContext()) await SchemaUpgrade.ApplyAllAsync(db);
+        var work = new DbQueueWork();
+        await new DbQueueStore(strict, work).MaintainAsync(now, default);
+        var relay = new DbQueueRelay(strict, work, []);
+        await relay.FanOutAsync(now, default); await relay.DeliverAsync(now, default);
+    }
 }

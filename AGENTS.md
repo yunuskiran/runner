@@ -8,6 +8,7 @@ This cloud task already has an isolated checkout. Use this checkout; do not crea
 - Keep credentials in environment variables or ignored local data paths. Do not commit operator keys, DSNs or DB files.
 - Preserve at-least-once semantics, atomic schedule dispatch, lease-token and expiry checks. Never rely on in-memory locks for cross-instance correctness.
 - Plugins are trusted code, not sandboxed code. No exactly-once promises for external side effects.
+- Never add a NuGet package (or a package to any manifest) without the user's explicit approval in the conversation. `.claude/settings.json` denies `dotnet add … package` and reading or editing `.env` files.
 - Use PostgreSQL or SQL Server for multi-instance deployments; local SQLite is a development/single-node option.
 - Initial bootstrap uses EnsureCreated. The --upgrade-platform command applies versions 2–7 (functions, operations, packages, cluster concurrency, operations platform and job checkpoints), then module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is repeatable. Module schema versions must be unique and above the core versions. Future model changes need new versioned upgrades, preservation/repeatability tests on both providers, and deployment planning.
 - Roslyn scripting is disabled by default and runs trusted code with host privileges. Preserve immutable function versions, queued function IDs, result fencing and cooperative cancellation; never describe in-process scripting as sandboxed.

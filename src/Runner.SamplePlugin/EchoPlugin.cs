@@ -13,6 +13,10 @@ public sealed class EchoPlugin(ILogger<EchoPlugin>? logger = null) : IRunnerPlug
         if (payload.RootElement.TryGetProperty("hostOp", out var operation) && context.InvokeHostAsync is { } invoke)
         {
             // Demonstrates the host-call channel: forward {"hostOp":..,"request":{..}} and report the host's JSON response.
+            // Only diagnostic "test." operations are forwarded, so a job payload cannot drive module operations (for example
+            // receiving and completing another queue's messages) through this sample; modules have typed clients for that.
+            if (operation.GetString() is not { } hostOperation || !hostOperation.StartsWith("test.", StringComparison.Ordinal))
+                throw new RunnerOperationException("host_operation_not_allowed");
             context.ReportResult?.Invoke(await invoke(operation.GetString()!, payload.RootElement.GetProperty("request").GetRawText(), cancellationToken));
             return;
         }

@@ -21,7 +21,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         IReadOnlyDictionary<string, string> saved = flow.Checkpoints && context.LoadCheckpointsAsync is { } load
             ? await load(ct) : new Dictionary<string, string>();
         var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context);
-        await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct);
+        try { await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct); }
+        finally { await run.StopRenewalsAsync(); }
         return new JsonObject { ["status"] = "Succeeded", ["executedActions"] = run.Executed, ["replayedActions"] = run.Replayed };
     }
 
@@ -50,6 +51,52 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             await save(path, json, ct);
         }
         public Task LogAsync(string level, string message, CancellationToken ct) => context.WriteLogAsync?.Invoke(level, message, ct) ?? Task.CompletedTask;
+
+        // Received messages stay locked for the rest of the run: a background loop renews them (and the session lock) every
+        // LockSeconds/2 until the run ends. A lock reported lost is dropped, so a stale lock is never extended.
+        private readonly CancellationTokenSource stopRenewals = new();
+        private readonly List<Task> renewals = [];
+        public void RenewLocks(string queue, List<string> lockTokens, string? sessionLock, TimeSpan interval)
+        {
+            if (lockTokens.Count == 0 && sessionLock is null) return;
+            lock (renewals) renewals.Add(Task.Run(() => RenewLoopAsync(queue, lockTokens, sessionLock, interval, stopRenewals.Token)));
+        }
+
+        private async Task RenewLoopAsync(string queue, List<string> lockTokens, string? sessionLock, TimeSpan interval, CancellationToken ct)
+        {
+            try
+            {
+                while (lockTokens.Count > 0 || sessionLock is not null)
+                {
+                    await Task.Delay(interval, ct);
+                    if (sessionLock is not null && !await RenewAsync("renewSessionLock", new JsonObject { ["queue"] = queue, ["sessionLock"] = sessionLock }, ct))
+                        return; // The session moved on: its messages are no longer ours either.
+                    foreach (var token in lockTokens.ToArray())
+                        if (!await RenewAsync("renewLock", new JsonObject { ["queue"] = queue, ["lockToken"] = token }, ct)) lockTokens.Remove(token);
+                }
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        }
+
+        /// <summary>False when the lock is lost; other failures (a transient database error) are retried at the next interval.</summary>
+        private async Task<bool> RenewAsync(string operation, JsonObject request, CancellationToken ct)
+        {
+            try { await DbQueueAsync(context, operation, request, ct); return true; }
+            catch (RunnerOperationException e) when (e.Code == "dbqueue_lock_lost")
+            {
+                await LogAsync("Warning", $"DbQueue lock renewal stopped: {e.Code}", ct);
+                return false;
+            }
+            catch (Exception) when (!ct.IsCancellationRequested) { return true; }
+        }
+
+        public async Task StopRenewalsAsync()
+        {
+            await stopRenewals.CancelAsync();
+            Task[] running; lock (renewals) running = [.. renewals];
+            await Task.WhenAll(running);
+            stopRenewals.Dispose();
+        }
     }
 
     private async Task RunListAsync(IReadOnlyList<FlowAction> actions, FlowScope scope, string prefix, Run run, CancellationToken ct)
@@ -178,19 +225,30 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 }
                 if (response is null)
                 {
-                    // Session queue: lock the named session, or the next free one; nothing free yields no messages.
-                    var accepted = (await DbQueueAsync(run.Context, "acceptSession", new JsonObject { ["queue"] = queue, ["sessionId"] = sessionId }, ct))?["session"];
-                    if (accepted is not JsonObject session) return new JsonObject { ["messages"] = new JsonArray(), ["sessionId"] = null };
+                    // Session queue: lock the named session, or the next free one, waiting up to maxWaitSeconds for one to be free.
+                    var deadline = DateTime.UtcNow.AddSeconds(wait);
+                    JsonNode? accepted;
+                    while ((accepted = (await DbQueueAsync(run.Context, "acceptSession", new JsonObject { ["queue"] = queue, ["sessionId"] = sessionId }, ct))?["session"]) is not JsonObject)
+                    {
+                        var remaining = deadline - DateTime.UtcNow;
+                        if (remaining <= TimeSpan.Zero) return new JsonObject { ["messages"] = new JsonArray(), ["sessionId"] = null };
+                        await Task.Delay(remaining < TimeSpan.FromMilliseconds(500) ? remaining : TimeSpan.FromMilliseconds(500), ct);
+                    }
+                    var session = (JsonObject)accepted;
                     sessionId = session["sessionId"]!.GetValue<string>();
                     sessionLock = session["sessionLock"]!.GetValue<string>();
                     response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait, ["sessionLock"] = sessionLock }, ct);
                 }
                 var messages = response!["messages"]!.AsArray();
                 // Record "complete" now, while the lock is fresh: the completion transaction applies it only if the whole run
-                // succeeds (a failed run returns the messages), and a later deadletter step replaces it. A step that outlasts
-                // the queue's LockSeconds therefore does not fail the run; the message may then be redelivered (at least once).
+                // succeeds (a failed run returns the messages), and a later deadletter step replaces it. Locks are renewed every
+                // LockSeconds/2 while the run lasts; if one is lost anyway, the message may be redelivered (at least once).
                 foreach (var message in messages)
                     await DbQueueAsync(run.Context, "complete", new JsonObject { ["queue"] = queue, ["lockToken"] = message!["lockToken"]!.GetValue<string>() }, ct);
+                var lockedUntil = messages.Select(m => m?["lockedUntilUtc"]?.GetValue<DateTime>()).Where(x => x is not null).Min();
+                var lockFor = lockedUntil is { } until ? until.ToUniversalTime() - DateTime.UtcNow : TimeSpan.FromSeconds(60);
+                run.RenewLocks(queue, [.. messages.Select(m => m!["lockToken"]!.GetValue<string>())], sessionLock,
+                    TimeSpan.FromTicks(Math.Clamp(lockFor.Ticks / 2, TimeSpan.FromSeconds(1).Ticks, TimeSpan.FromMinutes(30).Ticks)));
                 return new JsonObject { ["messages"] = messages.DeepClone(), ["sessionId"] = sessionLock is null ? null : sessionId };
             }
             default:

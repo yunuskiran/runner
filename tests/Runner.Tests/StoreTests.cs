@@ -10,6 +10,7 @@ namespace Runner.Tests;
 public sealed partial class StoreTests : IAsyncLifetime
 {
     private TestFactory factory = null!;
+    private DbContextOptions<RunnerDb> dbOptions = null!;
     private JobStore store = null!;
     private readonly string packageCache = Path.Combine(Path.GetTempPath(), "runner-package-test-" + Guid.NewGuid().ToString("N"));
     private readonly DateTime now = new(DateTime.UtcNow.Ticks / 10 * 10, DateTimeKind.Utc);
@@ -26,7 +27,7 @@ public sealed partial class StoreTests : IAsyncLifetime
         }
         else if (pg is null) options.UseSqlite($"Data Source={Path.GetTempPath()}runner-{Guid.NewGuid():N}.db;Default Timeout=30");
         else { var cs = new Npgsql.NpgsqlConnectionStringBuilder(pg) { Database = $"runner_test_{Guid.NewGuid():N}" }; options.UseNpgsql(cs.ConnectionString); }
-        factory = new TestFactory(options.Options); store = new JobStore(factory);
+        dbOptions = options.Options; factory = new TestFactory(dbOptions); store = new JobStore(factory);
         await using var db = factory.CreateDbContext(); await db.Database.EnsureCreatedAsync();
     }
     public async Task DisposeAsync() { await using var db = factory.CreateDbContext(); await db.Database.EnsureDeletedAsync(); PackageManager.TryDelete(packageCache); }

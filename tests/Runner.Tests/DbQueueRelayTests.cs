@@ -220,4 +220,21 @@ public sealed partial class StoreTests
         await using var check = factory.CreateDbContext();
         Assert.Equal(first.Id, (await check.Set<DbQueueSessionRow>().SingleAsync()).InFlightJobId);
     }
+
+    [Fact] public async Task Package_subscriptions_wait_while_packages_are_disabled()
+    {
+        await CreateQueue("events", DbQueueKinds.Topic);
+        await Subscribe("events", "plugin", packageId: "company.echo");
+        await Subscribe("events", "job");
+        await using (var db = factory.CreateDbContext())
+        {
+            db.PluginChannels.Add(new Runner.Engine.Packaging.PluginChannel { PackageId = "company.echo", ActiveVersion = "1.2.0", Enabled = true });
+            await db.SaveChangesAsync();
+        }
+        await Publish("events", "m1");
+        var relay = new DbQueueRelay(factory, new DbQueueWork(), [], packages: Microsoft.Extensions.Options.Options.Create(new Runner.Engine.Packaging.PackageOptions { Enabled = false }));
+        await Drain(relay, now);
+        Assert.Equal(["echo"], (await DeliveryJobs()).Select(x => x.Type));
+        Assert.Single(await Messages("events")); // The package copy waits.
+    }
 }
