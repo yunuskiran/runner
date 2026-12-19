@@ -81,6 +81,32 @@ public sealed class HostOperationTests : IAsyncLifetime
         Assert.Equal("host_operation_unknown", error.Code);
     }
 
+    [Fact] public async Task Process_mode_spans_join_the_parent_trace()
+    {
+        var (executor, fixture) = Child();
+        var stopped = new System.Collections.Concurrent.ConcurrentQueue<System.Diagnostics.Activity>();
+        using var listener = new System.Diagnostics.ActivityListener
+        {
+            ShouldListenTo = s => s.Name == "Runner",
+            Sample = (ref System.Diagnostics.ActivityCreationOptions<System.Diagnostics.ActivityContext> _) => System.Diagnostics.ActivitySamplingResult.AllDataAndRecorded,
+            ActivityStopped = stopped.Enqueue
+        };
+        System.Diagnostics.ActivitySource.AddActivityListener(listener);
+        var job = await Claimed();
+        var context = JobContexts.Create(job, store, new HostOperationRegistry([new Echo()]), _ => { }) with { Payload = """{"hostOp":"test.echo","request":{"secret":"s3"}}""" };
+        System.Diagnostics.Activity root;
+        using (root = Worker.Activities.StartActivity("job.execute")!)
+            await executor.ExecuteAsync(context, fixture, Sample, null, default);
+        var children = stopped.Where(a => a.TraceId == root.TraceId && a != root).ToList();
+        var child = Assert.Single(children, a => a.DisplayName == "job.child");
+        var call = Assert.Single(children, a => a.DisplayName == "host.call");
+        Assert.All(children, a => Assert.Equal(root.SpanId, a.ParentSpanId)); // recreated under job.execute
+        Assert.Equal("test.echo", call.GetTagItem("runner.host.operation"));
+        Assert.Equal("succeeded", child.GetTagItem("runner.outcome"));
+        Assert.True(child.StartTimeUtc >= root.StartTimeUtc && child.Duration > TimeSpan.Zero);
+        Assert.DoesNotContain(children.SelectMany(a => a.TagObjects), t => t.Value?.ToString()?.Contains("s3") == true); // no payloads
+    }
+
     private static (IsolatedExecutor Executor, string Fixture) Child()
     {
         var host = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../src/Runner.Host/bin/Release/net11.0/Runner.Host.dll"));

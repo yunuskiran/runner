@@ -16,7 +16,7 @@ public sealed class ExecutionOptions
 }
 
 public sealed record ChildRequest(Guid JobId, int Attempt, string Payload, string? Directory, string? EntryAssembly,
-    string? EntryType, string? Source, OperationOptions Operations, string ProtocolToken);
+    string? EntryType, string? Source, OperationOptions Operations, string ProtocolToken, string? TraceParent = null);
 public sealed record ChildMessage(string Kind, string? Data, string? Level = null, long? Id = null, string? Op = null);
 
 /// <summary>Host-call replies written to the child's stdin: <c>host:{id}:{ok|err|cancelled}:{base64}</c>.</summary>
@@ -50,8 +50,9 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
     public async Task ExecuteAsync(JobContext context, string? directory, PackageInfo? package, string? source, CancellationToken ct)
     {
         var token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
+        var trace = Activity.Current is { IdFormat: ActivityIdFormat.W3C } current ? current : null; // job.execute, when traced
         var request = new ChildRequest(context.JobId, context.Attempt, context.Payload, directory,
-            package?.EntryAssembly, package?.EntryType, source, operations.Value, token);
+            package?.EntryAssembly, package?.EntryType, source, operations.Value, token, trace?.Id);
         var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable"))
         { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))
@@ -75,7 +76,7 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
             var errors = DrainErrors();
             async Task ReadOutput()
             {
-                int records = 0, hostCalls = 0; long ordinaryBytes = 0;
+                int records = 0, hostCalls = 0, spans = 0; long ordinaryBytes = 0;
                 await foreach (var line in Lines(process.StandardOutput, io.Token))
                 {
                     if (!line.StartsWith(token + ":", StringComparison.Ordinal)) continue;
@@ -98,6 +99,12 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
                         await stdin.WaitAsync(io.Token);
                         try { await process.StandardInput.WriteLineAsync(reply.AsMemory(), io.Token); await process.StandardInput.FlushAsync(io.Token); }
                         finally { stdin.Release(); }
+                        continue;
+                    }
+                    if (message.Kind == "span")
+                    {
+                        // Own budget, outside the record limit; surplus spans are dropped, never failing the job.
+                        if (++spans <= ChildSpans.MaxSpans) ChildSpans.Recreate(trace, message.Data);
                         continue;
                     }
                     ordinaryBytes += line.Length;
@@ -222,6 +229,7 @@ public static class ChildExecution
             try { await protocol.WriteLineAsync(HostCallProtocol.Frame(request.ProtocolToken, message)); await protocol.FlushAsync(); }
             finally { gate.Release(); }
         }
+        using var spans = new ChildSpans(request.TraceParent);
         var context = new JobContext(request.JobId, request.Payload, request.Attempt)
         {
             WriteLogAsync = async (level, message, ct) =>
@@ -239,6 +247,7 @@ public static class ChildExecution
             InvokeHostAsync = async (operation, requestJson, ct) =>
             {
                 if (Encoding.UTF8.GetByteCount(requestJson) > HostOperationRegistry.MaxPayloadBytes) throw new JobExecutionException("host_payload_limit");
+                using var span = spans.HostCall(operation);
                 var id = Interlocked.Increment(ref nextCall);
                 var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
                 pendingCalls[id] = reply;
@@ -271,11 +280,14 @@ public static class ChildExecution
                 }
                 finally { entry.Context.Unload(); }
             }
+            await spans.FlushAsync(Send, "succeeded");
             await Send(new("finished", null)); return 0;
         }
         catch (Exception e)
         {
-            await Send(new("error", e is RunnerOperationException business ? business.Code : "handler_failed")); return 1;
+            var code = e is RunnerOperationException business ? business.Code : "handler_failed";
+            await spans.FlushAsync(Send, ErrorCodes.Safe(code));
+            await Send(new("error", code)); return 1;
         }
     }
 }
