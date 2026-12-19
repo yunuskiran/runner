@@ -122,18 +122,36 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
     internal static async Task CompleteSessionsAsync(RunnerDb db, Job job, bool succeeded, DateTime now, CancellationToken ct)
     {
         // Pending state is written only by the lock owner, so both kinds of row are found through the indexed owner job.
-        var rows = db.Set<DbQueueSessionRow>().Where(x => x.LockOwnerJobId == job.Id);
-        if (succeeded)
-            await rows.Where(x => x.PendingStateLeaseToken == job.LeaseToken)
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.StateJson, x => x.PendingStateJson), ct);
-        await rows.Where(x => x.PendingStateLeaseToken == job.LeaseToken || x.LockOwnerLeaseToken == job.LeaseToken)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.PendingStateJson, (string?)null).SetProperty(x => x.PendingStateLeaseToken, (Guid?)null)
-                .SetProperty(x => x.LockToken, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockToken)
-                .SetProperty(x => x.LockedUntilUtc, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockedUntilUtc)
-                .SetProperty(x => x.LockOwnerJobId, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockOwnerJobId)
-                .SetProperty(x => x.LockOwnerLeaseToken, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockOwnerLeaseToken)
-                .SetProperty(x => x.UpdatedUtc, now), ct);
+        foreach (var row in await KeysAsync(db.Set<DbQueueSessionRow>().Where(x => x.LockOwnerJobId == job.Id &&
+                     (x.PendingStateLeaseToken == job.LeaseToken || x.LockOwnerLeaseToken == job.LeaseToken)), ct))
+        {
+            var mine = ByKey(db, row).Where(x => x.LockOwnerJobId == job.Id);
+            if (succeeded)
+                await mine.Where(x => x.PendingStateLeaseToken == job.LeaseToken)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.StateJson, x => x.PendingStateJson), ct);
+            await mine.Where(x => x.PendingStateLeaseToken == job.LeaseToken || x.LockOwnerLeaseToken == job.LeaseToken)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.PendingStateJson, (string?)null).SetProperty(x => x.PendingStateLeaseToken, (Guid?)null)
+                    .SetProperty(x => x.LockToken, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockToken)
+                    .SetProperty(x => x.LockedUntilUtc, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockedUntilUtc)
+                    .SetProperty(x => x.LockOwnerJobId, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockOwnerJobId)
+                    .SetProperty(x => x.LockOwnerLeaseToken, x => x.LockOwnerLeaseToken == job.LeaseToken ? null : x.LockOwnerLeaseToken)
+                    .SetProperty(x => x.UpdatedUtc, now), ct);
+        }
     }
+
+    internal sealed record SessionKey(string QueueName, string SubscriptionId, string SessionId);
+
+    /// <summary>
+    /// Completion finds its own session rows with a plain read, then updates each by primary key. An UPDATE filtered on a
+    /// non-key column may scan this small table on SQL Server and take update locks on other sessions' rows, which deadlocks
+    /// with relays and receivers holding those rows in their own transactions (seen as error 1205 under load).
+    /// </summary>
+    internal static Task<List<SessionKey>> KeysAsync(IQueryable<DbQueueSessionRow> rows, CancellationToken ct) =>
+        rows.AsNoTracking().OrderBy(x => x.QueueName).ThenBy(x => x.SubscriptionId).ThenBy(x => x.SessionId)
+            .Select(x => new SessionKey(x.QueueName, x.SubscriptionId, x.SessionId)).ToListAsync(ct);
+
+    internal static IQueryable<DbQueueSessionRow> ByKey(RunnerDb db, SessionKey key) =>
+        db.Set<DbQueueSessionRow>().Where(x => x.QueueName == key.QueueName && x.SubscriptionId == key.SubscriptionId && x.SessionId == key.SessionId);
 
     /// <summary>Bounded: drops idle session rows (queue and topic) that hold no lock, state, job in flight or messages.</summary>
     internal static async Task<int> MaintainAsync(RunnerDb db, CancellationToken ct)

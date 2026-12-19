@@ -238,8 +238,12 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
     }
 
     /// <summary>In the completion transaction of a delivery job: a terminal outcome frees its session for the next message.</summary>
-    internal static Task ReleaseInFlightAsync(RunnerDb db, Job job, CancellationToken ct) =>
-        db.Set<DbQueueSessionRow>().Where(x => x.InFlightJobId == job.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.InFlightJobId, (Guid?)null), ct);
+    internal static async Task ReleaseInFlightAsync(RunnerDb db, Job job, CancellationToken ct)
+    {
+        // Read, then update by key: see DbQueueSessions.KeysAsync.
+        foreach (var key in await DbQueueSessions.KeysAsync(db.Set<DbQueueSessionRow>().Where(x => x.InFlightJobId == job.Id), ct))
+            await DbQueueSessions.ByKey(db, key).Where(x => x.InFlightJobId == job.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.InFlightJobId, (Guid?)null), ct);
+    }
 
     /// <summary>Bounded: frees sessions whose in-flight job ended by another path (cancel, expiry, retention).</summary>
     internal static async Task<int> MaintainAsync(RunnerDb db, CancellationToken ct)
