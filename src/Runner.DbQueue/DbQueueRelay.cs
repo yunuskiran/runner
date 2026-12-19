@@ -246,7 +246,7 @@ public sealed class DbQueueRelay(IDbContextFactory<RunnerDb> factory, DbQueueWor
     {
         var stale = await db.Set<DbQueueSessionRow>().AsNoTracking().Where(x => x.InFlightJobId != null && !db.Jobs.Any(j => j.Id == x.InFlightJobId &&
                 j.State != JobState.Succeeded && j.State != JobState.DeadLetter && j.State != JobState.Cancelled))
-            .Select(x => x.InFlightJobId).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
+            .OrderBy(x => x.InFlightJobId).Select(x => x.InFlightJobId).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         return stale.Count == 0 ? 0 : await db.Set<DbQueueSessionRow>().Where(x => stale.Contains(x.InFlightJobId))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.InFlightJobId, (Guid?)null), ct);
     }

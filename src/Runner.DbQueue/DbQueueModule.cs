@@ -74,11 +74,11 @@ public sealed class DbQueueModule : IRunnerModule
     [
         new(SchemaVersion, "DbQueues", typeof(DbQueueModule).Assembly, "Runner.DbQueue.Migrations.011-dbqueue", async (db, ct) =>
         {
-            await db.Set<DbQueueEntity>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueSubscription>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueMessage>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueSessionRow>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueDuplicate>().AsNoTracking().Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueEntity>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueSubscription>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueMessage>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueSessionRow>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueDuplicate>(db).Take(1).ToListAsync(ct);
         })
     ];
 }

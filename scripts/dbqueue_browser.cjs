@@ -45,7 +45,10 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('a[href="#queues"]').click();
   const create=async(name,kind)=>{await page.locator('#queue-name').fill(name);await page.locator('#queue-kind').selectOption(kind);await page.locator('#queue-create').click();
     await page.waitForFunction(n=>document.getElementById('queue-rows').textContent.includes(n),name);};
+  // TTL uses one rule in both forms: 0 means no default time to live.
+  if(await page.locator('#queue-ttl').inputValue()!=='0')throw Error('Create form TTL should default to 0 (none)');
   await create('work','queue');await create('order-events','topic');
+  if((await page.evaluate(async()=>(await (await fetch('/api/queues/work/stats')).json()).defaultTtlSeconds))!==null)throw Error('TTL 0 on create should store no TTL');
   await page.locator('[data-queue-action=select][data-name=work]').click();
   await page.locator('#queue-body').fill('{"order":42}');await page.locator('#queue-message-id').fill('order-42');await page.locator('#queue-send').click();
   await page.waitForFunction(()=>/Sent order-42/.test(document.getElementById('status').textContent));

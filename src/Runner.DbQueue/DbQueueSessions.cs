@@ -141,7 +141,7 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
         var idle = await db.Set<DbQueueSessionRow>().AsNoTracking()
             .Where(x => x.LockToken == null && x.StateJson == null && x.PendingStateLeaseToken == null && x.InFlightJobId == null &&
                 !db.Set<DbQueueMessage>().Any(m => m.QueueName == x.QueueName && m.SessionId == x.SessionId))
-            .Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
+            .OrderBy(x => x.QueueName).ThenBy(x => x.SubscriptionId).ThenBy(x => x.SessionId).Take(DbQueueLimits.MaxBatch).ToListAsync(ct);
         var removed = 0;
         foreach (var row in idle)
             removed += await db.Set<DbQueueSessionRow>().Where(x => x.QueueName == row.QueueName && x.SubscriptionId == row.SubscriptionId &&

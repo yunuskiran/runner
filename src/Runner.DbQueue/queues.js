@@ -6,7 +6,7 @@
 <div class="function-grid"><form id="queue-form"><h3>New queue or topic</h3><div class="form-row"><label>Name<input id="queue-name" value="orders" pattern="[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}" maxlength="120" required></label><label>Kind<select id="queue-kind"><option value="queue">Queue · pulled by plugins and flows</option><option value="topic">Topic · pushed to subscriptions as jobs</option></select></label></div>
 <label class="fd-check"><input type="checkbox" id="queue-session"> Sessions · FIFO per session ID</label>
 <div class="form-row"><label>Lock · seconds<input id="queue-lock" type="number" min="5" max="3600" value="60"></label><label>Max deliveries<input id="queue-deliveries" type="number" min="1" max="1000" value="10"></label></div>
-<div class="form-row"><label>Default time to live · seconds, empty for none<input id="queue-ttl" type="number" min="1" max="31622400"></label><label>Duplicate window · seconds<input id="queue-duplicates" type="number" min="0" max="604800" value="600"></label></div>
+<div class="form-row"><label>Default time to live · seconds, 0 for none<input id="queue-ttl" type="number" min="0" max="31622400" value="0"></label><label>Duplicate window · seconds<input id="queue-duplicates" type="number" min="0" max="604800" value="600"></label></div>
 <button id="queue-create">Create →</button></form>
 <div class="function-run"><h3>Selected</h3><label>Queue or topic<input id="queue-selected" readonly placeholder="Select a row below"></label>
 <h3>Test send</h3><label>Body<textarea id="queue-body" rows="4" spellcheck="false">{"hello":"world"}</textarea></label><div class="form-row"><label>Message ID · optional<input id="queue-message-id" maxlength="128"></label><label>Session ID<input id="queue-session-id" maxlength="128"></label></div>
@@ -82,7 +82,7 @@
   const number = id => $(id).value === '' ? null : Number($(id).value);
   $('queue-form').onsubmit = e => { e.preventDefault(); act(async () => {
     await api('/queues', 'POST', {name: $('queue-name').value, kind: $('queue-kind').value, requiresSession: $('queue-session').checked, lockSeconds: number('queue-lock'),
-      maxDeliveryCount: number('queue-deliveries'), defaultTtlSeconds: number('queue-ttl'), duplicateWindowSeconds: number('queue-duplicates')});
+      maxDeliveryCount: number('queue-deliveries'), defaultTtlSeconds: number('queue-ttl') || null, duplicateWindowSeconds: number('queue-duplicates')});
     selected = $('queue-name').value; await refreshQueues();
   }, 'Queue created.'); };
   $('queue-rows').onclick = e => {
