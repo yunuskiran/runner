@@ -21,6 +21,8 @@ public sealed class DbQueueModule : IRunnerModule
         services.AddSingleton<DbQueueReceiver>();
         services.AddSingleton<DbQueueSessions>();
         services.AddSingleton<DbQueueRelay>();
+        services.AddSingleton(sp => new DbQueueMetrics(sp.GetRequiredService<IDbContextFactory<RunnerDb>>(), () => DateTime.UtcNow));
+        services.AddHostedService(sp => sp.GetRequiredService<DbQueueMetrics>());
         services.AddSingleton<IJobCompletionParticipant, DbQueueParticipant>();
         services.AddSingleton(sp => DbQueueHostOperations.Create(
             sp.GetRequiredService<DbQueueStore>(), sp.GetRequiredService<DbQueueReceiver>(), sp.GetRequiredService<DbQueueSessions>()));

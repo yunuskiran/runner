@@ -97,6 +97,8 @@ Each copy becomes a job with the subscription's `MaxAttempts` (default 5). Delet
 
 `DELETE /api/queues/{name}` removes the queue or topic with all its messages (ready, scheduled, locked and dead-lettered), subscriptions with their undelivered copies, session rows and duplicate records, in one transaction. It cannot be undone. Delivery jobs that a topic already created keep running. A job that later sends to, or settles a message of, the deleted queue fails with `dbqueue_unknown_queue` or `dbqueue_lock_lost`. The dashboard asks for confirmation first.
 
+Queue health is published as OpenTelemetry gauges on the `Runner` meter, tagged with `queue`: `runner.dbqueue.ready`, `runner.dbqueue.deadletter` and `runner.dbqueue.oldest_ready_age` (seconds). One grouped read refreshes them at most every 60 s, for the first 200 queues by name.
+
 Audit intent is persisted before every write, as for the rest of the API. Audit details name the queue, message ID and sizes, never the body. Requeue resets the delivery count; for a topic delivery job it retries the job through the same admission check as `/api/jobs/{id}/retry`.
 
 **Requeue all** and **Delete all** handle at most 1000 dead letters per call, oldest first, and return `{processed, remaining}`; call again until `remaining` is 0. Requeue all returns messages first, then retries dead-lettered delivery jobs one at a time and stops early when the job queue is full or a session has a delivery in flight. Delete all removes dead-lettered messages only; delivery jobs leave through job retention. The audit entry records the queue, the action and the count.
