@@ -73,7 +73,7 @@ The bundled sample plugin (`sample.echo`) forwards only host operations whose na
 
 ## Flows
 
-The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. Keep a flow run shorter than the queue's lock (60 s by default): flows do not renew locks, so once maintenance releases a lapsed lock another consumer can receive the same message (at least once). A session `receive` without a `sessionId` waits up to `maxWaitSeconds` for a session to become free, polling at most every 500 ms, and returns no messages when none frees up in time. The designer's **DbQueue** card lists queues from `GET /api/queues`.
+The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. While a flow run lasts, it renews its message locks (and its session lock) every half of the queue's lock duration. Renewal stops at the end of the run or when a lock is reported lost (`dbqueue_lock_lost`, logged as a warning on the job); another consumer can then receive that message (at least once). A session `receive` without a `sessionId` waits up to `maxWaitSeconds` for a session to become free, polling at most every 500 ms, and returns no messages when none frees up in time. The designer's **DbQueue** card lists queues from `GET /api/queues`.
 
 ## Topics and subscriptions
 
