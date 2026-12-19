@@ -42,17 +42,19 @@ public static class TelemetrySetup
             if (otlp) o.AddOtlpExporter();
             if (azure is not null) o.AddAzureMonitorLogExporter(Azure);
         });
+        // Exported logs are warnings and errors; the console keeps everything and job logs stay in the database.
+        builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(null, LogLevel.Warning);
         var instance = config["Runner:InstanceName"] ?? Environment.MachineName;
         builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("runner", serviceInstanceId: instance, autoGenerateServiceInstanceId: false))
             .WithTracing(t =>
             {
-                t.AddSource("Runner").AddAspNetCoreInstrumentation();
+                t.AddSource("Runner"); // job spans only: no HTTP request, health-probe or dashboard-polling spans
                 if (otlp) t.AddOtlpExporter();
                 if (azure is not null) t.AddAzureMonitorTraceExporter(Azure);
             })
             .WithMetrics(m =>
             {
-                m.AddMeter("Runner").AddAspNetCoreInstrumentation().AddRuntimeInstrumentation();
+                m.AddMeter("Runner"); // runner.jobs.* and runner.dbqueue.* only: no runtime, GC, process or HTTP server metrics
                 if (otlp) m.AddOtlpExporter();
                 if (azure is not null) m.AddAzureMonitorMetricExporter(Azure);
             });
