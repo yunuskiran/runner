@@ -66,4 +66,16 @@ public sealed class TelemetrySetupTests
         Assert.NotNull(host.Services.GetRequiredService<TracerProvider>());
         await host.StopAsync();
     }
+
+    [Fact] public async Task Duplicate_keys_in_the_connection_string_do_not_stop_the_host()
+    {
+        var builder = Builder(("Telemetry:AzureMonitor:Enabled", "true"),
+            ("Telemetry:AzureMonitor:ConnectionString", "InstrumentationKey=00000000-0000-0000-0000-000000000000;instrumentationkey=00000000-0000-0000-0000-000000000001"));
+        var plan = TelemetrySetup.Configure(builder);
+        Assert.False(plan.AzureMonitor);
+        Assert.Single(plan.Warnings);
+        using var host = builder.Build();
+        await host.StartAsync();
+        await host.StopAsync();
+    }
 }

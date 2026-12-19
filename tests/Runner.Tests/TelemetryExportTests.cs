@@ -20,7 +20,13 @@ namespace Runner.Tests;
 internal sealed class Collector<T>(Func<T, string> name) : BaseExporter<T> where T : class
 {
     public readonly ConcurrentQueue<string> Names = new();
-    public override ExportResult Export(in Batch<T> batch) { foreach (var item in batch) Names.Enqueue(name(item)); return ExportResult.Success; }
+    public string? Service;
+    public override ExportResult Export(in Batch<T> batch)
+    {
+        Service = ParentProvider?.GetResource().Attributes.FirstOrDefault(a => a.Key == "service.name").Value as string;
+        foreach (var item in batch) Names.Enqueue(name(item));
+        return ExportResult.Success;
+    }
 }
 
 public sealed class TelemetryExportTests
@@ -73,8 +79,10 @@ public sealed class TelemetryExportTests
         var logger = host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Runner.Test");
         logger.LogInformation("routine probe");
         logger.LogWarning("warning probe");
-        await host.StopAsync();
+        host.Services.GetRequiredService<ILoggerFactory>().CreateLogger("Microsoft.EntityFrameworkCore.Database.Command").LogError("Failed executing DbCommand: SELECT secret FROM t");
         Assert.Contains("Warning|warning probe", exported.Names);
+        Assert.DoesNotContain(exported.Names, x => x.Contains("SELECT")); // EF command logs carry SQL text
         Assert.DoesNotContain(exported.Names, x => x.Contains("routine probe"));
+        await host.StopAsync();
     }
 }

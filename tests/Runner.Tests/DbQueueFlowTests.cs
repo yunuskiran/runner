@@ -232,4 +232,36 @@ public sealed partial class StoreTests
         Assert.True(await jobs.CompleteAsync(job, now, null, default));
         Assert.Single(await Messages("work")); // The stale lock is not settled by this run.
     }
+
+    [Fact] public async Task Flow_session_lock_renewal_stops_after_session_lock_lost()
+    {
+        await CreateQueue("orders", session: true); await SetLockSeconds("orders", 5); await Publish("orders", "m1", session: "s1");
+        await Add(attempts: 3);
+        var (runner, host, jobs) = QueueFlowHarness(new FakeApi
+        {
+            OnCall = async () =>
+            {
+                // Another owner takes the session: the next session renewal answers dbqueue_session_lock_lost and renewal stops.
+                await using (var db = factory.CreateDbContext())
+                    await db.Set<DbQueueSessionRow>().ExecuteUpdateAsync(s => s.SetProperty(x => x.LockOwnerLeaseToken, Guid.NewGuid()));
+                await Task.Delay(TimeSpan.FromSeconds(8));
+            }
+        });
+        var job = (await Claim())!;
+        var context = JobContexts.Create(job, jobs, host, _ => { });
+        int sessionRenewals = 0, messageRenewals = 0;
+        var invoke = context.InvokeHostAsync!;
+        context = context with
+        {
+            WriteLogAsync = (_, _, _) => throw new InvalidOperationException("log sink full"), // a failing log never fails the run
+            InvokeHostAsync = (operation, request, ct) =>
+            {
+                if (operation == "dbqueue.renewSessionLock") Interlocked.Increment(ref sessionRenewals);
+                if (operation == "dbqueue.renewLock") Interlocked.Increment(ref messageRenewals);
+                return invoke(operation, request, ct);
+            }
+        };
+        await runner.RunAsync(FlowParser.Parse(ReceiveThenCall.Replace("\"work\"", "\"orders\"")), null, context, default);
+        Assert.Equal((1, 0), (sessionRenewals, messageRenewals));
+    }
 }

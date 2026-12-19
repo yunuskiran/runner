@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using OpenTelemetry;
+using OpenTelemetry.Resources;
 using OpenTelemetry.Trace;
 using Runner.Host;
 using Xunit;
@@ -14,11 +15,14 @@ public sealed class JobTraceFilterTests : IDisposable
 
     private void Start(JobTraceOptions? options = null)
     {
-        filter = new JobTraceFilter(options ?? new JobTraceOptions(), new SimpleActivityExportProcessor(exported));
-        provider = Sdk.CreateTracerProviderBuilder().AddSource(source.Name).SetSampler(new AlwaysOnSampler()).AddProcessor(filter).Build();
+        filter = new JobTraceFilter(options ?? new JobTraceOptions(), exported);
+        provider = Sdk.CreateTracerProviderBuilder().ConfigureResource(r => r.AddService("runner-test")).AddSource(source.Name)
+            .SetSampler(new AlwaysOnSampler()).AddProcessor(filter).Build();
     }
 
     public void Dispose() { provider?.Dispose(); source.Dispose(); }
+
+    private string[] Names() { filter!.ForceFlush(); return [.. exported.Names]; }
 
     private void Job(string outcome, int steps = 1, string type = "echo", TimeSpan? age = null)
     {
@@ -29,11 +33,19 @@ public sealed class JobTraceFilterTests : IDisposable
         root.SetTag("runner.outcome", outcome);
     }
 
+    [Fact] public void Exported_spans_carry_the_provider_resource()
+    {
+        Start();
+        Job("handler_failed");
+        Names();
+        Assert.Equal("runner-test", exported.Service); // App Insights role name comes from service.name
+    }
+
     [Fact] public void Successful_fast_job_trace_is_dropped()
     {
         Start();
         Job("succeeded", steps: 3);
-        Assert.Empty(exported.Names);
+        Assert.Empty(Names());
         Assert.Equal(0, filter!.BufferedJobs);
     }
 
@@ -41,7 +53,7 @@ public sealed class JobTraceFilterTests : IDisposable
     {
         Start();
         Job("handler_failed", steps: 3);
-        Assert.Equal(["step0", "step1", "step2", "job.execute"], exported.Names);
+        Assert.Equal(["step0", "step1", "step2", "job.execute"], Names());
         Assert.Equal(0, filter!.BufferedJobs);
     }
 
@@ -51,15 +63,15 @@ public sealed class JobTraceFilterTests : IDisposable
         Job("succeeded", type: "echo", age: TimeSpan.FromSeconds(31));      // default threshold 30 s
         Job("succeeded", type: "report", age: TimeSpan.FromSeconds(60));    // under its own 120 s threshold
         Job("succeeded", type: "report", age: TimeSpan.FromSeconds(121));
-        Assert.Equal(["step0", "job.execute", "step0", "job.execute"], exported.Names);
+        Assert.Equal(["step0", "job.execute", "step0", "job.execute"], Names());
     }
 
     [Fact] public void Buffer_caps_drop_spans_instead_of_growing()
     {
         Start(new JobTraceOptions { MaxSpansPerJob = 3, MaxBufferedJobs = 2 });
         Job("handler_failed", steps: 10); // only the first three steps are kept
-        Assert.Equal(["step0", "step1", "step2", "job.execute"], exported.Names);
-        exported.Names.Clear();
+        Assert.Equal(["step0", "step1", "step2", "job.execute"], Names());
+        Names(); exported.Names.Clear();
 
         // Two jobs fill the buffer; a third, concurrent job keeps only its root.
         var roots = Enumerable.Range(0, 3).Select(i =>
@@ -71,7 +83,7 @@ public sealed class JobTraceFilterTests : IDisposable
         }).ToList();
         Assert.Equal(2, filter!.BufferedJobs);
         foreach (var root in roots) { Activity.Current = root; root.SetTag("runner.outcome", "handler_failed"); root.Stop(); }
-        Assert.Equal(["child0", "job.execute", "child1", "job.execute", "job.execute"], exported.Names);
+        Assert.Equal(["child0", "job.execute", "child1", "job.execute", "job.execute"], Names());
         Assert.Equal(0, filter.BufferedJobs);
     }
 

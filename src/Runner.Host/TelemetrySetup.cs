@@ -32,7 +32,7 @@ public static class TelemetrySetup
         if (config.GetValue<bool>("Telemetry:AzureMonitor:Enabled"))
         {
             var connectionString = config["Telemetry:AzureMonitor:ConnectionString"] ?? Environment.GetEnvironmentVariable("APPLICATIONINSIGHTS_CONNECTION_STRING");
-            if (WellFormed(connectionString)) azure = connectionString;
+            if (WellFormed(connectionString) && Accepted(connectionString!)) azure = connectionString;
             else warnings.Add("Azure Monitor export is enabled but the connection string is missing or malformed; telemetry stays local.");
         }
         void Azure(AzureMonitorExporterOptions o) { o.ConnectionString = azure; o.DisableOfflineStorage = true; } // no files: retry briefly in memory, then drop
@@ -47,6 +47,8 @@ public static class TelemetrySetup
         });
         // Exported logs are warnings and errors; the console keeps everything and job logs stay in the database.
         builder.Logging.AddFilter<OpenTelemetryLoggerProvider>(null, LogLevel.Warning);
+        // EF Core command logs carry SQL text: never exported.
+        builder.Logging.AddFilter<OpenTelemetryLoggerProvider>("Microsoft.EntityFrameworkCore.Database.Command", LogLevel.None);
         var instance = config["Runner:InstanceName"] ?? Environment.MachineName;
         builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("runner", serviceInstanceId: instance, autoGenerateServiceInstanceId: false))
             .WithTracing(t =>
@@ -55,13 +57,8 @@ public static class TelemetrySetup
                 if (!otlp && azure is null) return;
                 // The exporters sit behind the tail filter: only failed or slow jobs' traces leave the process.
                 var filter = config.GetSection("Telemetry").Get<JobTraceOptions>() ?? new JobTraceOptions();
-                t.AddProcessor(_ =>
-                {
-                    var exporters = new List<BaseProcessor<Activity>>();
-                    if (otlp) exporters.Add(new BatchActivityExportProcessor(new OtlpTraceExporter(new OtlpExporterOptions())));
-                    if (azure is not null) { var o = new AzureMonitorExporterOptions(); Azure(o); exporters.Add(new BatchActivityExportProcessor(new AzureMonitorTraceExporter(o))); }
-                    return new JobTraceFilter(filter, new CompositeProcessor<Activity>(exporters));
-                });
+                if (otlp) t.AddProcessor(_ => new JobTraceFilter(filter, new OtlpTraceExporter(new OtlpExporterOptions())));
+                if (azure is not null) t.AddProcessor(_ => { var o = new AzureMonitorExporterOptions(); Azure(o); return new JobTraceFilter(filter, new AzureMonitorTraceExporter(o)); });
             })
             .WithMetrics(m =>
             {
@@ -77,10 +74,18 @@ public static class TelemetrySetup
     internal static bool WellFormed(string? connectionString)
     {
         if (string.IsNullOrWhiteSpace(connectionString)) return false;
-        var parts = connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-            .Select(x => x.Split('=', 2)).Where(x => x.Length == 2).ToDictionary(x => x[0], x => x[1], StringComparer.OrdinalIgnoreCase);
+        var parts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var pair in connectionString.Split(';', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries).Select(x => x.Split('=', 2)))
+            if (pair.Length != 2 || !parts.TryAdd(pair[0], pair[1])) return false; // a repeated key is ambiguous
         return parts.TryGetValue("InstrumentationKey", out var key) && Guid.TryParse(key, out _) &&
             (!parts.TryGetValue("IngestionEndpoint", out var endpoint) || Uri.TryCreate(endpoint, UriKind.Absolute, out _));
+    }
+
+    /// <summary>The exporter's own parser has the last word: one it rejects turns export off instead of failing startup.</summary>
+    private static bool Accepted(string connectionString)
+    {
+        try { using var probe = new AzureMonitorTraceExporter(new AzureMonitorExporterOptions { ConnectionString = connectionString, DisableOfflineStorage = true }); return true; }
+        catch (Exception) { return false; }
     }
 
     private sealed class StartupWarnings(IReadOnlyList<string> warnings, ILogger logger) : IHostedService

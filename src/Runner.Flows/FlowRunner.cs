@@ -82,9 +82,9 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         private async Task<bool> RenewAsync(string operation, JsonObject request, CancellationToken ct)
         {
             try { await DbQueueAsync(context, operation, request, ct); return true; }
-            catch (RunnerOperationException e) when (e.Code == "dbqueue_lock_lost")
+            catch (RunnerOperationException e) when (e.Code is "dbqueue_lock_lost" or "dbqueue_session_lock_lost")
             {
-                await LogAsync("Warning", $"DbQueue lock renewal stopped: {e.Code}", ct);
+                try { await LogAsync("Warning", $"DbQueue lock renewal stopped: {e.Code}", ct); } catch (Exception) { } // logging never fails the run
                 return false;
             }
             catch (Exception) when (!ct.IsCancellationRequested) { return true; }
