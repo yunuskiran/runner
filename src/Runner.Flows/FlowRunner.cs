@@ -207,6 +207,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return await QueueAsync(s, scope, run, ct);
             case "delay":
                 return await DelayAsync(s, scope, path, run, ct);
+            case "variable":
+                return new JsonObject { ["value"] = scope.Variables.Apply(Text("op"), Text("variable"), s.ContainsKey("value") ? FlowTemplate.Evaluate(s["value"], scope) : null) };
             case "scope":
                 return await ScopeAsync(action, scope, path, run, ct);
             case "switch":

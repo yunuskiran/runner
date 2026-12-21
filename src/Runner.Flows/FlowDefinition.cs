@@ -40,7 +40,7 @@ public sealed class FlowValidationException(string message) : Exception(message)
 public static partial class FlowParser
 {
     public const int MaxActions = 200, MaxDepth = 4, MaxSwitchCases = 20, MaxParallelBranches = 10, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel"];
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable"];
     public const int MaxDelaySeconds = 31 * 86400;
     public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
 
@@ -75,6 +75,7 @@ public static partial class FlowParser
         if (parsed.Count == 0) throw new FlowValidationException("Flow needs at least one action");
         var checkpoints = obj["checkpoints"] is not JsonValue flag || flag.GetValueKind() != JsonValueKind.False;
         var all = Flatten(parsed).ToList();
+        CheckVariableWrites(parsed, concurrent: false, topLevel: true);
         if (all.Any(IsSuspendPoint))
         {
             // A suspended run resumes by replaying checkpoints; receive locks do not survive a suspend.
@@ -128,6 +129,22 @@ public static partial class FlowParser
     /// <summary>Every action, nested ones included, in document order.</summary>
     public static IEnumerable<FlowAction> Flatten(IEnumerable<FlowAction> actions) =>
         actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Children)));
+
+    /// <summary>init only at the top level; set/increment/append never inside parallel or a concurrent foreach.</summary>
+    private static void CheckVariableWrites(IEnumerable<FlowAction> actions, bool concurrent, bool topLevel)
+    {
+        foreach (var a in actions)
+        {
+            if (a.Type == "variable")
+            {
+                var op = a.Settings["op"]?.GetValue<string>();
+                if (op == "init" && !topLevel) throw new FlowValidationException($"Action '{a.Name}': variables are initialized at the top level only");
+                if (op != "init" && concurrent) throw new FlowValidationException($"Action '{a.Name}': variables cannot change inside parallel or a foreach with concurrency above 1");
+            }
+            var inner = concurrent || a.Type == "parallel" || (a.Type == "foreach" && (a.Settings["concurrency"]?.GetValue<int>() ?? 1) > 1);
+            CheckVariableWrites(a.Children, inner, topLevel: false);
+        }
+    }
 
     /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
     public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" ||
@@ -200,6 +217,11 @@ public static partial class FlowParser
             }
             case "fail":
                 Require(Text("code") is { } code && ActionName().IsMatch(code), "'code' must be an identifier");
+                break;
+            case "variable":
+                Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
+                Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
+                Require(Text("op") is "increment" || a.Settings.ContainsKey("value"), "'value' is required");
                 break;
             case "delay":
             {

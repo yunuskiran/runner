@@ -189,4 +189,78 @@ public sealed class FlowControlTests
             """));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"s","type":"scope","actions":[]}]}"""));
     }
+
+    [Fact] public async Task Variables_init_set_increment_append()
+    {
+        var flow = $$$"""
+            {"actions":[
+              {"name":"total","type":"variable","op":"init","variable":"total","value":0},
+              {"name":"names","type":"variable","op":"init","variable":"names","value":[]},
+              {"name":"label","type":"variable","op":"init","variable":"label","value":"n"},
+              {"name":"each","type":"foreach","items":"{{input.items}}","actions":[
+                {"name":"add","type":"variable","op":"increment","variable":"total","value":"{{item.n}}"},
+                {"name":"keep","type":"variable","op":"append","variable":"names","value":"{{item.name}}"},
+                {"name":"tag","type":"variable","op":"append","variable":"label","value":"{{item.n}}"}]},
+              {"name":"rename","type":"variable","op":"set","variable":"label","value":"{{variables.label}}!"},
+              {{{Mail("report", "{{variables.total}} {{variables.names}} {{variables.label}}")}}}
+            ]}
+            """;
+        await Run(flow, JsonNode.Parse("""{"items":[{"n":2,"name":"a"},{"n":3.5,"name":"b"}]}"""));
+        Assert.Equal("5.5 [\"a\",\"b\"] n23.5!", Assert.Single(mail.Sent).Subject);
+    }
+
+    [Fact] public async Task Variables_replay_after_suspend()
+    {
+        var flow = $$$"""
+            {"actions":[
+              {"name":"count","type":"variable","op":"init","variable":"count","value":0},
+              {"name":"one","type":"variable","op":"increment","variable":"count"},
+              {"name":"pause","type":"delay","seconds":60},
+              {"name":"two","type":"variable","op":"increment","variable":"count"},
+              {{{Mail("report", "count {{variables.count}}")}}}
+            ]}
+            """;
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow));
+        clock = start.AddSeconds(61);
+        await Run(flow);
+        Assert.Equal("count 2", Assert.Single(mail.Sent).Subject);
+    }
+
+    [Fact] public void Variables_write_in_parallel_is_rejected()
+    {
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""
+            {"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":0},
+              {"name":"p","type":"parallel","branches":[{"name":"a","actions":[{"name":"x","type":"variable","op":"increment","variable":"v"}]},
+                {"name":"b","actions":[{"name":"y","type":"compose","value":1}]}]}]}
+            """));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""
+            {"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":0},
+              {"name":"e","type":"foreach","items":"{{input.x}}","concurrency":2,"actions":[{"name":"x","type":"variable","op":"set","variable":"v","value":1}]}]}
+            """));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""
+            {"actions":[{"name":"c","type":"condition","if":{"left":1,"op":"equals","right":1},"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":0}]}]}
+            """)); // init only at the top level
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"v","type":"variable","op":"reset","variable":"v"}]}"""));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"9bad","value":0}]}"""));
+    }
+
+    [Fact] public async Task Variables_limits()
+    {
+        var many = string.Join(",", Enumerable.Range(0, 51).Select(i => $$"""{"name":"v{{i}}","type":"variable","op":"init","variable":"v{{i}}","value":0}"""));
+        Assert.Equal("flow_variables_too_large", (await Assert.ThrowsAsync<JobExecutionException>(() => Run($$"""{"actions":[{{many}}]}"""))).Code);
+        var big = $$$"""
+            {"actions":[{"name":"s","type":"variable","op":"init","variable":"s","value":""},
+              {"name":"e","type":"foreach","items":"{{input.items}}","actions":[{"name":"a","type":"variable","op":"append","variable":"s","value":"{{input.chunk}}"}]}]}
+            """;
+        var input = new JsonObject { ["items"] = new JsonArray(Enumerable.Range(0, 70).Select(_ => (JsonNode?)JsonValue.Create(1)).ToArray()), ["chunk"] = new string('x', 1024) };
+        Assert.Equal("flow_variables_too_large", (await Assert.ThrowsAsync<JobExecutionException>(() => Run(big, input))).Code);
+    }
+
+    [Fact] public async Task Variables_unknown_name_fails()
+    {
+        Assert.Equal("flow_variable_unknown", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+            Run("""{"actions":[{"name":"x","type":"variable","op":"set","variable":"nope","value":1}]}"""))).Code);
+        Assert.Equal("flow_variable_not_number", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+            Run("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":"a"},{"name":"x","type":"variable","op":"increment","variable":"v"}]}"""))).Code);
+    }
 }

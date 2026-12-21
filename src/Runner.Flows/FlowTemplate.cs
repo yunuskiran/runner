@@ -1,3 +1,4 @@
+using Runner.Engine;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -15,6 +16,8 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
     private readonly JsonNode? item = itemValue;
     private readonly int? index = itemIndex;
     private readonly Dictionary<string, JsonNode?> actions = new(StringComparer.Ordinal);
+    /// <summary>Run-wide variables, shared by every nested scope.</summary>
+    public FlowVariables Variables { get; } = parentScope?.Variables ?? new FlowVariables();
     public Guid RunId => runId;
     public FlowScope Child(JsonNode? childItem, int childIndex) => new(input, runId, this, childItem, childIndex);
     public void Set(string action, JsonNode? output) => actions[action] = output;
@@ -25,6 +28,7 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
         {
             case "input": value = input; return true;
             case "run": value = new JsonObject { ["id"] = runId.ToString() }; return true;
+            case "variables": value = Variables.Snapshot(); return true;
             case "item": for (var s = this; s is not null; s = s.parent) if (s.index is not null) { value = s.item; return true; } break;
             case "index": for (var s = this; s is not null; s = s.parent) if (s.index is not null) { value = s.index; return true; } break;
         }
@@ -35,6 +39,52 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
     {
         for (var s = this; s is not null; s = s.parent) if (s.actions.TryGetValue(name, out value)) return true;
         value = null; return false;
+    }
+}
+
+/// <summary>
+/// Flow variables: at most 50, 64 KiB in total. Writes are serialized; validation keeps them out of concurrent branches,
+/// so a replay recomputes the same values.
+/// </summary>
+public sealed class FlowVariables
+{
+    public const int MaxVariables = 50, MaxBytes = 64 * 1024;
+    private readonly Dictionary<string, JsonNode?> values = new(StringComparer.Ordinal);
+    private readonly Lock gate = new();
+
+    public JsonObject Snapshot() { lock (gate) return new JsonObject(values.Select(x => KeyValuePair.Create(x.Key, x.Value?.DeepClone()))); }
+
+    public JsonNode? Apply(string op, string name, JsonNode? value)
+    {
+        lock (gate)
+        {
+            if (op == "init")
+            {
+                if (values.ContainsKey(name)) throw new JobExecutionException("flow_variable_exists");
+                values[name] = value?.DeepClone();
+            }
+            else
+            {
+                if (!values.TryGetValue(name, out var current)) throw new JobExecutionException("flow_variable_unknown");
+                values[name] = op switch
+                {
+                    "set" => value?.DeepClone(),
+                    "increment" => Number(current) is { } n && (value is null ? 1m : Number(value)) is { } by
+                        ? JsonValue.Create(n + by) : throw new JobExecutionException("flow_variable_not_number"),
+                    _ => current switch
+                    {
+                        JsonArray list => Append(list, value),
+                        JsonValue text when text.GetValueKind() == JsonValueKind.String => JsonValue.Create(text.GetValue<string>() + FlowTemplate.Format(value)),
+                        _ => throw new JobExecutionException("flow_variable_not_appendable")
+                    }
+                };
+            }
+            if (values.Count > MaxVariables || System.Text.Encoding.UTF8.GetByteCount(Snapshot().ToJsonString()) > MaxBytes)
+                throw new JobExecutionException("flow_variables_too_large");
+            return values[name]?.DeepClone();
+        }
+        static decimal? Number(JsonNode? node) => node is JsonValue v && v.GetValueKind() == JsonValueKind.Number ? v.GetValue<decimal>() : null;
+        static JsonArray Append(JsonArray list, JsonNode? value) { var copy = (JsonArray)list.DeepClone(); copy.Add(value?.DeepClone()); return copy; }
     }
 }
 
