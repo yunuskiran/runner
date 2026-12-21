@@ -66,7 +66,7 @@ Runner runs on several nodes. Any wait must therefore be **durable**:
   - lease and worker cleared; checkpoints kept.
   - A sequential channel lease is released as on completion.
 - The Worker maps the exception to `SuspendAsync`.
-- The process-mode IPC carries the same outcome.
+- Only in-process handlers can suspend (flows are in-process). Process-mode plugins get no suspend in this release.
 - A suspend is not a failure. It writes a journal line "suspended until …" with no alert.
 - `JobExplainer`:
   - `not_due` already covers a suspended job;
@@ -106,7 +106,7 @@ Runner runs on several nodes. Any wait must therefore be **durable**:
   - shape: `{ "signal": name, "timeoutSeconds": n, "onTimeout": "fail"|"continue" }`;
   - the step output is the signal payload (at most 16 KiB).
   - **Signals:**
-    - `POST /api/flows/runs/{jobId}/signals/{name}`, Operator role, audit intent first;
+    - `POST /api/flow-runs/{jobId}/signals/{name}`, Operator role, audit intent first;
     - stored in a new `FlowSignals` table: JobId, Name, PayloadJson, CreatedUtc, unique (JobId, Name), first write wins;
     - wakes the job.
   - The dashboard flow run view shows a pending wait with **Approve** / **Reject** buttons. They send the signals `approve` and `reject` with `{ "by": user }`.
@@ -121,7 +121,7 @@ Runner runs on several nodes. Any wait must therefore be **durable**:
   - The output is the child's result; a failed child fails the step.
   - Depth is limited to 5 levels.
 - **Triggers:**
-  - **Authenticated trigger:** `POST /api/flows/{name}/{version}/run`, Operator role. The body is the input, with an optional `Idempotency-Key` header.
+  - **Authenticated trigger:** `POST /api/flow-runs/{name}/{version}`, Operator role. The body is the input, with an optional `Idempotency-Key` header.
   - **Signed webhook:**
     - endpoint: `POST /hooks/flows/{trigger}`, with no session;
     - triggers are configured by an operator under `Flows:Triggers:<name>` (`Flow`, `Version`, `SecretEnv`); the secret lives in configuration or environment, never in the definition or API responses;
@@ -129,17 +129,14 @@ Runner runs on several nodes. Any wait must therefore be **durable**:
     - signatures older than 5 minutes are refused and comparison is constant-time;
     - body limit 256 KiB;
     - the idempotency key is the signature digest, so a duplicate delivery does not start a second run.
-  - **DbQueue trigger:**
-    - a DbQueue subscription can name a target `flow:name@version`;
-    - the relay enqueues the flow job in the same transaction that consumes the copy, so it happens exactly once inside the Runner DB;
-    - DbQueue only writes a `runner.flow` job and does not reference Flows.
+  - **DbQueue trigger:** already exists. A topic subscription with `targetKind: "flow"` starts a pinned flow version for each message (docs/dbqueue.md), so no new work is needed.
+  - **Endpoint path:** `/api/flow-runs`, because writes under `/api/flows` need the Admin role (`AdminWritePrefixes`).
 
 ### Schema
 - No core schema change: suspend reuses existing columns and the job checkpoint table.
 - **Flows module version 12:**
   - `FlowSignals` table;
   - `Jobs.ParentJobId` is not needed, because the payload carries the parent and the participant reads it.
-- **DbQueue module version 13:** `Subscriptions.TargetFlow` (nullable).
 - Each version gets provider SQL for SQLite, PostgreSQL and SQL Server, plus repeatable-upgrade tests.
 
 ### Designer
