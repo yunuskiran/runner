@@ -54,7 +54,8 @@ public sealed class ChildSpans : IDisposable
 
     public void Dispose() { root?.Dispose(); listener?.Dispose(); }
 
-    private static ChildSpan From(Activity a) => new(SafeName(a.Source == Source ? a.DisplayName : a.Source.Name), a.StartTimeUtc, a.Duration.TotalMilliseconds, a.Status.ToString(),
+    // Runner's own spans keep their fixed operation name (job.child, host.call); a DisplayName set later by plugin code is ignored.
+    private static ChildSpan From(Activity a) => new(SafeName(a.Source == Source ? a.OperationName : a.Source.Name), a.StartTimeUtc, a.Duration.TotalMilliseconds, a.Status.ToString(),
         a.TagObjects.Where(t => Allowed(t.Key) && t.Value is not null).Take(MaxTags).ToDictionary(t => t.Key, t => Trim(t.Value!.ToString()!, MaxValue)));
 
     private static bool Allowed(string key) => key.StartsWith("runner.", StringComparison.Ordinal) || AllowedTags.Contains(key);

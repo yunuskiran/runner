@@ -260,6 +260,29 @@ public sealed partial class StoreTests
         Assert.Single(await Messages("work")); // The stale lock is not settled by this run.
     }
 
+    [Fact] public async Task Flow_keeps_an_empty_session_locked_for_the_whole_run()
+    {
+        await CreateQueue("orders", session: true); await SetLockSeconds("orders", 5);
+        await Add(attempts: 3);
+        var api = new FakeApi
+        {
+            OnCall = async () => // No messages yet, but the run owns session s1 until it ends.
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+                await using var db = factory.CreateDbContext();
+                var row = await db.Set<DbQueueSessionRow>().SingleAsync(x => x.SessionId == "s1");
+                Assert.True(row.LockedUntilUtc > DateTime.UtcNow, "the session lock lapsed while the run still owned it");
+            }
+        };
+        const string flow = """
+            {"actions":[
+              {"name":"r","type":"dbqueue","operation":"receive","queue":"orders","sessionId":"s1"},
+              {"name":"list","type":"http","connection":"shop","path":"/orders"}
+            ]}
+            """;
+        Assert.True(await RunFlow(flow, null, null, api: api));
+    }
+
     [Fact] public async Task Flow_session_lock_renewal_stops_after_session_lock_lost()
     {
         await CreateQueue("orders", session: true); await SetLockSeconds("orders", 5); await Publish("orders", "m1", session: "s1");

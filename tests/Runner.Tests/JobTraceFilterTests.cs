@@ -109,6 +109,25 @@ public sealed class JobTraceFilterTests : IDisposable
         }
     }
 
+    [Fact] public void Spans_ending_with_their_root_leave_nothing_buffered()
+    {
+        Start();
+        for (var round = 0; round < 3000; round++)
+        {
+            Activity.Current = null;
+            var root = source.StartActivity("job.execute")!;
+            var child = source.StartActivity("child")!;
+            Activity.Current = null;
+            using var ready = new Barrier(2);
+            var ending = new Thread(() => { ready.SignalAndWait(); child.Stop(); });
+            ending.Start();
+            ready.SignalAndWait();
+            root.SetTag("runner.outcome", "succeeded"); root.Stop();
+            ending.Join();
+        }
+        Assert.Equal(0, filter!.BufferedJobs); // a span racing its root's end must not leave an entry behind
+    }
+
     [Fact] public void Job_span_tags_carry_ids_type_attempt_and_outcome()
     {
         var job = new Runner.Engine.Job { Id = Guid.NewGuid(), Type = "echo", Attempts = 2, Payload = "{}" };

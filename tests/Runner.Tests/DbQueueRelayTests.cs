@@ -242,6 +242,32 @@ public sealed partial class StoreTests
         Assert.Equal(JobState.DeadLetter, (await check.Jobs.SingleAsync(x => x.Id == dead["m1"])).State);
     }
 
+    private sealed class CountingFactory(IDbContextFactory<RunnerDb> inner) : IDbContextFactory<RunnerDb>
+    {
+        public int Created;
+        public RunnerDb CreateDbContext() { Interlocked.Increment(ref Created); return inner.CreateDbContext(); }
+    }
+
+    [Fact] public async Task Requeue_all_tries_a_busy_session_once_per_call()
+    {
+        await CreateQueue("orders", DbQueueKinds.Topic, session: true);
+        await Subscribe("orders", "a");
+        for (var i = 1; i <= 6; i++) await Publish("orders", $"m{i}", session: "s1");
+        var work = new DbQueueWork();
+        var jobs = new JobStore(factory, participants: [new DbQueueParticipant(work)]);
+        for (var i = 0; i < 5; i++) // m1..m5 dead-letter one after another; m6 then holds the session.
+        {
+            await Drain(Relay(work), now);
+            await using (var db = factory.CreateDbContext()) await db.Jobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.MaxAttempts, 1));
+            Assert.True(await jobs.CompleteAsync((await jobs.ClaimAsync("w", now, TimeSpan.FromSeconds(30), default))!, now, "boom", default));
+        }
+        await Drain(Relay(work), now);
+        var counting = new CountingFactory(factory);
+        var admin = new DbQueueAdmin(counting, new DbQueueStore(factory, new DbQueueWork()));
+        Assert.Equal(new BulkResult(0, 5), (BulkResult)(await admin.RequeueAllAsync("orders")).Body!);
+        Assert.True(counting.Created <= 3, $"{counting.Created} database contexts for one busy session"); // not one transaction per job
+    }
+
     [Fact] public async Task Package_subscriptions_wait_while_packages_are_disabled()
     {
         await CreateQueue("events", DbQueueKinds.Topic);

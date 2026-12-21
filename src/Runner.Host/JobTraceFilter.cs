@@ -36,12 +36,15 @@ public sealed class JobTraceFilter(JobTraceOptions options, BaseExporter<Activit
 
     public int BufferedJobs => Volatile.Read(ref buffered);
 
-    private Trace Open(ActivityTraceId id)
+    private Trace Open(Activity root, ActivityTraceId id)
     {
         if (traces.TryGetValue(id, out var open)) return open;
         lock (gate)
         {
             if (traces.TryGetValue(id, out open)) return open;
+            // The root may have ended (and been judged) since RunningRoot: an entry now would never be removed.
+            // Activity.Stop sets IsStopped before the root reaches OnExport, whose removal takes this same lock.
+            if (root.IsStopped) return Full;
             open = buffered < options.MaxBufferedJobs ? new Trace() : Full;
             if (!ReferenceEquals(open, Full)) buffered++;
             traces[id] = open;
@@ -64,8 +67,8 @@ public sealed class JobTraceFilter(JobTraceOptions options, BaseExporter<Activit
     {
         if (!IsRoot(data))
         {
-            if (RunningRoot(data) is null) return; // outside a job, or its root already ended
-            var open = Open(data.TraceId);
+            if (RunningRoot(data) is not { } root) return; // outside a job, or its root already ended
+            var open = Open(root, data.TraceId);
             if (!ReferenceEquals(open, Full))
                 lock (open) { if (open.Spans.Count < options.MaxSpansPerJob) open.Spans.Add(data); else open.Dropped++; }
             return;

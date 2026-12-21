@@ -32,6 +32,18 @@ public sealed class ChildSpansTests
         Assert.Equal(["Company.Plugin", "job.child"], sent.Select(s => s.Name).Order());
     }
 
+    [Fact] public async Task Renamed_runner_spans_do_not_keep_the_new_name()
+    {
+        var parent = new ActivityContext(ActivityTraceId.CreateRandom(), ActivitySpanId.CreateRandom(), ActivityTraceFlags.Recorded);
+        var sent = new List<ChildSpan>();
+        using (var spans = new ChildSpans($"00-{parent.TraceId}-{parent.SpanId}-01"))
+        {
+            using (var call = spans.HostCall("dbqueue.send")!) call.DisplayName = "order-123"; // plugin code renamed Activity.Current
+            await spans.FlushAsync(m => { sent.Add(JsonSerializer.Deserialize<ChildSpan>(m.Data!)!); return Task.CompletedTask; }, "succeeded");
+        }
+        Assert.Equal(["host.call", "job.child"], sent.Select(s => s.Name).Order());
+    }
+
     [Fact] public void Parent_replaces_names_outside_the_safe_pattern()
     {
         using var root = new Activity("job.execute").SetIdFormat(ActivityIdFormat.W3C).Start();

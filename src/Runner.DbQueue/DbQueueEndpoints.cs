@@ -220,7 +220,7 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
         // A session topic keeps one delivery in flight per session: the retried job must take the session back first.
         if (await db.Set<DbQueueEntity>().AnyAsync(x => x.Name == name && x.RequiresSession, ct) && DbQueueRelay.DeliverySessionId(job) is { } session &&
             !await DbQueueRelay.TakeSessionAsync(factory, db, name, Guid.ParseExact(job.IdempotencyKey!.Substring(8, 32), "N"), session, job.Id, now, ct))
-            return AdminOutcome.Error(409, "The session has another delivery in flight; retry after it finishes");
+            return SessionBusy;
         n = await db.Jobs.Where(x => x.Id == id && x.State == JobState.DeadLetter)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, JobState.Pending).SetProperty(x => x.Attempts, 0).SetProperty(x => x.AvailableUtc, now)
                 .SetProperty(x => x.FinishedUtc, (DateTime?)null).SetProperty(x => x.CancellationRequested, false)
@@ -242,6 +242,15 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
 
     public const int BulkBatch = 1000;
     private static readonly AdminOutcome QueueFull = AdminOutcome.Error(409, "The job queue is full");
+    private static readonly AdminOutcome SessionBusy = AdminOutcome.Error(409, "The session has another delivery in flight; retry after it finishes");
+
+    /// <summary>The subscription and session of a delivery job, read by primary key without a transaction.</summary>
+    private static async Task<(string Subscription, string Session)?> DeliverySessionAsync(RunnerDb db, Guid id, CancellationToken ct)
+    {
+        var job = await db.Jobs.AsNoTracking().Where(x => x.Id == id).Select(x => new Job { Type = x.Type, Payload = x.Payload, IdempotencyKey = x.IdempotencyKey })
+            .SingleOrDefaultAsync(ct);
+        return job?.IdempotencyKey is { Length: >= 40 } key && DbQueueRelay.DeliverySessionId(job) is { } session ? (key.Substring(8, 32), session) : null;
+    }
     private static Task<int> RequeueMessagesAsync(IQueryable<DbQueueMessage> messages, DateTime now, CancellationToken ct) =>
         messages.ExecuteUpdateAsync(s => s.SetProperty(x => x.State, DbQueueStates.Ready).SetProperty(x => x.DeliveryCount, 0)
             .SetProperty(x => x.DeadLetterReason, (string?)null).SetProperty(x => x.VisibleUtc, now)
@@ -278,12 +287,16 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
             {
                 var jobs = await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).AsNoTracking().Where(x => x.State == JobState.DeadLetter).OrderBy(x => x.FinishedUtc)
                     .Select(x => x.Id).Take(BulkBatch - processed).ToListAsync(ct);
+                // A busy session is tried once per call: its later jobs are skipped without a transaction. Other sessions still get
+                // their retries; skipped jobs stay in `remaining` for a later call.
+                var busy = new HashSet<(string Subscription, string Session)>();
                 foreach (var job in jobs)
                 {
+                    if (busy.Count > 0 && await DeliverySessionAsync(db, job, ct) is { } held && busy.Contains(held)) continue;
                     var outcome = await RequeueAsync(name, job, ct);
                     if (outcome.Status == 204) processed++;
                     else if (ReferenceEquals(outcome, QueueFull)) break; // the rest stays for a later call
-                    // A busy session (or a job that changed meanwhile) is skipped; other sessions still get their retries.
+                    else if (ReferenceEquals(outcome, SessionBusy) && await DeliverySessionAsync(db, job, ct) is { } taken) busy.Add(taken);
                 }
             }
         }
