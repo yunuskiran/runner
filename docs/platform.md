@@ -253,3 +253,23 @@ AppMetrics
 ```
 
 Alerting on these queries is not set up by Runner. The built-in alert inbox and its webhook are unchanged.
+
+## 10. Why a job is not running
+
+`GET /api/jobs/{id}/why` (Viewer and above) re-reads the job and the state around it and answers in one sentence. The dashboard shows the same sentence in the job details dialog. The answer is a read-only explanation computed at request time; it does not record why a past claim skipped the job.
+
+| Code | Meaning |
+| --- | --- |
+| `finished` | Succeeded, dead-lettered (with its error code) or cancelled |
+| `running` | Running on a node; the lease expiry is shown |
+| `lease_expired` | The lease ran out; the next claim recovers it |
+| `cancellation_requested` | Cancellation was requested; it will not start again |
+| `attempts_exhausted` | Attempts reached the limit |
+| `waiting_for_dependency` | A workflow step it depends on has not succeeded (`detail.waitingFor`), or the scheduler promotes or cancels it on its next cycle |
+| `not_due` | Scheduled or retrying later |
+| `package_disabled` | Packages are disabled, or the package is paused or has no active channel |
+| `package_sequential_busy`, `package_concurrency_full` | Package channel limits |
+| `no_live_node`, `no_capable_node`, `all_nodes_draining` | Placement blockers (checked only when nodes are registered) |
+| `ready` | Eligible now; `detail.ahead` counts eligible jobs ahead (an upper bound, capped at 1000) |
+
+When several things block a job, `code` and `message` name the first and `blockers` lists all of them. Responses never include the payload, error messages or connection details.

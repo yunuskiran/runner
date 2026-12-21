@@ -508,6 +508,7 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | GET | `/api/resources` | List safe resource metadata and webhook configuration status |
 | GET | `/api/jobs/{id}/logs?page=0` | List 100 centralized log entries per page |
 | GET | `/api/jobs/{id}/attempts` | Inspect up to 100 latest execution attempts |
+| GET | `/api/jobs/{id}/why` | One-sentence reason the job is or is not running, with every blocker ([codes](docs/platform.md#10-why-a-job-is-not-running)) |
 | GET | `/api/reports/summary`, `/api/reports/summary.csv` | Execution report by type/outcome |
 | GET | `/api/alerts?page=0` | List 50 alerts per page |
 | POST | `/api/alerts/{id}/acknowledge` | Acknowledge an incident |
