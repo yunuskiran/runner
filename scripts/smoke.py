@@ -112,6 +112,14 @@ with tempfile.TemporaryDirectory() as tmp:
             print('PASS: DbQueue roles (Admin definitions, Operator test send, Viewer read-only), duplicate window, flow receive completes on success, body-free audit')
         assert request('/api/jobs','POST',{},headers={'X-Runner-Request':''})[0]==400
         scripting = os.environ.get('SMOKE_SCRIPTING', 'false').lower() == 'true'
+        # Durable flow delay: the job suspends (keeping its only attempt) and any worker resumes it.
+        delay_flow='smoke.delay.'+secrets.token_hex(4)
+        assert request('/api/flows','POST',{'name':delay_flow,'version':1,'definition':{'actions':[{'name':'pause','type':'delay','seconds':2},{'name':'done','type':'compose','value':'ok'}]}})[0]==201
+        code, delayed=request('/api/jobs','POST',{'type':'runner.flow','payload':{'flow':delay_flow,'version':1},'maxAttempts':1}); assert code==201,delayed
+        done=wait_job(delayed['id'],'Succeeded',30)
+        assert done['attempts']==1, done
+        assert 'Suspended until' in json.dumps(request(f"/api/jobs/{delayed['id']}/logs")[1])
+        print('PASS: durable flow delay suspends and resumes without using an attempt')
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting

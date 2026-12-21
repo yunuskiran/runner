@@ -29,7 +29,8 @@ public sealed class FlowValidationException(string message) : Exception(message)
 public static partial class FlowParser
 {
     public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue"];
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay"];
+    public const int MaxDelaySeconds = 31 * 86400;
 
     [GeneratedRegex("^[A-Za-z][A-Za-z0-9_]{0,63}$")] public static partial Regex ActionName();
     [GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex FlowName();
@@ -47,6 +48,14 @@ public static partial class FlowParser
         var parsed = ParseList(actions, 1, ref count, new HashSet<string>(StringComparer.Ordinal));
         if (parsed.Count == 0) throw new FlowValidationException("Flow needs at least one action");
         var checkpoints = obj["checkpoints"] is not JsonValue flag || flag.GetValueKind() != JsonValueKind.False;
+        var all = Flatten(parsed).ToList();
+        if (all.Any(IsSuspendPoint))
+        {
+            // A suspended run resumes by replaying checkpoints; receive locks do not survive a suspend.
+            if (!checkpoints) throw new FlowValidationException("Suspend points need checkpoints: remove \"checkpoints\": false");
+            if (all.Any(x => x.Type == "dbqueue" && x.Settings["operation"]?.GetValue<string>() == "receive"))
+                throw new FlowValidationException("A flow with a dbqueue receive cannot have suspend points (delay, wait, child flow, long retry)");
+        }
         return new FlowDocument(parsed, checkpoints);
     }
 
@@ -71,6 +80,13 @@ public static partial class FlowParser
         }
         return result;
     }
+
+    /// <summary>Every action, nested ones included, in document order.</summary>
+    public static IEnumerable<FlowAction> Flatten(IEnumerable<FlowAction> actions) =>
+        actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Actions)).Concat(Flatten(a.Else)));
+
+    /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
+    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay";
 
     private static void ValidateAction(FlowAction a)
     {
@@ -140,6 +156,16 @@ public static partial class FlowParser
             case "fail":
                 Require(Text("code") is { } code && ActionName().IsMatch(code), "'code' must be an identifier");
                 break;
+            case "delay":
+            {
+                var seconds = a.Settings["seconds"];
+                var until = Text("until");
+                Require((seconds is null) != (until is null), "needs exactly one of 'seconds' or 'until'");
+                Require(seconds is null || (seconds is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) && n is >= 1 and <= MaxDelaySeconds),
+                    $"'seconds' must be a number 1–{MaxDelaySeconds}");
+                Require(until is null || until.Length > 0, "'until' must be a time or an expression that yields one");
+                break;
+            }
         }
         if (a.Type is not ("condition" or "foreach") && (a.Actions.Count > 0 || a.Else.Count > 0))
             throw new FlowValidationException($"Action '{a.Name}': only condition and foreach may nest actions");

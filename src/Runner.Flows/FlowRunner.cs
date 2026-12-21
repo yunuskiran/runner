@@ -11,8 +11,10 @@ namespace Runner.Flows;
 /// (condition, foreach) and compose are recomputed deterministically from those outputs. Delivery to external systems
 /// remains at least once: a crash between a side effect and its checkpoint repeats that one action.
 /// </summary>
-public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database)
+public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database, ClusterClock? clusterClock = null)
 {
+    /// <summary>Current UTC time for suspend points; the sampled cluster clock in the host.</summary>
+    public Func<DateTime> Clock { get; init; } = () => clusterClock?.UtcNow ?? DateTime.UtcNow;
     public const int MaxForeachItems = 10000, MaxCheckpointBytes = 256 * 1024;
     private static readonly string[] Checkpointed = ["http", "database", "mail"];
 
@@ -22,6 +24,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             ? await load(ct) : new Dictionary<string, string>();
         var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context);
         try { await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct); }
+        catch (FlowSuspended suspended) { throw new JobSuspendedException(suspended.ResumeAt, suspended.Path); }
         finally { await run.StopRenewalsAsync(); }
         return new JsonObject { ["status"] = "Succeeded", ["executedActions"] = run.Executed, ["replayedActions"] = run.Replayed };
     }
@@ -49,6 +52,13 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             var json = new JsonObject { ["output"] = output?.DeepClone() }.ToJsonString();
             if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxCheckpointBytes) throw new JobExecutionException("flow_output_too_large");
             await save(path, json, ct);
+        }
+        /// <summary>The raw checkpoint a suspend point recorded in an earlier attempt, if any.</summary>
+        public JsonNode? Pending(string path) => saved.TryGetValue(path, out var json) ? JsonNode.Parse(json) : null;
+        public async Task SavePendingAsync(string path, JsonNode value, CancellationToken ct)
+        {
+            if (save is null) throw new JobExecutionException("flow_checkpoints_required");
+            await save(path, value.ToJsonString(), ct);
         }
         public Task LogAsync(string level, string message, CancellationToken ct) => context.WriteLogAsync?.Invoke(level, message, ct) ?? Task.CompletedTask;
 
@@ -147,8 +157,15 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 if (items.Count > MaxForeachItems) throw new JobExecutionException("flow_foreach_too_many_items");
                 var concurrency = s["concurrency"]?.GetValue<int>() ?? 1;
                 var snapshot = items.Select(x => x?.DeepClone()).ToArray();
+                // Every item runs until it finishes or suspends; the step then suspends until the earliest resume time.
+                var suspends = new System.Collections.Concurrent.ConcurrentBag<FlowSuspended>();
                 await Parallel.ForEachAsync(Enumerable.Range(0, snapshot.Length), new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = ct },
-                    async (index, token) => await RunListAsync(action.Actions, scope.Child(snapshot[index], index), $"{path}[{index}].", run, token));
+                    async (index, token) =>
+                    {
+                        try { await RunListAsync(action.Actions, scope.Child(snapshot[index], index), $"{path}[{index}].", run, token); }
+                        catch (FlowSuspended suspended) { suspends.Add(suspended); }
+                    });
+                if (FlowSuspended.Earliest(suspends) is { } first) throw first;
                 return new JsonObject { ["count"] = snapshot.Length };
             }
             case "http":
@@ -183,8 +200,38 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             }
             case "dbqueue":
                 return await QueueAsync(s, scope, run, ct);
+            case "delay":
+                return await DelayAsync(s, scope, path, run, ct);
             default: throw new JobExecutionException("flow_unknown_action");
         }
+    }
+
+    /// <summary>
+    /// A durable delay. The first time it is reached the resume time is recorded as a checkpoint and the run suspends;
+    /// on every later replay the recorded time decides, so an early wake suspends again until the same time.
+    /// </summary>
+    private async Task<JsonNode?> DelayAsync(JsonObject s, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        var now = Clock();
+        DateTime resumeAt;
+        if (run.Pending(path)?["resumeAt"]?.GetValue<DateTime>() is { } recorded) resumeAt = DateTime.SpecifyKind(recorded, DateTimeKind.Utc);
+        else
+        {
+            if (s["seconds"] is JsonValue seconds) resumeAt = now.AddSeconds(seconds.GetValue<int>());
+            else
+            {
+                var value = FlowTemplate.EvaluateString(s["until"]!.GetValue<string>(), scope);
+                if (value is not JsonValue text || text.GetValueKind() != JsonValueKind.String ||
+                    !DateTime.TryParse(text.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture,
+                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var until))
+                    throw new JobExecutionException("flow_delay_invalid_time");
+                if (until > now.AddSeconds(FlowParser.MaxDelaySeconds)) throw new JobExecutionException("flow_delay_too_long");
+                resumeAt = DateTime.SpecifyKind(until, DateTimeKind.Utc);
+            }
+            if (resumeAt > now) await run.SavePendingAsync(path, new JsonObject { ["resumeAt"] = resumeAt }, ct);
+        }
+        if (resumeAt > now) throw new FlowSuspended(resumeAt, path);
+        return new JsonObject { ["resumedAt"] = resumeAt };
     }
 
     /// <summary>
@@ -289,4 +336,12 @@ public sealed class FlowJobHandler(IDbContextFactory<RunnerDb> factory, FlowRunn
         var result = await runner.RunAsync(document, input, context, ct);
         context.ReportResult?.Invoke(result.ToJsonString());
     }
+}
+
+/// <summary>Unwinds a run to its suspend point; never caught by scope, catch or retry.</summary>
+internal sealed class FlowSuspended(DateTime resumeAt, string path) : Exception($"Suspended at {path}")
+{
+    public DateTime ResumeAt { get; } = resumeAt;
+    public string Path { get; } = path;
+    public static FlowSuspended? Earliest(IEnumerable<FlowSuspended> suspends) => suspends.OrderBy(x => x.ResumeAt).ThenBy(x => x.Path, StringComparer.Ordinal).FirstOrDefault();
 }
