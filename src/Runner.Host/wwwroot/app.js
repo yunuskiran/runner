@@ -34,7 +34,7 @@ async function act(fn, message) {try{await fn();status(message);await refresh();
 $('dispatch').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),maxAttempts:Number($('attempts').value),delaySeconds:Number($('delay').value),idempotencyKey:$('key').value||null,queue:$('job-queue').value,priority:Number($('job-priority').value)}),'Job accepted.');};
 $('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value}),'Schedule created.');};
 $('rows').onclick=e=>{const b=e.target.closest('[data-action]');if(!b)return;
-  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,logs,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/logs`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts,logs},null,2);$('job-detail').showModal();},'Job details loaded.');
+  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,logs,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/logs`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);showWaits(b.dataset.id,job.type==='runner.flow'?await api(`/flow-runs/${b.dataset.id}/waits`).catch(()=>[]):[]);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts,logs},null,2);$('job-detail').showModal();},'Job details loaded.');
   else act(()=>api(`/jobs/${b.dataset.id}/${b.dataset.action}`,'POST'),'Operation accepted.');
 };
 $('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(b&&confirm('Delete this schedule?'))act(()=>api(`/schedules/${b.dataset.schedule}`,'DELETE'),'Schedule deleted.');};
@@ -44,12 +44,20 @@ api('/handlers').then(h=>{$('handler').innerHTML=h.map(x=>`<option>${esc(x)}</op
 setInterval(()=>{if(!document.hidden)refresh();},15000);
 
 $('close-detail').onclick=()=>$('job-detail').close();
-$('job-detail').addEventListener('close',()=>{$('job-why').hidden=true;});
+$('job-detail').addEventListener('close',()=>{$('job-why').hidden=true;$('job-waits').hidden=true;});
 // "Why isn't it running?" banner: text only (never innerHTML); extra blockers listed under the first.
 function showWhy(why){if(!why){$('job-why').hidden=true;return;}const box=$('job-why'),category={finished:'finished',running:'running',lease_expired:'running',ready:'waiting',not_due:'waiting',waiting_for_dependency:'waiting'}[why.code]||'blocked';
   box.className='why why-'+category;$('job-why-message').textContent=why.message;const list=$('job-why-blockers');list.replaceChildren();
   if(why.blockers.length>1)for(const blocker of why.blockers.slice(1)){const li=document.createElement('li');li.textContent=blocker.message;list.append(li);}
   box.hidden=false;}
+
+// Open approvals of a flow run: Operators answer the waiting step; the decision travels as the signal payload.
+function showWaits(jobId,waits){const box=$('job-waits');box.replaceChildren();
+  for(const wait of waits){const row=document.createElement('div'),text=document.createElement('strong');text.textContent=`Step "${wait.path}" waits for a decision until ${new Date(wait.timeoutUtc).toLocaleString()}`;row.append(text,' ');
+    if(sessionRoles?.includes('Operator'))for(const [label,decision] of [['Approve','approve'],['Reject','reject']]){const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=label;
+      button.onclick=()=>act(async()=>{await api(`/flow-runs/${jobId}/signals/${encodeURIComponent(wait.signal)}`,'POST',{decision});$('job-detail').close();},`Decision sent: ${label.toLowerCase()}.`);row.append(button,' ');}
+    box.append(row);}
+  box.hidden=!waits.length;}
 
 async function refreshOperations() {
   const [report,alerts]=await Promise.all([api('/reports/summary?hours=24'),api(`/alerts?page=${alertPage}`)]);

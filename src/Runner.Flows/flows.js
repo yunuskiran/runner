@@ -2,7 +2,7 @@
 // The visual designer edits the same definition object the JSON view shows; the server validates either way.
 (() => {
   mountModule('flows', '⟴ Flows', `<section id="flows" class="panel">
-<div class="section-title"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, conditions, database commands, mail and DbQueue messages · each run is a durable, checkpointed job</p></div><button id="flows-refresh" class="secondary" type="button">Refresh</button></div>
+<div class="section-title"><div><h2>Automation flows</h2><p>Chain HTTP calls, loops, branches, waits, approvals, database commands, mail and DbQueue messages · each run is a durable, checkpointed job</p></div><button id="flows-refresh" class="secondary" type="button">Refresh</button></div>
 <p>Connections this server can use: <span id="flow-connections">Loading…</span></p>
 <div class="fd-toolbar"><label>Start from a template<select id="flow-template"></select></label>
 <div class="fd-modes" role="tablist" aria-label="Editor"><button id="flow-mode-designer" class="secondary active" type="button" role="tab" aria-selected="true">Designer</button><button id="flow-mode-json" class="secondary" type="button" role="tab" aria-selected="false">JSON</button></div></div>
@@ -13,7 +13,7 @@
 </div>
 <div id="flow-json" hidden><label>Definition · JSON<textarea id="flow-definition" class="code-editor" rows="18" spellcheck="false"></textarea></label></div>
 <div class="function-grid"><form id="flow-form"><div class="form-row"><label>Flow name<input id="flow-name" value="orders.sync" pattern="[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}" maxlength="120" required></label><label>New version<input id="flow-version" type="number" min="1" max="1000000" value="1" required></label></div><div class="form-row"><button id="flow-validate" type="button" class="secondary">Validate</button><button id="flow-register">Register version →</button></div><pre id="flow-diagnostics" role="status"></pre></form>
-<div class="function-run"><h3>Run or schedule a version</h3><label>Selected flow<input id="selected-flow" readonly placeholder="Register or select a version"></label><label>Input · JSON object<textarea id="flow-input" rows="4" spellcheck="false">{}</textarea></label><label>Max attempts<input id="flow-attempts" type="number" min="1" max="100" value="3"></label><button id="flow-run" type="button" disabled>Run now →</button><h3>Schedule</h3><div class="form-row"><label>Cron · five fields<input id="flow-cron" maxlength="120" placeholder="0 6 * * *"></label><label>Time zone<input id="flow-timezone" maxlength="120" value="UTC"></label></div><label>Interval · seconds, used when cron is empty<input id="flow-interval" type="number" min="10" max="31536000" value="3600"></label><button id="flow-schedule" type="button" disabled>Add schedule</button><p>Versions are immutable and pinned when a run is queued. Completed HTTP, database and mail steps are checkpointed, so a retried run skips them; external side effects are still at least once.</p></div></div>
+<div class="function-run"><h3>Run or schedule a version</h3><label>Selected flow<input id="selected-flow" readonly placeholder="Register or select a version"></label><label>Input · JSON object<textarea id="flow-input" rows="4" spellcheck="false">{}</textarea></label><label>Max attempts<input id="flow-attempts" type="number" min="1" max="100" value="3"></label><button id="flow-run" type="button" disabled>Run now →</button><h3>Schedule</h3><div class="form-row"><label>Cron · five fields<input id="flow-cron" maxlength="120" placeholder="0 6 * * *"></label><label>Time zone<input id="flow-timezone" maxlength="120" value="UTC"></label></div><label>Interval · seconds, used when cron is empty<input id="flow-interval" type="number" min="10" max="31536000" value="3600"></label><button id="flow-schedule" type="button" disabled>Add schedule</button><p>Versions are immutable and pinned when a run is queued. Finished HTTP, database, mail, wait and child flow steps are checkpointed, so a retried run skips them; external side effects are still at least once.</p></div></div>
 <div class="table-wrap"><table><thead><tr><th>FLOW</th><th>VERSION</th><th>STATE / DEFINITION HASH</th><th>ACTIONS</th></tr></thead><tbody id="flow-rows"></tbody></table></div><div class="pager"><button id="flows-prev" class="secondary" type="button">← Previous</button><span id="flows-page"></span><button id="flows-next" class="secondary" type="button">Next →</button></div></section>`);
 
   let flowPage = 0, selectedFlow = null, connections = [], queues = [], mode = 'designer';
@@ -53,8 +53,20 @@
     condition: {icon: '◇', label: 'Condition', hint: 'Branch on a comparison', create: () => ({if: {left: '', op: 'equals', right: ''}, actions: [], else: []})},
     compose: {icon: '{ }', label: 'Compose', hint: 'Build a value for later steps', create: () => ({value: ''})},
     fail: {icon: '■', label: 'Stop with error', hint: 'Fail the run with a code', create: () => ({code: 'stopped'})},
-    dbqueue: {icon: '⇶', label: 'DbQueue', hint: 'Send to, receive from or dead-letter a Runner queue', create: () => queueFields('send', queues[0]?.name ?? '')}
+    dbqueue: {icon: '⇶', label: 'DbQueue', hint: 'Send to, receive from or dead-letter a Runner queue', create: () => queueFields('send', queues[0]?.name ?? '')},
+    delay: {icon: '◷', label: 'Delay', hint: 'Pause the run without holding a worker', create: () => ({seconds: 60})},
+    wait: {icon: '✋', label: 'Wait for approval', hint: 'Pause until someone approves or a signal arrives', create: () => ({signal: uniqueSignal(), timeoutSeconds: 86400, onTimeout: 'fail'})},
+    switch: {icon: '⑂', label: 'Switch', hint: 'Pick one branch by value', create: () => ({on: '', cases: [{value: '', actions: []}], default: []})},
+    parallel: {icon: '⫴', label: 'Parallel', hint: 'Run branches at the same time', create: () => ({branches: [{name: 'branch1', actions: []}, {name: 'branch2', actions: []}]})},
+    scope: {icon: '⛨', label: 'Try / catch', hint: 'Handle a failed step, always clean up', create: () => ({actions: [], catch: [], finally: []})},
+    variable: {icon: 'x', label: 'Variable', hint: 'Keep a value that later steps change', create: () => ({op: 'init', variable: 'value1', value: ''})},
+    flow: {icon: '⟴', label: 'Child flow', hint: 'Run another flow version and wait for it', create: () => ({flow: '', version: 1, input: {}})}
   };
+  function uniqueSignal() {
+    const used = new Set([...walk(model.actions)].map(x => x.action.signal));
+    if (!used.has('approve')) return 'approve';
+    let i = 2; while (used.has('approve' + i)) i++; return 'approve' + i;
+  }
   // Each operation keeps only its own fields, so switching operation never leaves stale settings in the definition.
   function queueFields(operation, queue) {
     if (operation === 'receive') return {operation, queue, maxMessages: 10, maxWaitSeconds: 0};
@@ -70,7 +82,19 @@
   let model = {actions: []}, selected = null, dragging = null, lastField = null;
   const ids = new WeakMap(); let nextId = 1;
   const idOf = a => { if (!ids.has(a)) ids.set(a, 'a' + nextId++); return ids.get(a); };
-  const children = a => a.type === 'foreach' ? [a.actions ??= []] : a.type === 'condition' ? [a.actions ??= [], a.else ??= []] : [];
+  // Every nested step list of a container: key (its place in the definition), title on the canvas, and the list itself.
+  function branches(a) {
+    switch (a.type) {
+      case 'foreach': return [{key: 'actions', title: 'For each item', list: a.actions ??= []}];
+      case 'condition': return [{key: 'actions', title: 'If true', list: a.actions ??= []}, {key: 'else', title: 'Otherwise', list: a.else ??= []}];
+      case 'scope': return [{key: 'actions', title: 'Try', list: a.actions ??= []}, {key: 'catch', title: 'If a step fails', list: a.catch ??= []}, {key: 'finally', title: 'Always, at the end', list: a.finally ??= []}];
+      case 'switch': return [...(a.cases ??= []).map((c, i) => ({key: String(i), title: `Equals ${show(c.value) || '(empty)'}`, list: c.actions ??= []})), {key: 'default', title: 'Otherwise', list: a.default ??= []}];
+      case 'parallel': return (a.branches ??= []).map((b, i) => ({key: String(i), title: b.name, list: b.actions ??= []}));
+      default: return [];
+    }
+  }
+  const children = a => branches(a).map(b => b.list);
+  const nestedKeys = ['actions', 'else', 'catch', 'finally', 'default', 'cases', 'branches'];
   function* walk(list, ancestors = []) { for (const a of list) { yield {action: a, list, ancestors}; for (const c of children(a)) yield* walk(c, [...ancestors, a]); } }
   const find = a => { for (const x of walk(model.actions)) if (x.action === a) return x; return null; };
   const count = () => [...walk(model.actions)].length;
@@ -80,14 +104,16 @@
     const used = new Set([...walk(model.actions)].map(x => x.action.name));
     let i = 1; while (used.has(type + i)) i++; return type + i;
   }
-  // The stored definition drops empty condition branches; foreach keeps its (validated) list.
+  // The stored definition drops empty optional branches; required lists stay so the server can validate them.
   function clean(list) {
     return list.map(a => {
       const copy = {...a};
-      for (const key of ['actions', 'else']) {
+      for (const key of ['actions', 'else', 'catch', 'finally', 'default']) {
         if (!Array.isArray(a[key])) continue;
-        if (a.type === 'condition' && a[key].length === 0) delete copy[key]; else copy[key] = clean(a[key]);
+        const optional = key !== 'actions' || a.type === 'condition';
+        if (optional && a[key].length === 0) delete copy[key]; else copy[key] = clean(a[key]);
       }
+      for (const key of ['cases', 'branches']) if (Array.isArray(a[key])) copy[key] = a[key].map(b => ({...b, actions: clean(b.actions ?? [])}));
       return copy;
     });
   }
@@ -111,8 +137,20 @@
       case 'compose': return show(a.value).slice(0, 60) || 'empty value';
       case 'fail': return 'code ' + (a.code || '?');
       case 'dbqueue': return `${a.operation || 'send'} · ${a.queue || '?'}${a.operation === 'receive' ? ` · up to ${a.maxMessages ?? 1}` : ''}`;
+      case 'delay': return a.until !== undefined ? `until ${a.until || '?'}` : duration(a.seconds);
+      case 'wait': return `signal ${a.signal || '?'} · up to ${duration(a.timeoutSeconds)}, then ${a.onTimeout === 'continue' ? 'continue' : 'fail'}`;
+      case 'switch': return `${a.on || '?'} · ${(a.cases || []).length} case(s)`;
+      case 'parallel': return `${(a.branches || []).length} branches at the same time`;
+      case 'scope': return a.catch?.length ? 'errors are handled' : 'errors stop the run after the last branch';
+      case 'variable': return `${a.op || 'init'} ${a.variable || '?'}${a.value === undefined ? '' : ' · ' + show(a.value).slice(0, 40)}`;
+      case 'flow': return `${a.flow || '?'} v${a.version ?? '?'}`;
       default: return '';
     }
+  }
+  function duration(seconds) {
+    if (!(seconds > 0)) return '?';
+    for (const [size, unit] of [[86400, 'd'], [3600, 'h'], [60, 'min']]) if (seconds % size === 0) return `${seconds / size} ${unit}`;
+    return `${seconds} s`;
   }
 
   // ---- Canvas rendering ------------------------------------------------------------------------------------------
@@ -129,9 +167,9 @@
     const t = types[a.type] ?? {icon: '?', label: a.type}, edit = canEdit(), id = idOf(a);
     let body = '';
     if (a.type === 'foreach') body = `<div class="fd-branch"><div class="fd-branch-title">For each item in <code>${esc(a.items || '…')}</code> · use <code>{{item}}</code></div>${renderList(a.actions ??= [], depth + 1)}</div>`;
-    if (a.type === 'condition') body = `<div class="fd-branches"><div class="fd-branch"><div class="fd-branch-title">If true</div>${renderList(a.actions ??= [], depth + 1)}</div><div class="fd-branch fd-else"><div class="fd-branch-title">Otherwise</div>${renderList(a.else ??= [], depth + 1)}</div></div>`;
+    else if (branches(a).length) body = `<div class="fd-branches">${branches(a).map(b => `<div class="fd-branch${['else', 'default', 'catch'].includes(b.key) ? ' fd-else' : ''}" data-branch-key="${esc(b.key)}"><div class="fd-branch-title">${esc(b.title)}</div>${renderList(b.list, depth + 1)}</div>`).join('')}</div>`;
     const tools = edit ? `<span class="fd-tools"><button type="button" class="text" data-fd="up" title="Move up" aria-label="Move ${esc(a.name)} up">↑</button><button type="button" class="text" data-fd="down" title="Move down" aria-label="Move ${esc(a.name)} down">↓</button><button type="button" class="text" data-fd="remove" title="Delete" aria-label="Delete ${esc(a.name)}">✕</button></span>` : '';
-    return `<div class="fd-card fd-t-${esc(a.type)}${a === selected ? ' selected' : ''}" data-card="${id}" draggable="${edit}" tabindex="0" role="button" aria-label="${esc(t.label)} ${esc(a.name)}">
+    return `<div class="fd-card fd-t-${esc(a.type)}${a === selected ? ' selected' : ''}" data-card="${id}" data-name="${esc(a.name)}" draggable="${edit}" tabindex="0" role="button" aria-label="${esc(t.label)} ${esc(a.name)}">
 <div class="fd-card-head"><span class="fd-icon">${t.icon}</span><div class="fd-card-text"><strong>${esc(a.name)}</strong><small>${esc(t.label)} · ${esc(summary(a))}</small></div>${tools}</div>${body}</div>`;
   }
   const cardIndex = new Map();
@@ -171,6 +209,9 @@
     if (where.ancestors.some(x => x.type === 'foreach')) refs.push('item', 'index');
     // Looping over received messages offers the message fields, including the lock token a dead-letter step needs.
     if (where.ancestors.some(x => x.type === 'foreach' && /\.messages\s*}}/.test(x.items || ''))) refs.push('item.body', 'item.messageId', 'item.lockToken', 'item.properties', 'item.deliveryCount');
+    for (const v of new Set(model.actions.filter(x => x.type === 'variable' && x.op === 'init' && x !== a).map(x => x.variable))) refs.push(`variables.${v}`);
+    // The catch branch of an enclosing Try / catch sees what failed.
+    for (const x of where.ancestors) if (x.type === 'scope' && x.catch?.some(c => c === a || contains(c, where.list))) refs.push(`actions.${x.name}.error.code`, `actions.${x.name}.error.action`);
     // Only earlier siblings of the step and of each enclosing step are in scope. Steps nested in an earlier loop live
     // in per-item scopes, and steps in a condition branch may not have run, so they are not offered.
     const levels = [];
@@ -180,6 +221,9 @@
         const n = x.name;
         if (x.type === 'http') level.push(`actions.${n}.body`, `actions.${n}.status`);
         else if (x.type === 'foreach') level.push(`actions.${n}.count`);
+        else if (x.type === 'wait') level.push(`actions.${n}.payload.decision`, `actions.${n}.by`, `actions.${n}.timedOut`);
+        else if (x.type === 'scope') level.push(`actions.${n}.status`);
+        else if (x.type === 'flow') level.push(`actions.${n}.status`);
         else if (x.type === 'database' || x.type === 'compose') level.push(`actions.${n}`);
         else if (x.type === 'dbqueue' && x.operation === 'receive') level.push(`actions.${n}.messages`, `actions.${n}.sessionId`);
         else if (x.type === 'dbqueue' && x.operation !== 'deadletter') level.push(`actions.${n}.messageId`);
@@ -196,14 +240,14 @@
       : Array.isArray(v) ? v.map(rewrite)
       : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, rewrite(x)])) : v;
     for (const {action} of walk(model.actions))
-      for (const key of Object.keys(action)) if (!['name', 'type', 'actions', 'else'].includes(key)) action[key] = rewrite(action[key]);
+      for (const key of Object.keys(action)) if (!['name', 'type', ...nestedKeys].includes(key)) action[key] = rewrite(action[key]);
   }
 
   function renderProps() {
     const a = selected, panel = $('fd-props');
     if (!a || !find(a)) {
       selected = null;
-      panel.innerHTML = `<h3>Settings</h3><p>Select a step to edit it. Drag steps from the palette onto the canvas, drop them inside <strong>For each</strong> or <strong>Condition</strong> to nest them, and drag cards to reorder.</p><p>The JSON definition is generated for you; the JSON tab shows it.</p>`;
+      panel.innerHTML = `<h3>Settings</h3><p>Select a step to edit it. Drag steps from the palette onto the canvas, drop them inside <strong>For each</strong>, <strong>Condition</strong>, <strong>Switch</strong>, <strong>Parallel</strong> or <strong>Try / catch</strong> to nest them, and drag cards to reorder.</p><p>The JSON definition is generated for you; the JSON tab shows it.</p>`;
       return;
     }
     const t = types[a.type];
@@ -235,13 +279,46 @@
       case 'compose': html += area('Value · JSON or text', 'value', show(a.value), 'smart', 6); break;
       case 'fail': html += field('Error code', 'code', a.code || '', 'text', 'pattern="[A-Za-z][A-Za-z0-9_]{0,63}"'); break;
       case 'dbqueue': html += queueProps(a); break;
+      case 'delay':
+        html += modeSelect('Wait', 'delay', a.until !== undefined ? 'until' : 'seconds', [{value: 'seconds', text: 'For a time'}, {value: 'until', text: 'Until a date and time'}])
+          + (a.until !== undefined ? field('Until · date or expression', 'until', a.until, 'text', 'placeholder="{{input.startAt}}"') : field('Seconds · up to 31 days', 'seconds', a.seconds ?? '', 'number', 'type="number" min="1" max="2678400"'))
+          + '<p>The run is suspended: it uses no worker while it waits, and any node resumes it.</p>';
+        break;
+      case 'wait':
+        html += field('Signal name · unique in the flow', 'signal', a.signal || '', 'text', 'maxlength="64" pattern="[A-Za-z][A-Za-z0-9_]{0,63}"') + field('Give up after · seconds, up to 31 days', 'timeoutSeconds', a.timeoutSeconds ?? '', 'number', 'type="number" min="1" max="2678400"')
+          + select('When the time is up', 'onTimeout', a.onTimeout || 'fail', [{value: 'fail', text: 'Fail the run'}, {value: 'continue', text: 'Continue'}])
+          + `<p>Open the waiting run under Job activity and press <strong>Approve</strong> or <strong>Reject</strong>. Both continue the run: add a <strong>Condition</strong> on <code>{{actions.${esc(a.name)}.payload.decision}}</code> (<code>approve</code> or <code>reject</code>).</p>`;
+        break;
+      case 'switch': html += field('Value', 'on', a.on || '', 'text', 'placeholder="{{input.kind}}"') + branchEditor(a.cases, 'Cases · JSON or text', c => show(c.value), 'Add case', 20, 1); break;
+      case 'parallel': html += branchEditor(a.branches, 'Branches', b => b.name, 'Add branch', 10, 2) + '<p>The step waits for every branch. If one fails, the others are stopped and the step fails.</p>'; break;
+      case 'scope': html += `<p>If a <strong>Try</strong> step fails, the middle branch runs and the flow continues. Inside it, <code>{{actions.${esc(a.name)}.error.code}}</code> tells what failed. Leave it empty to let the error stop the run. The last branch always runs.</p>`; break;
+      case 'variable':
+        html += select('Operation', 'op', a.op || 'init', [{value: 'init', text: 'Create'}, {value: 'set', text: 'Set'}, {value: 'increment', text: 'Increase by'}, {value: 'append', text: 'Append to text or list'}])
+          + field('Variable name', 'variable', a.variable || '', 'text', 'maxlength="64" pattern="[A-Za-z][A-Za-z0-9_]{0,63}"') + area('Value · JSON or text', 'value', show(a.value), 'smart', 3)
+          + `<p>Read it with <code>{{variables.${esc(a.variable || 'name')}}}</code>. Create variables at the top level; they cannot change inside Parallel or a For each that runs several items at a time.</p>`;
+        break;
+      case 'flow': html += `<div class="form-row">${field('Flow name', 'flow', a.flow || '', 'text', 'maxlength="120"')}${field('Version', 'version', a.version ?? '', 'number', 'type="number" min="1"')}</div>` + keyValues('Input', 'input', a.input) + '<p>The child is its own job. This run waits without a worker and fails if the child fails.</p>'; break;
     }
+    if (['http', 'database', 'mail'].includes(a.type) || a.type === 'dbqueue' && (a.operation || 'send') === 'send') html += retryProps(a);
     const refs = references(a);
     html += `<div class="fd-refs"><span>Insert a value into the focused field</span><div>${refs.map(r => `<button type="button" class="fd-ref" data-ref="${esc(r)}">${esc(r)}</button>`).join('')}</div></div>`;
     panel.innerHTML = html;
     if (!canEdit()) for (const c of panel.querySelectorAll('input,select,textarea,button')) c.disabled = true;
     lastField = null;
   }
+
+  // A select that swaps fields instead of writing its own value into the step.
+  const modeSelect = (label, mode, value, options) => select(label, '', value, options).replace('data-prop="" data-kind="text"', `data-mode="${mode}"`);
+  function retryProps(a) {
+    let html = `<label class="fd-check"><input type="checkbox" data-retry${a.retry ? ' checked' : ''}> Try again when this step fails</label>`;
+    if (!a.retry) return html;
+    html += `<div class="form-row">${field('Retries · 1–10', 'retry.count', a.retry.count ?? '', 'number', 'type="number" min="1" max="10"')}${field('Wait between · seconds', 'retry.interval', a.retry.interval ?? '', 'number', 'type="number" min="1" max="86400"')}</div>`
+      + select('Wait grows', 'retry.type', a.retry.type || 'fixed', [{value: 'fixed', text: 'No · same wait every time'}, {value: 'exponential', text: 'Yes · doubles every time'}]);
+    if (a.retry.type === 'exponential') html += field('Longest wait · seconds', 'retry.maxInterval', a.retry.maxInterval ?? '', 'number', 'type="number" min="1" max="86400"');
+    return html;
+  }
+  const branchEditor = (list, label, value, add, max, min) => `<div class="fd-kv"><span class="fd-kv-label">${label}</span><div class="fd-kv-rows">${list.map((b, i) =>
+    `<div class="fd-kv-row fd-branch-row"><input data-branch-value="${i}" value="${esc(value(b))}" aria-label="${label} ${i + 1}"><button type="button" class="text" data-branch-remove="${i}" aria-label="Remove"${list.length <= min ? ' disabled' : ''}>✕</button></div>`).join('')}</div>${list.length < max ? `<button type="button" class="text" data-branch-add>+ ${add}</button>` : ''}</div>`;
 
   function queueSelect(a) {
     const names = queues.filter(q => a.operation === 'send' || q.kind !== 'topic').map(q => q.name);
@@ -288,6 +365,12 @@
   $('fd-props').addEventListener('focusin', e => { if (e.target.matches('input:not([type=checkbox]),textarea')) lastField = e.target; });
   $('fd-props').addEventListener('input', e => {
     if (!selected || !canEdit()) return;
+    const named = e.target.closest('[data-branch-value]');
+    if (named) {
+      const i = Number(named.dataset.branchValue);
+      if (selected.type === 'switch') selected.cases[i].value = smart(named.value); else selected.branches[i].name = named.value;
+      changed(); return;
+    }
     const box = e.target.closest('[data-kv]');
     if (box) { readKeyValues(box); changed(); return; }
     const el = e.target.closest('[data-prop]'); if (!el) return;
@@ -305,7 +388,9 @@
   // Selects and checkboxes can change which fields apply (method → body, op → right), so they re-render the panel.
   $('fd-props').addEventListener('change', e => {
     if (!e.target.matches('select,[type=checkbox]') || !selected || !canEdit()) return;
-    if (selected.type === 'dbqueue' && e.target.dataset.prop === 'operation') {
+    if ('retry' in e.target.dataset) { if (e.target.checked) selected.retry = {count: 3, interval: 10, type: 'exponential'}; else delete selected.retry; }
+    else if (e.target.dataset.mode === 'delay') { delete selected.seconds; delete selected.until; if (e.target.value === 'until') selected.until = ''; else selected.seconds = 60; }
+    else if (selected.type === 'dbqueue' && e.target.dataset.prop === 'operation') {
       for (const key of Object.keys(selected)) if (!['name', 'type'].includes(key)) delete selected[key];
       Object.assign(selected, queueFields(e.target.value, $('fd-props').querySelector('[data-prop="queue"]')?.value ?? ''));
     } else setProp(selected, e.target.dataset.prop, readField(e.target));
@@ -314,6 +399,18 @@
   $('fd-props').addEventListener('click', e => {
     if (!selected || !canEdit()) return;
     if (e.target.closest('[data-kv-add]')) { e.target.closest('[data-kv]').querySelector('.fd-kv-rows').insertAdjacentHTML('beforeend', kvRow('', '')); return; }
+    const list = selected.type === 'switch' ? selected.cases : selected.branches;
+    if (e.target.closest('[data-branch-add]')) {
+      let i = list.length + 1; while (list.some(b => b.name === 'branch' + i)) i++;
+      list.push(selected.type === 'switch' ? {value: '', actions: []} : {name: 'branch' + i, actions: []});
+      changed(); renderProps(); return;
+    }
+    const drop = e.target.closest('[data-branch-remove]');
+    if (drop) {
+      const i = Number(drop.dataset.branchRemove), nested = [...walk(list[i].actions ?? [])].length;
+      if (nested && !confirm(`Remove this branch and the ${nested} step(s) inside it?`)) return;
+      list.splice(i, 1); changed(); renderProps(); return;
+    }
     const remove = e.target.closest('[data-kv-remove]');
     if (remove) { const box = remove.closest('[data-kv]'); remove.parentElement.remove(); readKeyValues(box); changed(); return; }
     const ref = e.target.closest('[data-ref]'); if (!ref) return;
@@ -349,7 +446,7 @@
   function addFromPalette(type) {
     let list = model.actions, index = list.length;
     if (selected && find(selected)) {
-      if (selected.type === 'foreach' || selected.type === 'condition') { list = selected.actions ??= []; index = list.length; }
+      if (children(selected).length) { list = children(selected)[0]; index = list.length; }
       else { const where = find(selected); list = where.list; index = list.indexOf(selected) + 1; }
     }
     if (!depthOf.has(list)) renderCanvas();

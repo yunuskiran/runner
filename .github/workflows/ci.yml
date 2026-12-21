@@ -92,6 +92,7 @@ jobs:
       - run: node scripts/oidc_smoke.cjs
       - run: python3 scripts/platform_browser.py
       - run: python3 scripts/dbqueue_browser.py
+      - run: python3 scripts/flows_browser.py
       - run: python3 scripts/fault_smoke.py
         env:
           SMOKE_POSTGRES: Host=localhost;Database=runner_fault_pg;Username=postgres;Password=ci-test-only

@@ -125,6 +125,22 @@ with tempfile.TemporaryDirectory() as tmp:
         assert json.loads(consumed['resultJson'])['received']==[{'MessageId':'order-1','DeliveryCount':2}],consumed['resultJson']
         stats=api(f'/api/queues/{work}/stats')[1]['counts'];assert stats=={'ready':0,'locked':0,'scheduled':0,'deadLetter':0,'staged':0},stats
         print('PASS: DbQueue on two processes: 20 topic messages x 2 subscriptions = exactly 40 delivery jobs; consumer killed mid-receive, message redelivered once (deliveryCount 2) and completed by the retry.')
+        # Durable delay: the run suspends on one node, that node is killed while it waits, and the other node finishes it.
+        start(victim+'-again')
+        flow='cluster.delay.'+secrets.token_hex(3)
+        assert api('/api/flows','POST',{'name':flow,'version':1,'definition':{'actions':[{'name':'pause','type':'delay','seconds':6},{'name':'done','type':'compose','value':1}]}})[0]==201
+        code,job=api('/api/jobs','POST',{'type':'runner.flow','payload':{'flow':flow,'version':1},'maxAttempts':1});assert code==201,job
+        deadline=time.time()+20
+        while time.time()<deadline:
+            attempts=api('/api/jobs/'+job['id']+'/attempts')[1]
+            if attempts and attempts[0]['outcome']=='Suspended':break
+            time.sleep(.1)
+        else:raise AssertionError('Flow did not suspend')
+        assert api('/api/jobs/'+job['id'])[1]['state']=='Pending'
+        sleeper=attempts[0]['worker'].split(':')[0];nodes[sleeper][0].kill();nodes[sleeper][0].wait()
+        resumed=done([job['id']],40)[0]
+        assert resumed['attempts']==1 and resumed['worker'].split(':')[0]!=sleeper,resumed
+        print('PASS: a flow delay suspended on one node was resumed and finished by the other after the first was killed, without using a second attempt.')
     except:
         for log in logs:log.flush();log.seek(0);print(log.read())
         raise

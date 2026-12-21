@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue, 12: flow signals), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -418,7 +418,7 @@ Runner is a small core (jobs, leases, schedules, workflows, nodes, packages, sec
 
 ## Automation flows
 
-Chain HTTP calls, loops, conditions, database commands and mail into durable, checkpointed jobs, defined and scheduled from the dashboard **Flows** screen. See [docs/flows.md](docs/flows.md).
+Chain HTTP calls, loops, branches, delays, approvals, retries, child flows, database commands and mail into durable, checkpointed jobs, started by hand, by schedule, by a queue message or by a signed webhook. They are defined and scheduled from the dashboard **Flows** screen. See [docs/flows.md](docs/flows.md).
 
 ## DbQueue
 
@@ -520,6 +520,10 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | GET | `/api/session` | Current identity and roles |
 | GET | `/api/nodes` | Worker inventory, capabilities, status and drain progress |
 | POST | `/api/nodes/{id}/drain` | Admin: request drain/resume with a deadline |
+| POST | `/api/flow-runs/{name}/{version}` | Start a flow run |
+| GET | `/api/flow-runs/{jobId}/waits` | List the approvals and signals a run waits for |
+| POST | `/api/flow-runs/{jobId}/signals/{name}` | Answer a waiting run |
+| POST | `/hooks/flows/{trigger}` | Start a flow from a signed webhook (no session) |
 | GET / POST | `/api/workflows` | List runs or atomically register a dependency DAG |
 | GET | `/api/workflows/{id}` | Inspect pinned steps, results and dependencies |
 | GET | `/api/audit?page=0` | Admin: inspect attributable mutation intents/outcomes |

@@ -149,7 +149,7 @@ public static class FlowsRegistration
             try { if (length > 0) payload = JsonNode.Parse(body.AsSpan(0, length)); }
             catch (JsonException) { return Results.BadRequest(new { error = "Body must be JSON" }); }
             var outcome = await store.SignalAsync(jobId, name, payload, http.User.Identity?.Name, clock.UtcNow, ct);
-            return outcome.Error is null ? Results.StatusCode(outcome.Status) : Results.Json(new { error = outcome.Error }, statusCode: outcome.Status);
+            return outcome.Error is null ? Results.Json(new { jobId, signal = name }, statusCode: outcome.Status) : Results.Json(new { error = outcome.Error }, statusCode: outcome.Status);
         });
         api.MapGet("/flow-runs/{jobId:guid}/waits", async (Guid jobId, FlowRunStore store, CancellationToken ct) =>
             await store.WaitsAsync(jobId, ct) is { } waits ? Results.Ok(waits.Select(x => new { x.Path, x.Signal, x.TimeoutUtc })) : Results.NotFound());
