@@ -53,7 +53,9 @@ public sealed class JobExplainer(IDbContextFactory<RunnerDb> factory, IOptions<R
                 return Single("running", $"Running on {job.Worker}; lease until {Time(job.LeaseUntilUtc!.Value)}.",
                     new Dictionary<string, object?> { ["worker"] = job.Worker, ["leaseUntilUtc"] = job.LeaseUntilUtc });
             case JobState.Running:
-                return Single("lease_expired", $"Lease expired at {Time(job.LeaseUntilUtc ?? now)}; the next claim recovers it.",
+                var next = job.CancellationRequested ? "it will be cancelled on the next scheduler cycle"
+                    : job.Attempts >= job.MaxAttempts ? "it will be dead-lettered on the next scheduler cycle" : "the next claim recovers it";
+                return Single("lease_expired", $"Lease expired at {Time(job.LeaseUntilUtc ?? now)}; {next}.",
                     new Dictionary<string, object?> { ["worker"] = job.Worker, ["leaseUntilUtc"] = job.LeaseUntilUtc });
         }
 

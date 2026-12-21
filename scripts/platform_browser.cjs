@@ -29,6 +29,11 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.waitForFunction(()=>{const box=document.getElementById('job-why');return !box.hidden&&box.classList.contains('why-waiting')&&box.textContent.startsWith('Scheduled for ');});
   await page.screenshot({path:path.join(output,'job-why.png')});await page.locator('#close-detail').click();
   if(!(await page.locator('#job-why').isHidden()))throw Error('job banner still visible after closing');
+  // A failing explainer must not keep the details dialog from opening.
+  await page.route('**/why',route=>route.fulfill({status:500,body:'{}'}));
+  await details.click();await page.waitForSelector('#job-detail[open]',{timeout:5000});
+  if(!(await page.locator('#job-why').isHidden()))throw Error('job banner shown without an explanation');
+  await page.locator('#close-detail').click();await page.unroute('**/why');
   await page.locator('#cron-expression').fill('0 9 * * 1-5');await page.locator('#cron-timezone').fill('Australia/Sydney');await page.locator('#cron-misfire').selectOption('CatchUp');
   const created=page.waitForResponse(response=>response.url().endsWith('/api/schedules')&&response.request().method()==='POST');
   await page.locator('#schedule button').click();if((await created).status()!==201)throw Error('Calendar UI submission failed');
@@ -39,6 +44,6 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.setViewportSize({width:390,height:844});await page.locator('#nodes').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(output,'worker-servers-mobile.png')});
   if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Mobile overflow');
   if(errors.length)throw Error(errors.join('\n'));
-  console.log('PASS: browser server drain/resume, dependency workflow creation/results, job why banner, cron/timezone submission, audit UI and mobile layout; screenshots captured.');
+  console.log('PASS: browser server drain/resume, dependency workflow creation/results, job why banner (and its failure), cron/timezone submission, audit UI and mobile layout; screenshots captured.');
  }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

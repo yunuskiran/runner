@@ -161,12 +161,38 @@ public sealed partial class StoreTests
         Assert.Equal(("ready", "Ready to start; 3 eligible jobs are ahead of it."), (why.Code, why.Message));
     }
 
+    [Fact] public async Task Why_lease_expired_on_last_attempt_or_cancelled()
+    {
+        var job = await Add(attempts: 1);
+        await Claim();
+        var why = await Why(job.Id, now.AddMinutes(1));
+        Assert.Equal(("lease_expired", $"Lease expired at {now.AddSeconds(30):HH:mm:ss} UTC; it will be dead-lettered on the next scheduler cycle."), (why.Code, why.Message));
+        await Update(job.Id, j => { j.MaxAttempts = 5; j.CancellationRequested = true; });
+        Assert.Equal($"Lease expired at {now.AddSeconds(30):HH:mm:ss} UTC; it will be cancelled on the next scheduler cycle.", (await Why(job.Id, now.AddMinutes(1))).Message);
+    }
+
+    [Fact] public async Task Why_tolerates_nodes_with_empty_capabilities()
+    {
+        await using (var db = factory.CreateDbContext())
+        {
+            db.WorkerNodes.Add(new WorkerNode { Id = "blank", Name = "blank", StartedUtc = now, HeartbeatUtc = now, CapabilitiesJson = "{}" });
+            await db.SaveChangesAsync();
+        }
+        var job = await Add();
+        Assert.Equal("no_capable_node", (await Why(job.Id)).Code);
+        var package = await AddPackageJob(manifest: "{\"requiredTags\":[\"gpu\"]}");
+        await AddNode("full");
+        Assert.Equal("no_capable_node", (await Why(package.Id)).Code);
+    }
+
     [Fact] public async Task Why_agrees_with_claim()
     {
         // For each state the explainer's "ready" must match whether a real claim takes the job.
         async Task Check(Job job)
         {
-            var ready = (await Why(job.Id)).Code == "ready";
+            var why = await Why(job.Id);
+            // An expired lease with attempts left is claimable by design ("the next claim recovers it").
+            var ready = why.Code == "ready" || why.Message.EndsWith("the next claim recovers it.", StringComparison.Ordinal);
             var claimed = await Claim();
             Assert.Equal(ready, claimed?.Id == job.Id);
             await using var db = factory.CreateDbContext();
@@ -183,5 +209,38 @@ public sealed partial class StoreTests
         }
         await Check(full);
         await Check(await AddPackageJob("free"));
+        var cancelled = await Add(); await Update(cancelled.Id, j => j.CancellationRequested = true); await Check(cancelled);
+        var spent = await Add(attempts: 2); await Update(spent.Id, j => j.Attempts = 2); await Check(spent);
+        var blocked = await Add(); await Update(blocked.Id, j => j.State = JobState.Blocked); await Check(blocked);
+        var expired = await Add(); await Update(expired.Id, j => { j.State = JobState.Running; j.Attempts = 1; j.LeaseToken = Guid.NewGuid(); j.LeaseUntilUtc = now.AddSeconds(-1); });
+        await Check(expired);
+        var last = await Add(attempts: 1); await Update(last.Id, j => { j.State = JobState.Running; j.Attempts = 1; j.LeaseToken = Guid.NewGuid(); j.LeaseUntilUtc = now.AddSeconds(-1); });
+        await Check(last);
+    }
+
+    [Fact] public async Task Why_agrees_with_node_claim()
+    {
+        // Production workers claim through their node; placement must agree with the explainer.
+        async Task Check(Job job, Func<NodeRegistry, Task>? arrange = null)
+        {
+            var node = Node(); await node.HeartbeatAsync(0, now, default);
+            if (arrange is not null) await arrange(node);
+            var ready = (await Why(job.Id)).Code == "ready";
+            var claimed = await store.ClaimForNodeAsync(node, now, TimeSpan.FromSeconds(30), default);
+            Assert.Equal(ready, claimed?.Id == job.Id);
+            await using var db = factory.CreateDbContext();
+            await db.Jobs.ExecuteDeleteAsync(); await db.PluginChannels.ExecuteDeleteAsync(); await db.PluginPackages.ExecuteDeleteAsync();
+            await db.WorkerNodes.ExecuteDeleteAsync();
+        }
+        await Check(await Add());
+        await Check(await Add(), async node =>
+        {
+            await using var db = factory.CreateDbContext();
+            await db.WorkerNodes.Where(x => x.Id == node.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.DrainRequested, true));
+        });
+        var finance = await Add(); await Update(finance.Id, j => j.Queue = "finance"); await Check(finance);
+        await Check(await AddPackageJob("free"));
+        var gpu = await AddPackageJob("gpu.report", manifest: "{\"requiredTags\":[\"gpu\"]}");
+        await Check(gpu);
     }
 }
