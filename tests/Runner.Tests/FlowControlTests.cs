@@ -14,6 +14,9 @@ public sealed class FlowControlTests
     private readonly Dictionary<string, string> saved = [];
     private readonly FakeApi api = new();
     private readonly FakeMail mail = new();
+    /// <summary>DbQueue sends of one turn; the host publishes only those of the turn that completes the job.</summary>
+    private readonly List<string> staged = [];
+    private bool failSend;
 
     public FlowControlTests() => clock = start;
 
@@ -26,7 +29,13 @@ public sealed class FlowControlTests
     private JobContext Context() => new(Guid.NewGuid(), "{}", 1)
     {
         LoadCheckpointsAsync = _ => Task.FromResult<IReadOnlyDictionary<string, string>>(new Dictionary<string, string>(saved)),
-        SaveCheckpointAsync = (key, value, _) => { lock (saved) saved.TryAdd(key, value); return Task.CompletedTask; }
+        SaveCheckpointAsync = (key, value, _) => { lock (saved) saved.TryAdd(key, value); return Task.CompletedTask; },
+        InvokeHostAsync = (operation, request, _) =>
+        {
+            if (failSend) throw new RunnerOperationException("dbqueue_down");
+            lock (staged) staged.Add(JsonNode.Parse(request)!["body"]!.GetValue<string>());
+            return Task.FromResult("{}");
+        }
     };
 
     private Task<JsonObject> Run(string json, JsonNode? input = null, CancellationToken ct = default) =>
@@ -262,5 +271,141 @@ public sealed class FlowControlTests
             Run("""{"actions":[{"name":"x","type":"variable","op":"set","variable":"nope","value":1}]}"""))).Code);
         Assert.Equal("flow_variable_not_number", (await Assert.ThrowsAsync<JobExecutionException>(() =>
             Run("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":"a"},{"name":"x","type":"variable","op":"increment","variable":"v"}]}"""))).Code);
+    }
+
+    private const string Pause = """{"name":"pause","type":"delay","seconds":60}""";
+    private static string Send(string name, string body) => $$"""{"name":"{{name}}","type":"dbqueue","operation":"send","queue":"q","body":"{{body}}"}""";
+    private static string Get(string name, string path) => $$"""{"name":"{{name}}","type":"http","connection":"shop","path":"{{path}}"}""";
+
+    /// <summary>Runs until the first suspend, then again after it; returns the calls the second turn made.</summary>
+    private async Task<int> SuspendThenResume(string flow, JsonNode? input = null)
+    {
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow, input));
+        var calls = api.Calls; staged.Clear(); clock = clock.AddSeconds(61);
+        await Run(flow, input);
+        return api.Calls - calls;
+    }
+
+    [Fact] public async Task Replay_after_a_caught_error_keeps_variables_outputs_and_sends_of_the_try()
+    {
+        var flow = $$$"""
+            {"actions":[
+              {"name":"v","type":"variable","op":"init","variable":"v","value":"old"},
+              {"name":"guard","type":"scope","actions":[
+                 {"name":"set","type":"variable","op":"set","variable":"v","value":"new"},
+                 {{{Get("ok", "/orders/1")}}}, {{{Send("early", "early")}}}, {{{Get("bad", "/nothing")}}}, {{{Send("never", "never")}}}],
+               "catch":[{{{Pause}}},{{{Mail("alert", "{{variables.v}} {{actions.ok.body.total}} {{actions.guard.error.action}}")}}}]}]}
+            """;
+        Assert.Equal(0, await SuspendThenResume(flow));
+        Assert.Equal("new 10 guard.try.bad", Assert.Single(mail.Sent).Subject);
+        Assert.Equal(["early"], staged);
+    }
+
+    [Fact] public async Task Replay_after_a_failed_parallel_try_does_not_run_steps_that_never_finished()
+    {
+        // "slow" is cancelled by the failure of "bad": its call never finished and must not be made by the replay.
+        var flow = $$$"""
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"fan","type":"parallel","branches":[
+                 {"name":"bad","actions":[{{{Get("ok", "/orders/1")}}},{{{Send("sent", "sent")}}},{"name":"x","type":"fail","code":"broken"}]},
+                 {"name":"late","actions":[{"name":"long","type":"delay","seconds":30},{{{Get("after", "/orders/2")}}},{{{Send("never", "never")}}}]}]}],
+               "catch":[{{{Pause}}},{{{Mail("alert", "{{actions.guard.error.code}} {{actions.ok.body.total}}")}}}]}]}
+            """;
+        Assert.Equal(0, await SuspendThenResume(flow));
+        Assert.Equal("flow_fail_broken 10", Assert.Single(mail.Sent).Subject);
+        Assert.Equal(["sent"], staged);
+    }
+
+    [Fact] public async Task Replay_after_a_failed_foreach_try_sends_only_what_was_sent()
+    {
+        var flow = $$$"""
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"each","type":"foreach","items":"{{input.ids}}","concurrency":2,"actions":[
+                 {{{Send("s", "{{item}}")}}},{{{Get("g", "/{{item}}")}}}]}],
+               "catch":[{{{Pause}}}]}]}
+            """;
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow, JsonNode.Parse("""{"ids":["a","b","c","d","e","f"]}""")));
+        var first = staged.Order().ToArray(); staged.Clear(); clock = clock.AddSeconds(61);
+        Assert.True(first.Length < 6);
+        await Run(flow, JsonNode.Parse("""{"ids":["a","b","c","d","e","f"]}"""));
+        Assert.Equal(first, staged.Order());
+    }
+
+    [Fact] public async Task Replay_that_cannot_repeat_a_send_fails_the_attempt()
+    {
+        var flow = $$$"""{"actions":[{"name":"guard","type":"scope","actions":[{{{Send("s", "x")}}},{{{Get("bad", "/nothing")}}}],"catch":[{{{Pause}}}]}]}""";
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow));
+        clock = clock.AddSeconds(61); failSend = true;
+        Assert.Equal("dbqueue_down", (await Assert.ThrowsAnyAsync<RunnerOperationException>(() => Run(flow))).Code);
+    }
+
+    [Fact] public async Task Finally_that_suspends_does_not_run_the_failed_step_again()
+    {
+        var flow = $$$"""{"actions":[{"name":"guard","type":"scope","actions":[{{{Get("bad", "/nothing")}}},{{{Mail("later", "later")}}}],"finally":[{{{Pause}}}]}]}""";
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow));
+        clock = clock.AddSeconds(61);
+        Assert.Equal("http_status_404", (await Assert.ThrowsAnyAsync<RunnerOperationException>(() => Run(flow.Replace("/nothing", "/orders")))).Code);
+        Assert.Equal(1, api.Calls); Assert.Empty(mail.Sent);
+    }
+
+    [Fact] public async Task Finally_that_suspends_does_not_run_the_failed_catch_step_again()
+    {
+        var flow = $$$"""
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"boom","type":"fail","code":"first"}],
+              "catch":[{{{Get("bad", "/nothing")}}}],"finally":[{{{Pause}}}]}]}
+            """;
+        await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow));
+        clock = clock.AddSeconds(61);
+        Assert.Equal("http_status_404", (await Assert.ThrowsAnyAsync<RunnerOperationException>(() => Run(flow.Replace("/nothing", "/orders")))).Code);
+        Assert.Equal(1, api.Calls);
+    }
+
+    [Fact] public async Task Error_action_names_the_step_with_the_invalid_expression()
+    {
+        var flow = $$$"""
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"c","type":"condition","if":{"left":"x","op":"greaterThan","right":1},"actions":[{"name":"n","type":"compose","value":1}]}],
+              "catch":[{{{Mail("alert", "{{actions.guard.error.code}} {{actions.guard.error.action}}")}}}]}]}
+            """;
+        await Run(flow);
+        Assert.Equal("flow_expression_invalid guard.try.c", Assert.Single(mail.Sent).Subject);
+    }
+
+    [Fact] public async Task Parallel_outputs_are_never_lost()
+    {
+        const int threads = 4, rounds = 5000;
+        var threw = 0;
+        var scopes = Enumerable.Range(0, rounds).Select(_ => new FlowScope(null, Guid.NewGuid())).ToArray();
+        using var together = new Barrier(threads);
+        await Task.WhenAll(Enumerable.Range(0, threads).Select(t => Task.Factory.StartNew(() =>
+        {
+            foreach (var scope in scopes)
+            {
+                together.SignalAndWait();
+                try { for (var i = 0; i < 4; i++) scope.Set($"a{t}_{i}", i); }
+                catch (Exception) { Interlocked.Increment(ref threw); } // keep the other threads' barrier moving
+            }
+        }, TaskCreationOptions.LongRunning)));
+        var lost = scopes.Count(s => Enumerable.Range(0, threads * 4).Any(n => !s.TryGetAction($"a{n / 4}_{n % 4}", out _)));
+        Assert.Equal((0, 0), (threw, lost));
+    }
+
+    [Fact] public async Task Variables_increment_by_a_live_number()
+    {
+        var flow = $$$"""
+            {"actions":[{"name":"n","type":"variable","op":"init","variable":"n","value":1},{{{Get("get", "/orders")}}},
+              {"name":"a","type":"variable","op":"increment","variable":"n","value":"{{length(actions.get.body.items)}}"},
+              {"name":"b","type":"variable","op":"increment","variable":"n","value":"{{actions.get.status}}"},
+              {{{Mail("report", "{{variables.n}}")}}}]}
+            """;
+        await Run(flow);
+        Assert.Equal("204", Assert.Single(mail.Sent).Subject);
+        Assert.Equal("flow_variable_not_number", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+            Run("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":1e300},{"name":"x","type":"variable","op":"increment","variable":"v"}]}"""))).Code);
+    }
+
+    [Fact] public void Increment_by_text_is_rejected_at_registration()
+    {
+        static string By(string value) => $$"""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":1},{"name":"x","type":"variable","op":"increment","variable":"v","value":{{value}}}]}""";
+        Assert.Contains("increment", Assert.Throws<FlowValidationException>(() => FlowParser.Parse(By("\"\""))).Message);
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse(By("\"abc\"")));
+        Assert.NotNull(FlowParser.Parse(By("2"))); Assert.NotNull(FlowParser.Parse(By("\"{{input.n}}\"")));
     }
 }

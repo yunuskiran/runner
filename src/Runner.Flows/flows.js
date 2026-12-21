@@ -394,6 +394,8 @@
       for (const key of Object.keys(selected)) if (!['name', 'type'].includes(key)) delete selected[key];
       Object.assign(selected, queueFields(e.target.value, $('fd-props').querySelector('[data-prop="queue"]')?.value ?? ''));
     } else setProp(selected, e.target.dataset.prop, readField(e.target));
+    // Create starts with an empty text, which nothing can be increased by.
+    if (selected.type === 'variable' && selected.op === 'increment' && selected.value === '') selected.value = 1;
     changed(); renderProps();
   });
   $('fd-props').addEventListener('click', e => {

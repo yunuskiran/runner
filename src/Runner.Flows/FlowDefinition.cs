@@ -226,6 +226,8 @@ public static partial class FlowParser
                 Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
                 Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
                 Require(Text("op") is "increment" || a.Settings.ContainsKey("value"), "'value' is required");
+                Require(Text("op") is not "increment" || a.Settings["value"] is null || a.Settings["value"]!.GetValueKind() == JsonValueKind.Number ||
+                    Text("value")?.Contains("{{", StringComparison.Ordinal) == true, "'value' of increment must be a number or an expression");
                 break;
             case "flow":
                 Require(Text("flow") is { } child && FlowName().IsMatch(child), "'flow' names a registered flow (a literal name, not a template)");

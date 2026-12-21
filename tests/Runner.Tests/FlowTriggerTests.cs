@@ -111,4 +111,9 @@ public sealed class FlowWebhookTests
         Assert.Equal(first, again); Assert.NotEqual(first, other);
         Assert.Equal("hook:demo:" + first, FlowWebhooks.IdempotencyKey("demo", first));
     }
+
+    [Theory]
+    [InlineData("schedule:x:1", true)] [InlineData("hook:demo:1", true)] [InlineData("dbqueue:a:b", true)] [InlineData("child:a:b", true)]
+    [InlineData("order-7", false)] [InlineData("Schedule", false)] [InlineData(null, false)]
+    public void Callers_cannot_use_the_runners_own_idempotency_keys(string? key, bool reserved) => Assert.Equal(reserved, Admission.ReservedKey(key));
 }

@@ -15,7 +15,8 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
     private readonly FlowScope? parent = parentScope;
     private readonly JsonNode? item = itemValue;
     private readonly int? index = itemIndex;
-    private readonly Dictionary<string, JsonNode?> actions = new(StringComparer.Ordinal);
+    // Parallel branches share their scope and set outputs at the same time.
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, JsonNode?> actions = new(StringComparer.Ordinal);
     /// <summary>Run-wide variables, shared by every nested scope.</summary>
     public FlowVariables Variables { get; } = parentScope?.Variables ?? new FlowVariables();
     public Guid RunId => runId;
@@ -70,7 +71,7 @@ public sealed class FlowVariables
                 {
                     "set" => value?.DeepClone(),
                     "increment" => Number(current) is { } n && (value is null ? 1m : Number(value)) is { } by
-                        ? JsonValue.Create(n + by) : throw new JobExecutionException("flow_variable_not_number"),
+                        ? JsonValue.Create(Sum(n, by)) : throw new JobExecutionException("flow_variable_not_number"),
                     _ => current switch
                     {
                         JsonArray list => Append(list, value),
@@ -83,7 +84,10 @@ public sealed class FlowVariables
                 throw new JobExecutionException("flow_variables_too_large");
             return values[name]?.DeepClone();
         }
-        static decimal? Number(JsonNode? node) => node is JsonValue v && v.GetValueKind() == JsonValueKind.Number ? v.GetValue<decimal>() : null;
+        // A value computed in this turn is backed by its CLR type, a replayed one by JSON text; both parse the same way.
+        static decimal? Number(JsonNode? node) => node is JsonValue v && v.GetValueKind() == JsonValueKind.Number &&
+            decimal.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n : null;
+        static decimal Sum(decimal a, decimal b) { try { return a + b; } catch (OverflowException) { throw new JobExecutionException("flow_variable_not_number"); } }
         static JsonArray Append(JsonArray list, JsonNode? value) { var copy = (JsonArray)list.DeepClone(); copy.Add(value?.DeepClone()); return copy; }
     }
 }

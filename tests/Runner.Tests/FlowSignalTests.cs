@@ -114,8 +114,27 @@ public sealed partial class StoreTests
         await Turn(now);
         Assert.Equal("suspended", (await Turn(now.AddSeconds(60)))!.Value.Outcome); // timed out, now in the delay
         Assert.True((await StepOutput(id, "approval"))!["timedOut"]!.GetValue<bool>());
-        await RunStore().SignalAsync(id, "approve", null, "ann", now.AddSeconds(61), default);
+        Assert.Equal(409, (await RunStore().SignalAsync(id, "approve", null, "ann", now.AddSeconds(61), default)).Status); // the wait is over
+        await using (var db = factory.CreateDbContext()) { db.Add(new FlowSignal { JobId = id, Name = "approve", CreatedUtc = now }); await db.SaveChangesAsync(); }
         Assert.Equal("succeeded", (await Turn(now.AddSeconds(121)))!.Value.Outcome);
+    }
+
+    [Fact] public async Task A_wait_that_timed_out_in_a_try_is_closed_and_cannot_spin_the_escalation()
+    {
+        var id = await StartFlow("""
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"first","type":"wait","signal":"first","timeoutSeconds":60}],
+              "catch":[{"name":"second","type":"wait","signal":"second","timeoutSeconds":3600}]}]}
+            """);
+        await Turn(now);
+        Assert.Equal("suspended", (await Turn(now.AddSeconds(60)))!.Value.Outcome);
+        Assert.Equal(["second"], (await RunStore().WaitsAsync(id, default))!.Select(x => x.Signal));
+        Assert.Equal(409, (await RunStore().SignalAsync(id, "first", null, "ann", now.AddSeconds(61), default)).Status);
+        // Even a signal that is already stored for the closed wait must not resume the run at once, again and again.
+        await using (var db = factory.CreateDbContext()) { db.Add(new FlowSignal { JobId = id, Name = "first", CreatedUtc = now }); await db.SaveChangesAsync(); await JobStore.WakeAsync(db, id, now.AddSeconds(62), default); }
+        Assert.Equal("suspended", (await Turn(now.AddSeconds(62)))!.Value.Outcome);
+        Assert.Equal(now.AddSeconds(3660), (await Row(id)).AvailableUtc);
+        Assert.Equal(201, (await RunStore().SignalAsync(id, "second", null, "ann", now.AddSeconds(63), default)).Status);
+        Assert.Equal("succeeded", (await Turn(now.AddSeconds(63)))!.Value.Outcome);
     }
 
     [Fact] public async Task Signal_first_write_wins()

@@ -29,12 +29,14 @@ public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLaunch
     public const int MaxSignalBytes = 16 * 1024;
     /// <summary>Key suffix of the checkpoint a wait records before it suspends; its output is recorded under the plain path.</summary>
     internal const string WaitSuffix = "#wait";
+    /// <summary>Key suffix of a scope's recorded try or catch failure (<c>guard.try#failed</c>).</summary>
+    internal const string FailedSuffix = "#failed";
     /// <summary>Marker signals written by a finished child run; ':' keeps them apart from operator signal names.</summary>
     internal static string ChildSignal(Guid childId) => $"child:{childId:N}";
 
-    /// <summary>One child per parent run and step: <c>&lt;parent&gt;:&lt;path&gt;</c>, with long paths replaced by their hash.</summary>
-    public static string ChildKey(Guid parentId, string path) => $"{parentId}:{path}" is { Length: <= 160 } key ? key
-        : $"{parentId}:sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))}";
+    /// <summary>One child per parent run and step: <c>child:&lt;parent&gt;:&lt;path&gt;</c>, with long paths replaced by their hash.</summary>
+    public static string ChildKey(Guid parentId, string path) => $"child:{parentId}:{path}" is { Length: <= 160 } key ? key
+        : $"child:{parentId}:sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))}";
 
     /// <summary>Enqueues the pinned child run, or finds the one an earlier attempt enqueued.</summary>
     internal async Task<FlowLaunch> StartChildAsync(string flow, int version, JsonNode? input, FlowParent parent, DateTime now, CancellationToken ct)
@@ -81,6 +83,7 @@ public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLaunch
         var state = await db.Jobs.AsNoTracking().Where(x => x.Id == jobId).Select(x => x.State).SingleAsync(ct);
         if (state is JobState.Succeeded or JobState.DeadLetter or JobState.Cancelled) return new(409, "The flow run is finished");
         if (await db.Set<FlowSignal>().AnyAsync(x => x.JobId == jobId && x.Name == name, ct)) return new(409, "Signal already received");
+        if (await IsOverAsync(db, jobId, name, ct)) return new(409, "The wait for this signal is over");
         db.Add(new FlowSignal { JobId = jobId, Name = name, PayloadJson = json, By = by?[..Math.Min(by.Length, 200)], CreatedUtc = now });
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
@@ -104,11 +107,23 @@ public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLaunch
             ? new JsonObject { ["signal"] = name, ["payload"] = JsonNode.Parse(signal.PayloadJson), ["by"] = signal.By } : null;
     }
 
+    /// <summary>The run reached the wait and left it: answered, timed out, or abandoned by a failure that a scope caught.</summary>
+    private static async Task<bool> IsOverAsync(RunnerDb db, Guid jobId, string signal, CancellationToken ct)
+    {
+        if ((await OpenWaitsAsync(db, jobId, ct)).Any(x => x.Signal == signal)) return false;
+        var reached = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix)).Select(x => x.ValueJson).ToListAsync(ct);
+        return reached.Any(x => JsonNode.Parse(x)!["signal"]!.GetValue<string>() == signal);
+    }
+
+    /// <summary>Waits the run can still continue from. A wait inside a list with a recorded failure is abandoned: nothing will read its signal.</summary>
     internal static async Task<List<FlowWait>> OpenWaitsAsync(RunnerDb db, Guid jobId, CancellationToken ct)
     {
         var rows = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix) &&
                 !db.Checkpoints.Any(done => done.JobId == jobId && done.Key + WaitSuffix == x.Key))
             .OrderBy(x => x.Key).Select(x => new { x.Key, x.ValueJson }).ToListAsync(ct);
+        if (rows.Count == 0) return [];
+        var failed = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(FailedSuffix)).Select(x => x.Key).ToListAsync(ct);
+        rows.RemoveAll(x => failed.Any(f => x.Key.StartsWith(f[..^FailedSuffix.Length] + ".", StringComparison.Ordinal)));
         return rows.ConvertAll(x =>
         {
             var value = JsonNode.Parse(x.ValueJson)!;

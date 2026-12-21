@@ -258,7 +258,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         if (job.PackageId is not null) await PackageConcurrency.ReleaseAsync(db, job.PackageId, token, ct);
         await ExecutionJournal.FinishAttemptAsync(db, token, now, "Suspended", null, ct);
         var name = step.Length <= 200 ? step : step[..200];
-        ExecutionJournal.AddLog(db, job, $"Suspended until {resumeAt.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)} UTC at \"{name}\"", now);
+        ExecutionJournal.AddLog(db, job, $"Suspended until {resumeAt.ToString("yyyy-MM-dd HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)} UTC at \"{name}\"", now);
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
         return true;

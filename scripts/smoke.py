@@ -137,6 +137,10 @@ with tempfile.TemporaryDirectory() as tmp:
         assert hook(b'{"order":7}',at=time.time()-600)[0]==401
         code, hooked=hook(b'{"order":7}'); assert code==202, (code, hooked)
         wait_job(hooked['id'],'Succeeded',30)
+        code, large=hook(json.dumps({'order':'x'*200_000}).encode()); assert code==202, (code, large)
+        assert hook(json.dumps({'order':'x'*262_144}).encode())[0]==413
+        # Keys the scheduler and webhooks generate themselves cannot be taken by a caller.
+        assert request(f'/api/flow-runs/{hook_flow}/1','POST',{},headers={'Idempotency-Key':'schedule:x:1'})[0]==400
         # Approval: the run waits without a worker, a Viewer sees the wait but cannot answer it, an Operator resumes it.
         wait_flow='smoke.wait.'+secrets.token_hex(4)
         assert request('/api/flows','POST',{'name':wait_flow,'version':1,'definition':{'actions':[{'name':'approval','type':'wait','signal':'approve','timeoutSeconds':600}]}})[0]==201

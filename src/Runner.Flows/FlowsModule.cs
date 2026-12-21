@@ -130,12 +130,13 @@ public static class FlowsRegistration
             try { input = http.Request.ContentLength is 0 ? null : await JsonNode.ParseAsync(http.Request.Body, cancellationToken: ct); }
             catch (JsonException) { return Results.BadRequest(new { error = "Body must be a JSON object" }); }
             var key = http.Request.Headers["Idempotency-Key"].ToString() is { Length: > 0 } header ? header : null;
+            if (Admission.ReservedKey(key)) return Results.BadRequest(new { error = "Idempotency key uses a reserved prefix" });
             await using var db = await factory.CreateDbContextAsync(ct);
             var launch = await launcher.EnqueueAsync(db, name, version, input, key, null, clock.UtcNow, ct);
             http.Items["RunnerAudit"] = new { flow = name, version, job = launch.Job?.Id };
             return launch.Job is null ? Results.Json(new { error = launch.Error }, statusCode: launch.Status)
                 : Results.Json(launch.Job, statusCode: launch.Status);
-        });
+        }).RequireRateLimiting("submission");
         // Operator: resume a run that waits for an approval or another signal. The audit names the signal, never its payload.
         api.MapPost("/flow-runs/{jobId:guid}/signals/{name}", async (Guid jobId, string name, HttpContext http, FlowRunStore store, ClusterClock clock, CancellationToken ct) =>
         {

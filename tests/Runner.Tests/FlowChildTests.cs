@@ -36,7 +36,7 @@ public sealed partial class StoreTests
     {
         var id = await StartParent();
         var child = await ChildOf(id);
-        Assert.Equal($"{id}:sub", child.IdempotencyKey);
+        Assert.Equal($"child:{id}:sub", child.IdempotencyKey);
         var payload = JsonNode.Parse(child.Payload)!;
         Assert.Equal(("child", 1, id.ToString()), (payload["flow"]!.GetValue<string>(), payload["version"]!.GetValue<int>(), payload["input"]!["id"]!.GetValue<string>()));
         Assert.Equal((id, 1), (payload["parent"]!["jobId"]!.GetValue<Guid>(), payload["parent"]!["depth"]!.GetValue<int>()));
@@ -128,7 +128,7 @@ public sealed partial class StoreTests
         var path = string.Join('.', Enumerable.Repeat(new string('a', 60), 4));
         Assert.True(FlowRunStore.ChildKey(id, path).Length <= 160);
         Assert.NotEqual(FlowRunStore.ChildKey(id, path), FlowRunStore.ChildKey(id, path + "b"));
-        Assert.Equal($"{id}:sub", FlowRunStore.ChildKey(id, "sub"));
+        Assert.Equal($"child:{id}:sub", FlowRunStore.ChildKey(id, "sub"));
         await Task.CompletedTask;
     }
 

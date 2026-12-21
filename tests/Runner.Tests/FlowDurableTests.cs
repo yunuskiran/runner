@@ -139,6 +139,33 @@ public sealed class FlowDurableTests
         Assert.Equal(2, flaky.Calls);
     }
 
+    [Fact] public async Task Retry_mixing_short_and_long_backoffs_ends_after_count()
+    {
+        useFlaky = true; flaky.FailFirst = 1000;
+        var flow = RetryFlow("""{"count":4,"interval":10,"type":"exponential"}"""); // 10 s and 20 s in process, 40 s and 80 s suspend
+        for (var turn = 0; turn < 2; turn++)
+            clock = (await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow))).ResumeAtUtc.AddSeconds(1);
+        Assert.Equal("http_status_500", (await Assert.ThrowsAsync<JobExecutionException>(() => Run(flow))).Code);
+        Assert.Equal(5, flaky.Calls); // the first call and four retries
+    }
+
+    [Fact] public async Task Foreach_one_at_a_time_waits_between_items()
+    {
+        const string flow = """
+            {"actions":[{"name":"each","type":"foreach","items":"{{input.ids}}","actions":[
+              {"name":"detail","type":"http","connection":"shop","path":"/orders/{{item}}"},
+              {"name":"pause","type":"delay","seconds":30}]}]}
+            """;
+        for (var item = 1; item <= 3; item++)
+        {
+            var suspended = await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow, JsonNode.Parse("""{"ids":[1,2,3]}""")));
+            Assert.Equal((item, clock.AddSeconds(30)), (api.Calls, suspended.ResumeAtUtc));
+            clock = suspended.ResumeAtUtc;
+        }
+        Assert.Equal("Succeeded", (await Run(flow, JsonNode.Parse("""{"ids":[1,2,3]}""")))["status"]!.GetValue<string>());
+        Assert.Equal(3, api.Calls);
+    }
+
     [Fact] public async Task Retry_exhausted_fails_with_original_code()
     {
         useFlaky = true; flaky.FailFirst = 100;

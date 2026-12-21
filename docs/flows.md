@@ -85,7 +85,7 @@ Limits per flow:
 
 - Waiting steps need checkpoints, so `"checkpoints": false` is rejected.
 - They cannot be combined with a DbQueue `receive` in the same flow, because message locks do not survive a suspend.
-- Inside `foreach` and `parallel`, every item or branch runs until it finishes or waits; the job then sleeps until the earliest resume time.
+- Inside `parallel` and a `foreach` with concurrency above 1, every item or branch runs until it finishes or waits; the job then sleeps until the earliest resume time. A `foreach` that runs one item at a time finishes an item, its waits included, before it starts the next.
 
 **Delay.** `{"type":"delay","seconds":60}` or `{"type":"delay","until":"{{input.startAt}}"}`, at most 31 days.
 
@@ -103,15 +103,16 @@ Open the waiting run under **Job activity** and press **Approve** or **Reject** 
 
 ![Approving a waiting run](images/flow-approval.png)
 
-The output's `by` is the signed-in user or key that sent the signal. Without a signal in time the step fails with `flow_wait_timeout`, or continues with `timedOut: true`. Signal names are unique in a flow.
+The output's `by` is the signed-in user or key that sent the signal. Without a signal in time the step fails with `flow_wait_timeout`, or continues with `timedOut: true`. Signal names are unique in a flow and stored once per run, so one signal answers a wait inside `foreach` for every item. A signal for a wait that already timed out or was abandoned gets 409.
 
-**Child flow.** `{"type":"flow","flow":"billing.close","version":3,"input":{"id":"{{item.id}}"}}` runs a pinned version as its own job. The version must exist and be enabled when the parent is registered. The parent is woken when the child ends; it also looks every 5 minutes, which covers a cancelled child. A child that fails or is cancelled fails the step with `flow_child_failed`. Children nest at most 5 levels. Cancelling a parent does not cancel its child.
+**Child flow.** `{"type":"flow","flow":"billing.close","version":3,"input":{"id":"{{item.id}}"}}` runs a pinned version as its own job. The version must exist and be enabled when the parent is registered. The parent is woken when the child ends; it also looks every 5 minutes, which covers a cancelled child. A child that fails or is cancelled fails the step with `flow_child_failed`. Children nest at most 5 levels. Cancelling a parent, or the failure of another `parallel` branch, does not cancel its child.
 
 ## Branches, errors and variables
 
 - **Switch** runs the first case whose `value` equals `on`, otherwise `default`.
 - **Parallel** runs all branches at once. The first failure stops the others and fails the step.
 - **Try / catch** (`scope`): when a step in `actions` fails, `catch` runs and the flow continues; it reads `{{actions.<scope>.error.code}}` and `.error.action`. Without a `catch` the error stops the run. `finally` runs in both cases. Cancellation and a lost lease are never caught.
+  - **A caught error is final for that run.** Later attempts and the dashboard's **Retry** go on from the `catch`; they do not run the failed step again, because the `catch` may already have undone earlier steps. To repeat a failing call, give the step a retry policy; to start over, start a new run. A timed-out `wait` also keeps its deadline.
 - **Variables** are created with `init` at the top level and read as `{{variables.<name>}}`. A flow holds at most 50 variables and 64 KiB. They cannot change inside `parallel` or a `foreach` with concurrency above 1.
 
 ## Retrying one step
@@ -122,14 +123,14 @@ The output's `by` is the signed-in user or key that sent the signal. Without a s
 "retry": {"count": 5, "interval": 30, "type": "exponential", "maxInterval": 600}
 ```
 
-`count` is 1–10 and `interval` is in seconds. `exponential` doubles the wait each time, with ±10% jitter. Waits up to 30 seconds stay in the worker; longer ones suspend the job. After the last retry the step fails as usual. A retried call may have reached the other system, so it stays **at least once**.
+`count` is 1–10 and `interval` is in seconds. `exponential` doubles the wait each time, with ±10% jitter. Waits up to 30 seconds stay in the worker; longer ones suspend the job. After the last retry the step fails as usual; if the whole job is attempted again, the step gets one more call, not a new series. A retried call may have reached the other system, so it stays **at least once**.
 
 ## Triggers
 
 | Trigger | How |
 |---|---|
 | Dashboard | **Run now** or a schedule |
-| API | `POST /api/flow-runs/{name}/{version}` with the input as JSON body (Operator), optional `Idempotency-Key` header |
+| API | `POST /api/flow-runs/{name}/{version}` with the input as JSON body (Operator), optional `Idempotency-Key` header (prefixes `schedule:`, `dbqueue:`, `hook:` and `child:` are reserved) |
 | DbQueue | A topic subscription that targets a flow, see [dbqueue.md](dbqueue.md) |
 | Webhook | `POST /hooks/flows/{trigger}` with a signature |
 

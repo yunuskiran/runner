@@ -19,7 +19,7 @@ public sealed partial class StoreTests
         Assert.Equal("{\"ok\":true}", (await store.LoadCheckpointsAsync(added.Id, default))["step1"]);
         Assert.Equal("Suspended", (await db.Attempts.SingleAsync(x => x.JobId == added.Id)).Outcome);
         Assert.Contains(await db.JobLogs.Where(x => x.JobId == added.Id).Select(x => x.Message).ToListAsync(),
-            m => m == $"Suspended until {now.AddHours(1):HH:mm:ss} UTC at \"wait1\"");
+            m => m == $"Suspended until {now.AddHours(1):yyyy-MM-dd HH:mm:ss} UTC at \"wait1\"");
         Assert.Equal(0, await db.Alerts.CountAsync());
         Assert.Null(await Claim(now.AddMinutes(59)));
         Assert.Equal(1, (await Claim(now.AddHours(1)))!.Attempts);

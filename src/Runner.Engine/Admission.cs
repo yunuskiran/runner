@@ -3,6 +3,10 @@ namespace Runner.Engine;
 
 public static class Admission
 {
+    private static readonly string[] ReservedPrefixes = ["schedule:", "dbqueue:", "hook:", "child:"];
+    /// <summary>Idempotency keys Runner generates itself. A caller that took one could block a schedule, delivery, webhook or child run.</summary>
+    public static bool ReservedKey(string? key) => key is not null && ReservedPrefixes.Any(x => key.StartsWith(x, StringComparison.Ordinal));
+
     // Call inside the enqueue transaction, before channel/job writes. Covers all API replicas.
     public static Task<int> LockAsync(RunnerDb db, CancellationToken ct) => db.ClusterLeases.Where(x => x.Name == "admission")
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.UntilUtc, x => x.UntilUtc), ct);
