@@ -4,7 +4,7 @@ using Runner.Engine;
 namespace Runner.DbQueue;
 
 /// <summary>A locked session. Pass <see cref="SessionLock"/> to receive, state and renew calls.</summary>
-public sealed record AcceptedSession(string SessionId, string SessionLock, DateTime LockedUntilUtc);
+public sealed record AcceptedSession(string SessionId, string SessionLock, DateTime LockedUntilUtc, int LockSeconds);
 
 /// <summary>
 /// Session locks for session-enabled queues: one consumer per session at a time, messages in send order. Locks are DB rows
@@ -54,7 +54,7 @@ public sealed class DbQueueSessions(IDbContextFactory<RunnerDb> factory, DbQueue
             x.State == DbQueueStates.Locked && x.LockOwnerLeaseToken != job.LeaseToken), ct);
         work.Mark(job.LeaseToken!.Value);
         await transaction.CommitAsync(ct);
-        return new AcceptedSession(sessionId, token.ToString("N"), until);
+        return new AcceptedSession(sessionId, token.ToString("N"), until, queue.LockSeconds);
     }
 
     /// <summary>Creates the session row outside the lock transaction; a concurrent creator winning the race is fine.</summary>

@@ -6,7 +6,7 @@ namespace Runner.DbQueue;
 
 /// <summary>A peek-locked message. <see cref="LockToken"/> is opaque: "{batch}.{sequence}".</summary>
 public sealed record ReceivedMessage(string MessageId, string LockToken, long SequenceNumber, string Body, string? CorrelationId,
-    string? SessionId, IReadOnlyDictionary<string, string> Properties, int DeliveryCount, DateTime EnqueuedUtc, DateTime LockedUntilUtc);
+    string? SessionId, IReadOnlyDictionary<string, string> Properties, int DeliveryCount, DateTime EnqueuedUtc, DateTime LockedUntilUtc, int LockSeconds);
 
 /// <summary>
 /// Peek-lock receive for pull queues. Complete/DeadLetter are recorded against the consuming attempt and applied only
@@ -66,7 +66,7 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
             .Where(x => x.LockToken == batch && x.LockOwnerLeaseToken == job.LeaseToken).OrderBy(x => x.SequenceNumber).ToListAsync(ct);
         if (rows.Count > 0) work.Mark(job.LeaseToken!.Value);
         await transaction.CommitAsync(ct);
-        return rows.Select(ToReceived).ToList();
+        return rows.Select(x => ToReceived(x, queue.LockSeconds)).ToList();
     }
 
     /// <summary>Room for message bodies and properties in one host-call response, after envelope fields.</summary>
@@ -89,9 +89,9 @@ public sealed class DbQueueReceiver(IDbContextFactory<RunnerDb> factory, DbQueue
         return candidates;
     }
 
-    internal static ReceivedMessage ToReceived(DbQueueMessage x) => new(x.MessageId, $"{x.LockToken:N}.{x.SequenceNumber}", x.SequenceNumber, x.Body,
+    internal static ReceivedMessage ToReceived(DbQueueMessage x, int lockSeconds) => new(x.MessageId, $"{x.LockToken:N}.{x.SequenceNumber}", x.SequenceNumber, x.Body,
         x.CorrelationId, x.SessionId, x.PropertiesJson is null ? new Dictionary<string, string>() : JsonSerializer.Deserialize<Dictionary<string, string>>(x.PropertiesJson)!,
-        x.DeliveryCount, x.EnqueuedUtc, x.LockedUntilUtc ?? x.EnqueuedUtc);
+        x.DeliveryCount, x.EnqueuedUtc, x.LockedUntilUtc ?? x.EnqueuedUtc, lockSeconds);
 
     internal static async Task<DbQueueEntity> LoadQueueAsync(RunnerDb db, string name, CancellationToken ct)
     {

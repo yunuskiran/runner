@@ -217,6 +217,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 var wait = s["maxWaitSeconds"]?.GetValue<int>() ?? 0;
                 var sessionId = Templated("sessionId");
                 string? sessionLock = null;
+                int? sessionLockSeconds = null;
                 JsonNode? response = null;
                 if (sessionId is null)
                 {
@@ -237,6 +238,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                     var session = (JsonObject)accepted;
                     sessionId = session["sessionId"]!.GetValue<string>();
                     sessionLock = session["sessionLock"]!.GetValue<string>();
+                    sessionLockSeconds = session["lockSeconds"]?.GetValue<int>();
                     response = await DbQueueAsync(run.Context, "receive", new JsonObject { ["queue"] = queue, ["maxMessages"] = max, ["maxWaitSeconds"] = wait, ["sessionLock"] = sessionLock }, ct);
                 }
                 var messages = response!["messages"]!.AsArray();
@@ -245,10 +247,11 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 // LockSeconds/2 while the run lasts; if one is lost anyway, the message may be redelivered (at least once).
                 foreach (var message in messages)
                     await DbQueueAsync(run.Context, "complete", new JsonObject { ["queue"] = queue, ["lockToken"] = message!["lockToken"]!.GetValue<string>() }, ct);
-                var lockedUntil = messages.Select(m => m?["lockedUntilUtc"]?.GetValue<DateTime>()).Where(x => x is not null).Min();
-                var lockFor = lockedUntil is { } until ? until.ToUniversalTime() - DateTime.UtcNow : TimeSpan.FromSeconds(60);
+                // The lock duration comes from the server, so renewal never depends on this host's clock agreeing with the database's.
+                // An empty session receive still holds the session lock, so the session's duration applies too.
+                var lockSeconds = messages.Select(m => m?["lockSeconds"]?.GetValue<int>()).Append(sessionLockSeconds).Where(x => x > 0).Min() ?? 60;
                 run.RenewLocks(queue, [.. messages.Select(m => m!["lockToken"]!.GetValue<string>())], sessionLock,
-                    TimeSpan.FromTicks(Math.Clamp(lockFor.Ticks / 2, TimeSpan.FromSeconds(1).Ticks, TimeSpan.FromMinutes(30).Ticks)));
+                    TimeSpan.FromTicks(Math.Clamp(TimeSpan.FromSeconds(lockSeconds).Ticks / 2, TimeSpan.FromSeconds(1).Ticks, TimeSpan.FromMinutes(30).Ticks)));
                 return new JsonObject { ["messages"] = messages.DeepClone(), ["sessionId"] = sessionLock is null ? null : sessionId };
             }
             default:

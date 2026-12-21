@@ -57,7 +57,7 @@ public static class TelemetrySetup
                 if (!otlp && azure is null) return;
                 // The exporters sit behind the tail filter: only failed or slow jobs' traces leave the process.
                 var filter = config.GetSection("Telemetry").Get<JobTraceOptions>() ?? new JobTraceOptions();
-                if (otlp) t.AddProcessor(_ => new JobTraceFilter(filter, new OtlpTraceExporter(new OtlpExporterOptions())));
+                if (otlp) t.AddProcessor(_ => new JobTraceFilter(filter, new OtlpTraceExporter(OtlpTraceOptions(config))));
                 if (azure is not null) t.AddProcessor(_ => { var o = new AzureMonitorExporterOptions(); Azure(o); return new JobTraceFilter(filter, new AzureMonitorTraceExporter(o)); });
             })
             .WithMetrics(m =>
@@ -68,6 +68,27 @@ public static class TelemetrySetup
             });
         if (warnings.Count > 0) builder.Services.AddHostedService(sp => new StartupWarnings(warnings, sp.GetRequiredService<ILogger<TelemetryPlan>>()));
         return new TelemetryPlan(azure is not null, otlp, warnings);
+    }
+
+    /// <summary>
+    /// OTLP trace exporter options from the host configuration (appsettings and environment), following the OTLP spec:
+    /// <c>OTEL_EXPORTER_OTLP_TRACES_*</c> overrides <c>OTEL_EXPORTER_OTLP_*</c>; a traces endpoint is used as given, while the
+    /// generic endpoint gets <c>/v1/traces</c> appended for http/protobuf. Built here because the trace exporter sits behind the
+    /// tail filter instead of being added by the SDK.
+    /// </summary>
+    internal static OtlpExporterOptions OtlpTraceOptions(IConfiguration config)
+    {
+        string? Read(string key) => config[$"OTEL_EXPORTER_OTLP_TRACES_{key}"] is { Length: > 0 } own ? own : config[$"OTEL_EXPORTER_OTLP_{key}"] is { Length: > 0 } all ? all : null;
+        var options = new OtlpExporterOptions();
+        if (Read("PROTOCOL") is { } protocol)
+            options.Protocol = protocol.Trim().ToLowerInvariant() switch { "http/protobuf" => OtlpExportProtocol.HttpProtobuf, _ => OtlpExportProtocol.Grpc };
+        if (config["OTEL_EXPORTER_OTLP_TRACES_ENDPOINT"] is { Length: > 0 } traces && Uri.TryCreate(traces, UriKind.Absolute, out var own))
+            options.Endpoint = own;
+        else if (config["OTEL_EXPORTER_OTLP_ENDPOINT"] is { Length: > 0 } endpoint && Uri.TryCreate(endpoint, UriKind.Absolute, out var all))
+            options.Endpoint = options.Protocol == OtlpExportProtocol.HttpProtobuf ? new Uri(all.AbsoluteUri.TrimEnd('/') + "/v1/traces") : all;
+        if (Read("HEADERS") is { } headers) options.Headers = headers;
+        if (Read("TIMEOUT") is { } timeout && int.TryParse(timeout, out var ms) && ms > 0) options.TimeoutMilliseconds = ms;
+        return options;
     }
 
     /// <summary>Needs an <c>InstrumentationKey</c> GUID; an <c>IngestionEndpoint</c>, when present, must be an absolute URL.</summary>

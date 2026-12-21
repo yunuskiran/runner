@@ -186,7 +186,7 @@ Exporting is off by default. When on, only Runner jobs and what belongs to them 
 | Metrics | `Meter("Runner")`: `runner.jobs.finished`, `runner.jobs.duration`, `runner.dbqueue.ready`, `runner.dbqueue.deadletter`, `runner.dbqueue.oldest_ready_age` | CPU, memory, GC, runtime, process and ASP.NET Core metrics |
 | Logs | Warning and above | Information and below (the console still shows them; job logs stay in the database) |
 
-Span tags are IDs, types, attempts and outcome codes (`runner.job.id`, `runner.job.type`, `runner.job.attempt`, `runner.outcome`, `runner.error_code`). Payloads, message bodies, SQL, script source and secrets are never exported. Child-process spans keep only allow-listed tags; URLs are dropped.
+Span tags are IDs, types, attempts and outcome codes (`runner.job.id`, `runner.job.type`, `runner.job.attempt`, `runner.outcome`, `runner.error_code`). Payloads, message bodies, SQL, script source and secrets are never exported. Child-process spans keep only allow-listed tags; URLs are dropped. A child span keeps its name only for Runner's own spans (`job.child`, `host.call`, even if plugin code renames them); other spans are named after their `ActivitySource`, because a span name can carry SQL, URLs or IDs. A process-mode job sends at most 256 spans, and one of them is always `job.child` with the outcome.
 
 ### Azure Monitor setup
 
@@ -201,6 +201,10 @@ Span tags are IDs, types, attempts and outcome codes (`runner.job.id`, `runner.j
 3. Restart the nodes. A missing or malformed connection string logs one startup warning and the node keeps running without the exporter. When Azure Monitor cannot be reached, the exporter retries in memory for a short time and then drops data. It writes no files, and telemetry never blocks or fails a job.
 
 Each node reports `service.name` = `runner` and `service.instance.id` = `Runner:InstanceName` (or the machine name).
+
+### OTLP setup
+
+Set `Telemetry:OtlpEnabled` to `true` and point the exporter at a collector with the standard `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_PROTOCOL` and `OTEL_EXPORTER_OTLP_HEADERS` keys. Traces, metrics and logs read them from the host configuration, so they work as environment variables or in `appsettings.json`. For traces, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, `_PROTOCOL`, `_HEADERS` and `_TIMEOUT` override the generic keys; a traces endpoint is used as given, while the generic endpoint gets `/v1/traces` appended for `http/protobuf`. Headers often carry an API key: keep them in the environment, not in committed settings. OTLP receives the same filtered signals as Azure Monitor: failed or slow job traces, Runner metrics and Warning+ logs.
 
 ### Cost controls
 

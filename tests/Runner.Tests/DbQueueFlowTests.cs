@@ -33,10 +33,10 @@ public sealed partial class StoreTests
         Assert.Contains("'lockToken' is required", ParseError("""{"actions":[{"name":"a","type":"dbqueue","operation":"deadletter","queue":"q"}]}"""));
     }
 
-    private (FlowRunner Runner, HostOperationRegistry Host, JobStore Jobs) QueueFlowHarness(FakeApi? api = null)
+    private (FlowRunner Runner, HostOperationRegistry Host, JobStore Jobs) QueueFlowHarness(FakeApi? api = null, ClusterClock? clock = null)
     {
         var work = new DbQueueWork();
-        var host = new HostOperationRegistry(DbQueueHostOperations.Create(new DbQueueStore(factory, work), new DbQueueReceiver(factory, work), new DbQueueSessions(factory, work)));
+        var host = new HostOperationRegistry(DbQueueHostOperations.Create(new DbQueueStore(factory, work), new DbQueueReceiver(factory, work, clock), new DbQueueSessions(factory, work, clock)));
         var options = Options.Create(new FlowOptions { Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } } });
         var runner = new FlowRunner(new FlowConnectors(api ?? new FakeApi(), options, new FakeMail()), new DatabaseCommands(Options.Create(new OperationOptions())));
         return (runner, host, new JobStore(factory, participants: [new DbQueueParticipant(work)]));
@@ -199,6 +199,33 @@ public sealed partial class StoreTests
         Assert.Empty(await Messages("work")); // Completed once by the successful run.
     }
 
+    private sealed class SkewedTime(TimeSpan offset) : TimeProvider
+    {
+        public override DateTimeOffset GetUtcNow() => System.GetUtcNow() + offset;
+    }
+
+    [Fact] public async Task Flow_lock_renewal_follows_the_queue_lock_when_the_server_clock_is_ahead()
+    {
+        await CreateQueue("work"); await SetLockSeconds("work", 5); await Publish("work", "m1");
+        await Add(attempts: 3);
+        var server = new ClusterClock(factory, new SkewedTime(TimeSpan.FromMinutes(10))); // The database clock runs 10 minutes ahead of this host.
+        var at = server.UtcNow;
+        var (runner, host, jobs) = QueueFlowHarness(new FakeApi
+        {
+            OnCall = async () =>
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+                var held = Assert.Single(await Messages("work"));
+                Assert.Equal((DbQueueStates.Locked, 1), (held.State, held.DeliveryCount));
+                Assert.True(held.LockedUntilUtc > server.UtcNow, "the lock lapsed: renewal waited for the local clock");
+            }
+        }, server);
+        var job = (await store.ClaimAsync("test-worker", at, TimeSpan.FromMinutes(5), default))!;
+        await runner.RunAsync(FlowParser.Parse(ReceiveThenCall), null, JobContexts.Create(job, jobs, host, _ => { }), default);
+        Assert.True(await jobs.CompleteAsync(job, at, null, default));
+        Assert.Empty(await Messages("work"));
+    }
+
     [Fact] public async Task Flow_lock_renewal_stops_after_lock_lost()
     {
         await CreateQueue("work"); await SetLockSeconds("work", 5); await Publish("work", "m1");
@@ -231,6 +258,29 @@ public sealed partial class StoreTests
         Assert.Equal((1, 1), (renewals, lost)); // One renewal at LockSeconds/2 found the lock lost; no further attempts.
         Assert.True(await jobs.CompleteAsync(job, now, null, default));
         Assert.Single(await Messages("work")); // The stale lock is not settled by this run.
+    }
+
+    [Fact] public async Task Flow_keeps_an_empty_session_locked_for_the_whole_run()
+    {
+        await CreateQueue("orders", session: true); await SetLockSeconds("orders", 5);
+        await Add(attempts: 3);
+        var api = new FakeApi
+        {
+            OnCall = async () => // No messages yet, but the run owns session s1 until it ends.
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+                await using var db = factory.CreateDbContext();
+                var row = await db.Set<DbQueueSessionRow>().SingleAsync(x => x.SessionId == "s1");
+                Assert.True(row.LockedUntilUtc > DateTime.UtcNow, "the session lock lapsed while the run still owned it");
+            }
+        };
+        const string flow = """
+            {"actions":[
+              {"name":"r","type":"dbqueue","operation":"receive","queue":"orders","sessionId":"s1"},
+              {"name":"list","type":"http","connection":"shop","path":"/orders"}
+            ]}
+            """;
+        Assert.True(await RunFlow(flow, null, null, api: api));
     }
 
     [Fact] public async Task Flow_session_lock_renewal_stops_after_session_lock_lost()

@@ -87,6 +87,47 @@ public sealed class JobTraceFilterTests : IDisposable
         Assert.Equal(0, filter.BufferedJobs);
     }
 
+    [Fact] public void Buffer_cap_holds_under_concurrent_jobs()
+    {
+        Start(new JobTraceOptions { MaxBufferedJobs = 4 });
+        const int threads = 32;
+        for (var round = 0; round < 50; round++)
+        {
+            using var ready = new Barrier(threads);
+            var roots = new Activity[threads];
+            var workers = Enumerable.Range(0, threads).Select(i => new Thread(() =>
+            {
+                roots[i] = source.StartActivity("job.execute")!;
+                var child = source.StartActivity("child")!;
+                ready.SignalAndWait();
+                child.Stop();
+            })).ToList();
+            workers.ForEach(t => t.Start()); workers.ForEach(t => t.Join());
+            Assert.True(filter!.BufferedJobs <= 4, $"round {round}: {filter.BufferedJobs} jobs buffered over a cap of 4");
+            foreach (var root in roots) { Activity.Current = root; root.SetTag("runner.outcome", "succeeded"); root.Stop(); }
+            Assert.Equal(0, filter.BufferedJobs);
+        }
+    }
+
+    [Fact] public void Spans_ending_with_their_root_leave_nothing_buffered()
+    {
+        Start();
+        for (var round = 0; round < 3000; round++)
+        {
+            Activity.Current = null;
+            var root = source.StartActivity("job.execute")!;
+            var child = source.StartActivity("child")!;
+            Activity.Current = null;
+            using var ready = new Barrier(2);
+            var ending = new Thread(() => { ready.SignalAndWait(); child.Stop(); });
+            ending.Start();
+            ready.SignalAndWait();
+            root.SetTag("runner.outcome", "succeeded"); root.Stop();
+            ending.Join();
+        }
+        Assert.Equal(0, filter!.BufferedJobs); // a span racing its root's end must not leave an entry behind
+    }
+
     [Fact] public void Job_span_tags_carry_ids_type_attempt_and_outcome()
     {
         var job = new Runner.Engine.Job { Id = Guid.NewGuid(), Type = "echo", Attempts = 2, Payload = "{}" };

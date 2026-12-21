@@ -30,8 +30,27 @@ public sealed class JobTraceFilter(JobTraceOptions options, BaseExporter<Activit
     private readonly ConcurrentDictionary<ActivityTraceId, Trace> traces = new();
     // Marks a job seen while the buffer was full: its spans are dropped, its root is still judged on its own.
     private static readonly Trace Full = new();
+    // Guards the buffered-job count with the insert, so concurrent jobs cannot pass the cap together. This bounds local memory only.
+    private readonly Lock gate = new();
+    private int buffered;
 
-    public int BufferedJobs => traces.Values.Count(x => !ReferenceEquals(x, Full));
+    public int BufferedJobs => Volatile.Read(ref buffered);
+
+    private Trace Open(Activity root, ActivityTraceId id)
+    {
+        if (traces.TryGetValue(id, out var open)) return open;
+        lock (gate)
+        {
+            if (traces.TryGetValue(id, out open)) return open;
+            // The root may have ended (and been judged) since RunningRoot: an entry now would never be removed.
+            // Activity.Stop sets IsStopped before the root reaches OnExport, whose removal takes this same lock.
+            if (root.IsStopped) return Full;
+            open = buffered < options.MaxBufferedJobs ? new Trace() : Full;
+            if (!ReferenceEquals(open, Full)) buffered++;
+            traces[id] = open;
+            return open;
+        }
+    }
 
     private static bool IsRoot(Activity activity) => activity.OperationName == RootName && activity.ParentSpanId == default;
 
@@ -48,13 +67,14 @@ public sealed class JobTraceFilter(JobTraceOptions options, BaseExporter<Activit
     {
         if (!IsRoot(data))
         {
-            if (RunningRoot(data) is null) return; // outside a job, or its root already ended
-            var open = traces.GetOrAdd(data.TraceId, _ => traces.Count < options.MaxBufferedJobs ? new Trace() : Full);
+            if (RunningRoot(data) is not { } root) return; // outside a job, or its root already ended
+            var open = Open(root, data.TraceId);
             if (!ReferenceEquals(open, Full))
                 lock (open) { if (open.Spans.Count < options.MaxSpansPerJob) open.Spans.Add(data); else open.Dropped++; }
             return;
         }
-        traces.TryRemove(data.TraceId, out var trace);
+        Trace? trace;
+        lock (gate) { if (traces.TryRemove(data.TraceId, out trace) && !ReferenceEquals(trace, Full)) buffered--; }
         if (!Keep(data)) return;
         Activity[] spans = [];
         if (trace is not null && !ReferenceEquals(trace, Full)) lock (trace) { spans = [.. trace.Spans]; if (trace.Dropped > 0) data.SetTag("runner.spans_dropped", trace.Dropped); }
