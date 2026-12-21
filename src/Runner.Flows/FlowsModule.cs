@@ -58,6 +58,7 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
         catch (JsonException) { return "Flow payload must be {\"flow\":name,\"version\":n,\"input\":{...}}"; }
         if (request?.Flow is null || !FlowParser.FlowName().IsMatch(request.Flow) || request.Version < 1) return "Flow payload needs a flow name and a pinned version";
         if (request.Input.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.Object)) return "Flow input must be a JSON object";
+        if (request.Parent is { Depth: < 1 or > FlowRunner.MaxChildDepth }) return $"Child flows nest at most {FlowRunner.MaxChildDepth} levels";
         var record = await db.Set<FlowRecord>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Flow && x.Version == request.Version, ct);
         if (record is null || !record.Enabled) return "Unknown or disabled flow version";
         return MissingResources(FlowParser.Parse(record.DefinitionJson).Actions, connectors, operations.Value, host).FirstOrDefault();
@@ -194,6 +195,7 @@ public static class FlowsRegistration
             // Audit records the flow identity and hash, never the definition (it can contain SQL text).
             http.Items["RunnerAudit"] = $"flow {record.Name} v{record.Version} sha256:{record.DefinitionHash}";
             await using var db = await factory.CreateDbContextAsync(ct);
+            if (await FlowRunStore.MissingChildAsync(db, document, ct) is { } child) return Results.BadRequest(new { error = child });
             db.Add(record);
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException) { return Results.Conflict(new { error = "Flow versions are immutable; register a new version" }); }

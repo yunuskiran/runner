@@ -40,7 +40,7 @@ public sealed class FlowValidationException(string message) : Exception(message)
 public static partial class FlowParser
 {
     public const int MaxActions = 200, MaxDepth = 4, MaxSwitchCases = 20, MaxParallelBranches = 10, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable", "wait"];
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable", "wait", "flow"];
     public const int MaxDelaySeconds = 31 * 86400;
     public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
 
@@ -151,7 +151,7 @@ public static partial class FlowParser
     }
 
     /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
-    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" or "wait" ||
+    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" or "wait" or "flow" ||
         (a.Settings["retry"] is JsonObject retry && MaxBackoffSeconds(retry) > MaxInProcessBackoffSeconds);
 
     private static void ValidateAction(FlowAction a)
@@ -226,6 +226,11 @@ public static partial class FlowParser
                 Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
                 Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
                 Require(Text("op") is "increment" || a.Settings.ContainsKey("value"), "'value' is required");
+                break;
+            case "flow":
+                Require(Text("flow") is { } child && FlowName().IsMatch(child), "'flow' names a registered flow (a literal name, not a template)");
+                Require(a.Settings["version"] is JsonValue pinned && pinned.GetValueKind() == JsonValueKind.Number && pinned.TryGetValue<int>(out var version) && version >= 1, "'version' pins a flow version (1 or higher)");
+                Require(a.Settings["input"] is null or JsonObject, "'input' must be an object");
                 break;
             case "wait":
                 Require(Text("signal") is { } signal && ActionName().IsMatch(signal), "'signal' must be an identifier");

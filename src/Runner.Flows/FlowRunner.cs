@@ -6,7 +6,7 @@ using Runner.Engine;
 namespace Runner.Flows;
 
 /// <summary>
-/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail) and waits are checkpointed
+/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail), waits and child flows are checkpointed
 /// with lease-fenced writes, so a retried attempt replays their recorded outputs instead of repeating them. Containers
 /// (condition, foreach) and compose are recomputed deterministically from those outputs. Delivery to external systems
 /// remains at least once: a crash between a side effect and its checkpoint repeats that one action.
@@ -18,13 +18,16 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
     /// <summary>In-process wait for short retry back-offs (at most <see cref="FlowParser.MaxInProcessBackoffSeconds"/>).</summary>
     public Func<TimeSpan, CancellationToken, Task> Sleep { get; init; } = Task.Delay;
     public const int MaxForeachItems = 10000, MaxCheckpointBytes = 256 * 1024;
-    private static readonly string[] Checkpointed = ["http", "database", "mail", "wait"];
+    private static readonly string[] Checkpointed = ["http", "database", "mail", "wait", "flow"];
+    public const int MaxChildDepth = 5;
+    /// <summary>How often a waiting parent looks at its child when no completion woke it.</summary>
+    public static readonly TimeSpan ChildCheckInterval = TimeSpan.FromMinutes(5);
 
-    public async Task<JsonObject> RunAsync(FlowDocument flow, JsonNode? input, JobContext context, CancellationToken ct)
+    public async Task<JsonObject> RunAsync(FlowDocument flow, JsonNode? input, JobContext context, CancellationToken ct, int depth = 0)
     {
         IReadOnlyDictionary<string, string> saved = flow.Checkpoints && context.LoadCheckpointsAsync is { } load
             ? await load(ct) : new Dictionary<string, string>();
-        var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context);
+        var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context) { Depth = depth };
         try { await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct); }
         catch (FlowSuspended suspended) { throw new JobSuspendedException(suspended.ResumeAt, suspended.Path); }
         finally { await run.StopRenewalsAsync(); }
@@ -39,6 +42,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         private volatile bool live;
         public void GoLive() => live = true;
         public JobContext Context => context;
+        /// <summary>0 for a run started directly, 1 for its child and so on.</summary>
+        public int Depth { get; init; }
         public int Executed => Volatile.Read(ref executed);
         public int Replayed => Volatile.Read(ref replayed);
         public bool TryReplay(string path, out JsonNode? output)
@@ -209,6 +214,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return await DelayAsync(s, scope, path, run, ct);
             case "wait":
                 return await WaitAsync(s, path, run, ct);
+            case "flow":
+                return await ChildAsync(s, scope, path, run, ct);
             case "variable":
                 return new JsonObject { ["value"] = scope.Variables.Apply(Text("op"), Text("variable"), s.ContainsKey("value") ? FlowTemplate.Evaluate(s["value"], scope) : null) };
             case "scope":
@@ -365,6 +372,41 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
     }
 
     /// <summary>
+    /// Runs a pinned child flow as its own job and suspends until it ends. The child is found again by its idempotency key,
+    /// so a crash between enqueue and checkpoint does not start a second one.
+    /// </summary>
+    private async Task<JsonNode?> ChildAsync(JsonObject s, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        var children = store ?? throw new JobExecutionException("flow_child_unavailable");
+        if (run.Depth >= MaxChildDepth) throw new JobExecutionException("flow_child_depth");
+        Guid childId;
+        if (run.Pending(path + FlowRunStore.WaitSuffix)?["childId"]?.GetValue<Guid>() is { } recorded) childId = recorded;
+        else
+        {
+            var input = s["input"] is null ? null : FlowTemplate.Evaluate(s["input"], scope);
+            var launch = await children.StartChildAsync(s["flow"]!.GetValue<string>(), s["version"]!.GetValue<int>(), input,
+                new FlowParent(run.Context.JobId, path, run.Depth + 1), Clock(), ct);
+            if (launch.Job is null)
+            {
+                await run.LogAsync("Error", $"Flow action '{path}' could not start its child flow: {launch.Error}", ct);
+                throw new JobExecutionException("flow_child_rejected");
+            }
+            childId = launch.Job.Id;
+            await run.SavePendingAsync(path + FlowRunStore.WaitSuffix, new JsonObject
+                { ["signal"] = FlowRunStore.ChildSignal(childId), ["resumeAt"] = Clock() + ChildCheckInterval, ["childId"] = childId }, ct);
+            await run.LogAsync("Information", $"Flow action '{path}' started child run {childId}", ct);
+        }
+        var child = await children.ReadChildAsync(run.Context.JobId, childId, ct);
+        if (child is { State: JobState.Succeeded }) return child.Value.ResultJson is { } json ? JsonNode.Parse(json) : new JsonObject();
+        if (child is null or { State: JobState.DeadLetter or JobState.Cancelled })
+        {
+            await run.LogAsync("Error", $"Flow action '{path}': child run {childId} did not succeed", ct);
+            throw new JobExecutionException("flow_child_failed");
+        }
+        throw new FlowSuspended(Clock() + ChildCheckInterval, path);
+    }
+
+    /// <summary>
     /// DbQueue through the generic host call (Flows does not reference the module). Sends are an outbox and dead-letters
     /// apply on success; a retried attempt receives again because a failed attempt's locks are released.
     /// </summary>
@@ -447,7 +489,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
     }
 }
 
-public sealed record FlowRunRequest(string Flow, int Version, JsonElement Input = default);
+public sealed record FlowRunRequest(string Flow, int Version, JsonElement Input = default, FlowParent? Parent = null);
 
 public sealed class FlowJobHandler(IDbContextFactory<RunnerDb> factory, FlowRunner runner) : IJobHandler
 {
@@ -463,7 +505,7 @@ public sealed class FlowJobHandler(IDbContextFactory<RunnerDb> factory, FlowRunn
         if (!record.Enabled) throw new JobExecutionException("flow_disabled");
         var document = FlowParser.Parse(record.DefinitionJson);
         var input = request.Input.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? null : JsonNode.Parse(request.Input.GetRawText());
-        var result = await runner.RunAsync(document, input, context, ct);
+        var result = await runner.RunAsync(document, input, context, ct, request.Parent?.Depth ?? 0);
         context.ReportResult?.Invoke(result.ToJsonString());
     }
 }

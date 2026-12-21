@@ -1,3 +1,4 @@
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -28,7 +29,44 @@ public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLaunch
     public const int MaxSignalBytes = 16 * 1024;
     /// <summary>Key suffix of the checkpoint a wait records before it suspends; its output is recorded under the plain path.</summary>
     internal const string WaitSuffix = "#wait";
-    internal FlowLauncher Launcher => launcher;
+    /// <summary>Marker signals written by a finished child run; ':' keeps them apart from operator signal names.</summary>
+    internal static string ChildSignal(Guid childId) => $"child:{childId:N}";
+
+    /// <summary>One child per parent run and step: <c>&lt;parent&gt;:&lt;path&gt;</c>, with long paths replaced by their hash.</summary>
+    public static string ChildKey(Guid parentId, string path) => $"{parentId}:{path}" is { Length: <= 160 } key ? key
+        : $"{parentId}:sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))}";
+
+    /// <summary>Enqueues the pinned child run, or finds the one an earlier attempt enqueued.</summary>
+    internal async Task<FlowLaunch> StartChildAsync(string flow, int version, JsonNode? input, FlowParent parent, DateTime now, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await launcher.EnqueueAsync(db, flow, version, input, ChildKey(parent.JobId, parent.Path), parent, now, ct);
+    }
+
+    /// <summary>
+    /// Reads a child run for its waiting parent. The marker of an earlier completion is removed before the read: if the child
+    /// was requeued, only its next completion wakes the parent; a completion after the removal writes a new marker.
+    /// </summary>
+    internal async Task<(JobState State, string? ResultJson)?> ReadChildAsync(Guid parentId, Guid childId, CancellationToken ct)
+    {
+        var marker = ChildSignal(childId);
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await db.Set<FlowSignal>().Where(x => x.JobId == parentId && x.Name == marker).ExecuteDeleteAsync(ct);
+        return await db.Jobs.AsNoTracking().Where(x => x.Id == childId).Select(x => new { x.State, x.ResultJson }).SingleOrDefaultAsync(ct) is { } child
+            ? (child.State, child.ResultJson) : null;
+    }
+
+    /// <summary>Registration check: every pinned child version must exist and be enabled.</summary>
+    public static async Task<string?> MissingChildAsync(RunnerDb db, FlowDocument flow, CancellationToken ct)
+    {
+        foreach (var action in FlowParser.Flatten(flow.Actions).Where(x => x.Type == "flow"))
+        {
+            var name = action.Settings["flow"]!.GetValue<string>(); var version = action.Settings["version"]!.GetValue<int>();
+            if (!await db.Set<FlowRecord>().AnyAsync(x => x.Name == name && x.Version == version && x.Enabled, ct))
+                return $"Action '{action.Name}': unknown or disabled child flow {name} v{version}";
+        }
+        return null;
+    }
 
     public async Task<FlowSignalOutcome> SignalAsync(Guid jobId, string name, JsonNode? payload, string? by, DateTime now, CancellationToken ct)
     {
@@ -87,11 +125,26 @@ public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLaunch
     }
 }
 
-/// <summary>Keeps a flow run from sleeping through a signal that arrived while it was suspending.</summary>
+/// <summary>
+/// Wakes the parent in the transaction that finishes a child run, and keeps a suspending run from sleeping through a
+/// signal or child completion that arrived in the meantime. A child finalized outside completion (cancellation, or a lease
+/// that expired on the last attempt) is found by the parent's periodic check instead.
+/// </summary>
 public sealed class FlowRunParticipant : IJobCompletionParticipant
 {
-    public bool HasWork(Job job) => false;
-    public Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct) => Task.CompletedTask;
+    public bool HasWork(Job job) => Parent(job) is not null;
+
+    public async Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct)
+    {
+        if (finalState == JobState.Pending || Parent(job) is not { } parent) return; // a retry is not the child's outcome
+        if (await JobStore.WakeAsync(db, parent.JobId, now, ct) == 0) return; // the parent was deleted
+        var marker = FlowRunStore.ChildSignal(job.Id);
+        if (!await db.Set<FlowSignal>().AnyAsync(x => x.JobId == parent.JobId && x.Name == marker, ct))
+            db.Add(new FlowSignal { JobId = parent.JobId, Name = marker, CreatedUtc = now });
+    }
+
+    private static FlowParent? Parent(Job job) => job.Type != FlowJobHandler.JobType || !job.Payload.Contains("\"parent\"", StringComparison.Ordinal) ? null
+        : JsonSerializer.Deserialize<FlowRunRequest>(job.Payload, JsonSerializerOptions.Web)?.Parent;
 
     public async Task<bool> ResumeNowAsync(RunnerDb db, Job job, CancellationToken ct)
     {

@@ -152,6 +152,14 @@ with tempfile.TemporaryDirectory() as tmp:
         assert 'smoke-secret-payload' not in json.dumps(request('/api/audit')[1])
         print('PASS: flow run endpoint (Operator, Viewer refused) and signed webhook trigger (bad or stale signature refused)')
         print('PASS: flow approval wait (Viewer reads, Operator signals once, payload-free audit)')
+        # Child flow: a missing pinned child is refused at registration; the child's completion wakes the parent within seconds.
+        parent_flow='smoke.parent.'+secrets.token_hex(4)
+        def parent(version): return {'name':parent_flow,'version':1,'definition':{'actions':[{'name':'sub','type':'flow','flow':hook_flow,'version':version,'input':{'order':3}}]}}
+        assert request('/api/flows','POST',parent(99))[0]==400
+        assert request('/api/flows','POST',parent(1))[0]==201
+        code, run=request(f'/api/flow-runs/{parent_flow}/1','POST',{}); assert code==201, (code, run)
+        wait_job(run['id'],'Succeeded',30)
+        print('PASS: child flow run wakes its parent')
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting
