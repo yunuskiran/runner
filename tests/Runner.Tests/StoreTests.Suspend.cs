@@ -53,6 +53,12 @@ public sealed partial class StoreTests
         await store.SuspendAsync(job, now, now.AddHours(1), "x", default);
         await using (var db = factory.CreateDbContext()) Assert.Equal(1, await JobStore.WakeAsync(db, job.Id, now.AddSeconds(5), default));
         Assert.Equal(job.Id, (await Claim(now.AddSeconds(5)))!.Id);
-        await using (var db = factory.CreateDbContext()) Assert.Equal(0, await JobStore.WakeAsync(db, job.Id, now.AddSeconds(6), default)); // running
+        await using (var db = factory.CreateDbContext())
+        {
+            var before = (await db.Jobs.AsNoTracking().SingleAsync()).AvailableUtc;
+            Assert.Equal(1, await JobStore.WakeAsync(db, job.Id, now.AddSeconds(6), default)); // running: locked, not changed
+            Assert.Equal(before, (await db.Jobs.AsNoTracking().SingleAsync()).AvailableUtc);
+            Assert.Equal(0, await JobStore.WakeAsync(db, Guid.NewGuid(), now, default));
+        }
     }
 }

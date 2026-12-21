@@ -233,7 +233,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     /// <summary>
     /// Durable suspend: under the same lease fencing as completion the job returns to Pending at
     /// <paramref name="resumeAtUtc"/>, gives back the attempt its claim took and keeps its checkpoints.
-    /// Completion participants are not called; a suspend is not a completion.
+    /// A suspend is not a completion: participants are only asked whether the awaited event already arrived.
     /// </summary>
     public async Task<bool> SuspendAsync(Job job, DateTime now, DateTime resumeAtUtc, string step, CancellationToken ct)
     {
@@ -253,6 +253,8 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 .SetProperty(x => x.AvailableUtc, resumeAt).SetProperty(x => x.ErrorCode, (string?)null)
                 .SetProperty(x => x.LeaseToken, (Guid?)null).SetProperty(x => x.LeaseUntilUtc, (DateTime?)null), ct) == 1;
         if (!suspended) return false;
+        foreach (var participant in completionParticipants)
+            if (await participant.ResumeNowAsync(db, job, ct)) { resumeAt = now; await WakeAsync(db, job.Id, now, ct); break; }
         if (job.PackageId is not null) await PackageConcurrency.ReleaseAsync(db, job.PackageId, token, ct);
         await ExecutionJournal.FinishAttemptAsync(db, token, now, "Suspended", null, ct);
         var name = step.Length <= 200 ? step : step[..200];
@@ -262,10 +264,13 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         return true;
     }
 
-    /// <summary>Makes a waiting (Pending, not yet due) job claimable now. Used by signals and child completion.</summary>
+    /// <summary>
+    /// Locks the job row for the caller's transaction and makes a waiting (Pending, not yet due) job claimable now; any other
+    /// state is left as it is. Returns 0 only when the job does not exist. Used by signals and child completion.
+    /// </summary>
     public static Task<int> WakeAsync(RunnerDb db, Guid jobId, DateTime now, CancellationToken ct) =>
-        db.Jobs.Where(x => x.Id == jobId && x.State == JobState.Pending && x.AvailableUtc > now)
-            .ExecuteUpdateAsync(s => s.SetProperty(x => x.AvailableUtc, now), ct);
+        db.Jobs.Where(x => x.Id == jobId)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.AvailableUtc, x => x.State == JobState.Pending && x.AvailableUtc > now ? now : x.AvailableUtc), ct);
 
     public async Task<int> DispatchSchedulesAsync(DateTime now, CancellationToken ct)
     {

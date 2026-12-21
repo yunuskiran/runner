@@ -15,4 +15,11 @@ public interface IJobCompletionParticipant
 
     /// <param name="finalState">Succeeded, Pending (retry scheduled) or DeadLetter.</param>
     Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct);
+
+    /// <summary>
+    /// Asked inside the suspend transaction, after the job row is locked: true makes the job claimable at once because what
+    /// it waits for already arrived. Writers that wake a job lock the same row (<see cref="JobStore.WakeAsync"/>) before
+    /// they store the event, so an event is either seen here or wakes the suspended job.
+    /// </summary>
+    Task<bool> ResumeNowAsync(RunnerDb db, Job job, CancellationToken ct) => Task.FromResult(false);
 }

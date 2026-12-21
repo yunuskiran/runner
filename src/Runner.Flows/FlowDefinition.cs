@@ -40,7 +40,7 @@ public sealed class FlowValidationException(string message) : Exception(message)
 public static partial class FlowParser
 {
     public const int MaxActions = 200, MaxDepth = 4, MaxSwitchCases = 20, MaxParallelBranches = 10, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable"];
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable", "wait"];
     public const int MaxDelaySeconds = 31 * 86400;
     public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
 
@@ -76,6 +76,10 @@ public static partial class FlowParser
         var checkpoints = obj["checkpoints"] is not JsonValue flag || flag.GetValueKind() != JsonValueKind.False;
         var all = Flatten(parsed).ToList();
         CheckVariableWrites(parsed, concurrent: false, topLevel: true);
+        // A signal is stored once per run and name, so two waits on one name could not be told apart.
+        var signals = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var wait in all.Where(x => x.Type == "wait"))
+            if (!signals.Add(wait.Settings["signal"]!.GetValue<string>())) throw new FlowValidationException($"Action '{wait.Name}': wait signal names must be unique in the flow");
         if (all.Any(IsSuspendPoint))
         {
             // A suspended run resumes by replaying checkpoints; receive locks do not survive a suspend.
@@ -147,7 +151,7 @@ public static partial class FlowParser
     }
 
     /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
-    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" ||
+    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" or "wait" ||
         (a.Settings["retry"] is JsonObject retry && MaxBackoffSeconds(retry) > MaxInProcessBackoffSeconds);
 
     private static void ValidateAction(FlowAction a)
@@ -222,6 +226,12 @@ public static partial class FlowParser
                 Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
                 Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
                 Require(Text("op") is "increment" || a.Settings.ContainsKey("value"), "'value' is required");
+                break;
+            case "wait":
+                Require(Text("signal") is { } signal && ActionName().IsMatch(signal), "'signal' must be an identifier");
+                Require(a.Settings["timeoutSeconds"] is JsonValue timeout && timeout.GetValueKind() == JsonValueKind.Number && timeout.TryGetValue<int>(out var limit) && limit is >= 1 and <= MaxDelaySeconds,
+                    $"'timeoutSeconds' must be a number 1–{MaxDelaySeconds}");
+                Require(a.Settings["onTimeout"] is null || Text("onTimeout") is "fail" or "continue", "'onTimeout' must be fail or continue");
                 break;
             case "delay":
             {

@@ -6,19 +6,19 @@ using Runner.Engine;
 namespace Runner.Flows;
 
 /// <summary>
-/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail) are checkpointed
+/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail) and waits are checkpointed
 /// with lease-fenced writes, so a retried attempt replays their recorded outputs instead of repeating them. Containers
 /// (condition, foreach) and compose are recomputed deterministically from those outputs. Delivery to external systems
 /// remains at least once: a crash between a side effect and its checkpoint repeats that one action.
 /// </summary>
-public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database, ClusterClock? clusterClock = null)
+public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database, ClusterClock? clusterClock = null, FlowRunStore? store = null)
 {
     /// <summary>Current UTC time for suspend points; the sampled cluster clock in the host.</summary>
     public Func<DateTime> Clock { get; init; } = () => clusterClock?.UtcNow ?? DateTime.UtcNow;
     /// <summary>In-process wait for short retry back-offs (at most <see cref="FlowParser.MaxInProcessBackoffSeconds"/>).</summary>
     public Func<TimeSpan, CancellationToken, Task> Sleep { get; init; } = Task.Delay;
     public const int MaxForeachItems = 10000, MaxCheckpointBytes = 256 * 1024;
-    private static readonly string[] Checkpointed = ["http", "database", "mail"];
+    private static readonly string[] Checkpointed = ["http", "database", "mail", "wait"];
 
     public async Task<JsonObject> RunAsync(FlowDocument flow, JsonNode? input, JobContext context, CancellationToken ct)
     {
@@ -207,6 +207,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return await QueueAsync(s, scope, run, ct);
             case "delay":
                 return await DelayAsync(s, scope, path, run, ct);
+            case "wait":
+                return await WaitAsync(s, path, run, ct);
             case "variable":
                 return new JsonObject { ["value"] = scope.Variables.Apply(Text("op"), Text("variable"), s.ContainsKey("value") ? FlowTemplate.Evaluate(s["value"], scope) : null) };
             case "scope":
@@ -338,6 +340,28 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         }
         if (resumeAt > now) throw new FlowSuspended(resumeAt, path);
         return new JsonObject { ["resumedAt"] = resumeAt };
+    }
+
+    /// <summary>
+    /// Waits for a signal. The deadline is recorded as <c>path#wait</c>, then the run suspends until it; the signal wakes the job.
+    /// The outcome (signal or timeout) is recorded as the step output, so a late signal cannot change a replay.
+    /// </summary>
+    private async Task<JsonNode?> WaitAsync(JsonObject s, string path, Run run, CancellationToken ct)
+    {
+        var signals = store ?? throw new JobExecutionException("flow_wait_unavailable");
+        var name = s["signal"]!.GetValue<string>();
+        if (await signals.FindSignalAsync(run.Context.JobId, name, ct) is { } received) return received;
+        var now = Clock();
+        DateTime deadline;
+        if (run.Pending(path + FlowRunStore.WaitSuffix)?["resumeAt"]?.GetValue<DateTime>() is { } recorded) deadline = DateTime.SpecifyKind(recorded, DateTimeKind.Utc);
+        else
+        {
+            deadline = now.AddSeconds(s["timeoutSeconds"]!.GetValue<int>());
+            await run.SavePendingAsync(path + FlowRunStore.WaitSuffix, new JsonObject { ["signal"] = name, ["resumeAt"] = deadline }, ct);
+        }
+        if (deadline > now) throw new FlowSuspended(deadline, path);
+        if (s["onTimeout"]?.GetValue<string>() == "continue") return new JsonObject { ["timedOut"] = true };
+        throw new JobExecutionException("flow_wait_timeout");
     }
 
     /// <summary>

@@ -137,7 +137,21 @@ with tempfile.TemporaryDirectory() as tmp:
         assert hook(b'{"order":7}',at=time.time()-600)[0]==401
         code, hooked=hook(b'{"order":7}'); assert code==202, (code, hooked)
         wait_job(hooked['id'],'Succeeded',30)
+        # Approval: the run waits without a worker, a Viewer sees the wait but cannot answer it, an Operator resumes it.
+        wait_flow='smoke.wait.'+secrets.token_hex(4)
+        assert request('/api/flows','POST',{'name':wait_flow,'version':1,'definition':{'actions':[{'name':'approval','type':'wait','signal':'approve','timeoutSeconds':600}]}})[0]==201
+        code, waiting=request(f'/api/flow-runs/{wait_flow}/1','POST',{}); assert code==201, (code, waiting)
+        deadline=time.time()+30
+        while not (waits:=request(f"/api/flow-runs/{waiting['id']}/waits",auth=False,headers={'X-Runner-Key':viewer_key})[1]) and time.time()<deadline: time.sleep(.1)
+        assert waits[0]['signal']=='approve', waits
+        signal=f"/api/flow-runs/{waiting['id']}/signals/approve"
+        assert request(signal,'POST',{'decision':'approve'},auth=False,headers={'X-Runner-Key':viewer_key})[0]==403
+        assert request(signal,'POST',{'decision':'smoke-secret-payload'},auth=False,headers={'X-Runner-Key':operator_key})[0]==201
+        assert request(signal,'POST',{'decision':'reject'})[0]==409
+        wait_job(waiting['id'],'Succeeded',30)
+        assert 'smoke-secret-payload' not in json.dumps(request('/api/audit')[1])
         print('PASS: flow run endpoint (Operator, Viewer refused) and signed webhook trigger (bad or stale signature refused)')
+        print('PASS: flow approval wait (Viewer reads, Operator signals once, payload-free audit)')
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting

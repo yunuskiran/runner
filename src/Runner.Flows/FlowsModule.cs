@@ -16,7 +16,7 @@ namespace Runner.Flows;
 /// <summary>Logic Apps-style flows as an optional Runner module: its own table, schema version, handler, validator and API.</summary>
 public sealed class FlowsModule : IRunnerModule
 {
-    public const int SchemaVersion = 8;
+    public const int SchemaVersion = 8, SignalsSchemaVersion = 12;
     public string Name => "flows";
     public string Title => "Flows";
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration) => services.AddRunnerFlows(configuration);
@@ -31,11 +31,19 @@ public sealed class FlowsModule : IRunnerModule
         flow.HasIndex(x => new { x.Name, x.Version }).IsUnique();
         flow.Property(x => x.Name).HasMaxLength(120);
         flow.Property(x => x.DefinitionHash).HasMaxLength(64);
+        var signal = builder.Entity<FlowSignal>();
+        signal.ToTable("FlowSignals");
+        signal.HasIndex(x => new { x.JobId, x.Name }).IsUnique();
+        signal.HasOne<Job>().WithMany().HasForeignKey(x => x.JobId).OnDelete(DeleteBehavior.Cascade);
+        signal.Property(x => x.Name).HasMaxLength(64);
+        signal.Property(x => x.By).HasMaxLength(200);
     }
     public IReadOnlyList<ModuleUpgrade> Upgrades { get; } =
     [
         new(SchemaVersion, "Flows", typeof(FlowsModule).Assembly, "Runner.Flows.Migrations.008-flows",
-            async (db, ct) => await db.Set<FlowRecord>().AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct))
+            async (db, ct) => await db.Set<FlowRecord>().AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct)),
+        new(SignalsSchemaVersion, "FlowSignals", typeof(FlowsModule).Assembly, "Runner.Flows.Migrations.012-flow-signals",
+            async (db, ct) => await db.Set<FlowSignal>().AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct))
     ];
 }
 
@@ -92,6 +100,8 @@ public static class FlowsRegistration
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<FlowJobHandler>());
         services.AddSingleton<IJobPayloadValidator, FlowPayloadValidator>();
         services.AddSingleton<FlowLauncher>();
+        services.AddSingleton<FlowRunStore>();
+        services.AddSingleton<IJobCompletionParticipant, FlowRunParticipant>();
         return services;
     }
 
@@ -125,6 +135,23 @@ public static class FlowsRegistration
             return launch.Job is null ? Results.Json(new { error = launch.Error }, statusCode: launch.Status)
                 : Results.Json(launch.Job, statusCode: launch.Status);
         });
+        // Operator: resume a run that waits for an approval or another signal. The audit names the signal, never its payload.
+        api.MapPost("/flow-runs/{jobId:guid}/signals/{name}", async (Guid jobId, string name, HttpContext http, FlowRunStore store, ClusterClock clock, CancellationToken ct) =>
+        {
+            if (!FlowParser.ActionName().IsMatch(name)) return Results.NotFound();
+            http.Items["RunnerAudit"] = new { job = jobId, signal = name };
+            if (http.Request.ContentLength > FlowRunStore.MaxSignalBytes) return Results.BadRequest(new { error = "Signal payload exceeds 16 KiB" });
+            JsonNode? payload = null;
+            var body = new byte[FlowRunStore.MaxSignalBytes + 1];
+            var length = await http.Request.Body.ReadAtLeastAsync(body, body.Length, throwOnEndOfStream: false, ct);
+            if (length > FlowRunStore.MaxSignalBytes) return Results.BadRequest(new { error = "Signal payload exceeds 16 KiB" });
+            try { if (length > 0) payload = JsonNode.Parse(body.AsSpan(0, length)); }
+            catch (JsonException) { return Results.BadRequest(new { error = "Body must be JSON" }); }
+            var outcome = await store.SignalAsync(jobId, name, payload, http.User.Identity?.Name, clock.UtcNow, ct);
+            return outcome.Error is null ? Results.StatusCode(outcome.Status) : Results.Json(new { error = outcome.Error }, statusCode: outcome.Status);
+        });
+        api.MapGet("/flow-runs/{jobId:guid}/waits", async (Guid jobId, FlowRunStore store, CancellationToken ct) =>
+            await store.WaitsAsync(jobId, ct) is { } waits ? Results.Ok(waits.Select(x => new { x.Path, x.Signal, x.TimeoutUtc })) : Results.NotFound());
         var flows = api.MapGroup("/flows");
         flows.MapGet("/", async (int? page, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {
