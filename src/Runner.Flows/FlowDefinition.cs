@@ -22,14 +22,25 @@ public sealed record FlowDocument(IReadOnlyList<FlowAction> Actions, bool Checkp
 /// One action. <see cref="Settings"/> holds the raw JSON object; string values may contain <c>{{ expression }}</c>
 /// templates evaluated against <c>input</c>, <c>actions</c>, <c>item</c>, <c>index</c> and <c>run</c>.
 /// </summary>
-public sealed record FlowAction(string Name, string Type, JsonObject Settings, IReadOnlyList<FlowAction> Actions, IReadOnlyList<FlowAction> Else);
+public sealed record FlowAction(string Name, string Type, JsonObject Settings, IReadOnlyList<FlowAction> Actions, IReadOnlyList<FlowAction> Else)
+{
+    /// <summary>switch cases (Key = "case0"…, Value = the case value) and parallel branches (Key = branch name).</summary>
+    public IReadOnlyList<FlowBranch> Branches { get; init; } = [];
+    /// <summary>scope: steps that run after try and catch, whether or not they failed.</summary>
+    public IReadOnlyList<FlowAction> Finally { get; init; } = [];
+    /// <summary>Every directly nested step list.</summary>
+    public IEnumerable<FlowAction> Children => Actions.Concat(Else).Concat(Finally).Concat(Branches.SelectMany(b => b.Actions));
+}
+
+/// <summary>A switch case or a parallel branch.</summary>
+public sealed record FlowBranch(string Key, JsonNode? Value, IReadOnlyList<FlowAction> Actions);
 
 public sealed class FlowValidationException(string message) : Exception(message);
 
 public static partial class FlowParser
 {
-    public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay"];
+    public const int MaxActions = 200, MaxDepth = 4, MaxSwitchCases = 20, MaxParallelBranches = 10, MaxDefinitionBytes = 256 * 1024;
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel"];
     public const int MaxDelaySeconds = 31 * 86400;
     public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
 
@@ -88,8 +99,26 @@ public static partial class FlowParser
             if (!ActionName().IsMatch(name) || !names.Add(name)) throw new FlowValidationException($"Action names must be unique identifiers: '{name}'");
             if (!ActionTypes.Contains(type)) throw new FlowValidationException($"Action '{name}' has unknown type '{type}'");
             var children = action["actions"] is JsonArray nested ? ParseList(nested, depth + 1, ref count, names) : [];
-            var otherwise = action["else"] is JsonArray alternative ? ParseList(alternative, depth + 1, ref count, names) : [];
-            var parsed = new FlowAction(name, type, action, children, otherwise);
+            // scope keeps its catch list where condition keeps else; switch keeps default there.
+            var otherwiseKey = type switch { "scope" => "catch", "switch" => "default", _ => "else" };
+            var otherwise = action[otherwiseKey] is JsonArray alternative ? ParseList(alternative, depth + 1, ref count, names) : [];
+            var finallyList = type == "scope" && action["finally"] is JsonArray last ? ParseList(last, depth + 1, ref count, names) : [];
+            var branches = new List<FlowBranch>();
+            var listKey = type switch { "switch" => "cases", "parallel" => "branches", _ => null };
+            if (listKey is not null && action[listKey] is JsonArray list)
+            {
+                var keys = new HashSet<string>(StringComparer.Ordinal);
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (list[i] is not JsonObject branch || branch["actions"] is not JsonArray steps)
+                        throw new FlowValidationException($"Action '{name}': every {(type == "switch" ? "case" : "branch")} needs an 'actions' array");
+                    var key = type == "switch" ? $"case{i}" : branch["name"]?.GetValue<string>() ?? "";
+                    if (!ActionName().IsMatch(key) || !keys.Add(key)) throw new FlowValidationException($"Action '{name}': branch names must be unique identifiers");
+                    if (type == "switch" && !branch.ContainsKey("value")) throw new FlowValidationException($"Action '{name}': every case needs a 'value'");
+                    branches.Add(new FlowBranch(key, branch["value"]?.DeepClone(), ParseList(steps, depth + 1, ref count, names)));
+                }
+            }
+            var parsed = new FlowAction(name, type, action, children, otherwise) { Finally = finallyList, Branches = branches };
             ValidateAction(parsed);
             result.Add(parsed);
         }
@@ -98,7 +127,7 @@ public static partial class FlowParser
 
     /// <summary>Every action, nested ones included, in document order.</summary>
     public static IEnumerable<FlowAction> Flatten(IEnumerable<FlowAction> actions) =>
-        actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Actions)).Concat(Flatten(a.Else)));
+        actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Children)));
 
     /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
     public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" ||
@@ -195,7 +224,22 @@ public static partial class FlowParser
             Require(policy["maxInterval"] is null || Int("maxInterval") is { } max && max >= Int("interval") && max <= MaxRetryIntervalSeconds,
                 "'retry.maxInterval' must be at least 'interval' and at most a day");
         }
-        if (a.Type is not ("condition" or "foreach") && (a.Actions.Count > 0 || a.Else.Count > 0))
-            throw new FlowValidationException($"Action '{a.Name}': only condition and foreach may nest actions");
+        switch (a.Type)
+        {
+            case "scope":
+                Require(a.Actions.Count > 0, "needs 'actions' (the try steps)");
+                break;
+            case "switch":
+                Require(Text("on") is { Length: > 0 }, "'on' must be an expression");
+                Require(a.Branches.Count is >= 1 and <= MaxSwitchCases, $"'cases' must list 1–{MaxSwitchCases} cases");
+                Require(a.Branches.All(b => b.Actions.Count > 0), "every case needs at least one action");
+                break;
+            case "parallel":
+                Require(a.Branches.Count is >= 2 and <= MaxParallelBranches, $"'branches' must list 2–{MaxParallelBranches} branches");
+                Require(a.Branches.All(b => b.Actions.Count > 0), "every branch needs at least one action");
+                break;
+        }
+        if (a.Type is not ("condition" or "foreach" or "scope" or "switch") && (a.Actions.Count > 0 || a.Else.Count > 0))
+            throw new FlowValidationException($"Action '{a.Name}': only condition, foreach, scope and switch nest actions");
     }
 }

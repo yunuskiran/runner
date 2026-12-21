@@ -73,7 +73,7 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
                 _ => true
             };
             if (!ok) yield return $"Action '{action.Name}' uses unknown {action.Type} connection '{name}'";
-            foreach (var nested in MissingResources(action.Actions.Concat(action.Else), connectors, operations, host)) yield return nested;
+            foreach (var nested in MissingResources(action.Children, connectors, operations, host)) yield return nested;
         }
     }
 }

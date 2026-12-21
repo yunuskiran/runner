@@ -55,6 +55,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxCheckpointBytes) throw new JobExecutionException("flow_output_too_large");
             await save(path, json, ct);
         }
+        public bool CanRecord => save is not null && !live;
         /// <summary>The raw checkpoint a suspend point recorded in an earlier attempt, if any.</summary>
         public JsonNode? Pending(string path) => saved.TryGetValue(path, out var json) ? JsonNode.Parse(json) : null;
         public async Task SavePendingAsync(string path, JsonNode value, CancellationToken ct)
@@ -127,9 +128,11 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             }
             catch (JobExecutionException e) when (!e.Code.StartsWith("flow_", StringComparison.Ordinal))
             {
+                e.Data[FailedPath] ??= path;
                 await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Code}", ct);
                 throw;
             }
+            catch (Exception e) when (e is JobExecutionException or RunnerOperationException) { e.Data[FailedPath] ??= path; throw; }
             scope.Set(action.Name, output);
             if (Checkpointed.Contains(action.Type)) await run.RecordAsync(path, output, ct);
         }
@@ -204,6 +207,17 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return await QueueAsync(s, scope, run, ct);
             case "delay":
                 return await DelayAsync(s, scope, path, run, ct);
+            case "scope":
+                return await ScopeAsync(action, scope, path, run, ct);
+            case "switch":
+            {
+                var on = FlowTemplate.EvaluateString(Text("on"), scope);
+                var match = action.Branches.FirstOrDefault(b => FlowTemplate.Compare("equals", on, b.Value));
+                await RunListAsync(match?.Actions ?? action.Else, scope, $"{path}.{match?.Key ?? "default"}.", run, ct);
+                return new JsonObject { ["case"] = match is null ? "default" : action.Branches.ToList().IndexOf(match).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+            }
+            case "parallel":
+                return await ParallelAsync(action, scope, path, run, ct);
             default: throw new JobExecutionException("flow_unknown_action");
         }
     }
@@ -238,6 +252,62 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             }
         }
         static string Code(Exception e) => e is JobExecutionException j ? j.Code : ((RunnerOperationException)e).Code;
+    }
+
+    private const string FailedPath = "flow.failedPath";
+
+    /// <summary>
+    /// try/catch/finally. The catch sees <c>actions.&lt;scope&gt;.error</c> ({code, action}). When the catch starts the error is
+    /// recorded as <c>path#failed</c>, so a replay after a suspend inside the catch goes straight to the catch again.
+    /// Suspends and cancellation are never caught, and finally does not run for them (the resumed run will).
+    /// </summary>
+    private async Task<JsonNode?> ScopeAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        JsonObject? error = run.Pending(path + "#failed") is JsonObject recorded ? recorded : null;
+        Exception? failure = null;
+        if (error is null)
+        {
+            try { await RunListAsync(action.Actions, scope, path + ".try.", run, ct); }
+            catch (Exception e) when (e is JobExecutionException or RunnerOperationException && !ct.IsCancellationRequested)
+            {
+                failure = e;
+                error = new JsonObject { ["code"] = e is JobExecutionException j ? j.Code : ((RunnerOperationException)e).Code, ["action"] = e.Data[FailedPath] as string ?? path };
+                if (action.Else.Count > 0 && run.CanRecord) await run.SavePendingAsync(path + "#failed", error.DeepClone(), ct);
+            }
+        }
+        var output = new JsonObject { ["status"] = error is null ? "Succeeded" : "Failed", ["error"] = error?.DeepClone() };
+        scope.Set(action.Name, output);
+        Exception? rethrow = action.Else.Count > 0 ? null : failure;
+        if (error is not null && action.Else.Count > 0)
+        {
+            try { await RunListAsync(action.Else, scope, path + ".catch.", run, ct); }
+            catch (Exception e) when (e is JobExecutionException or RunnerOperationException && !ct.IsCancellationRequested) { rethrow = e; }
+        }
+        if (action.Finally.Count > 0) await RunListAsync(action.Finally, scope, path + ".finally.", run, ct);
+        if (rethrow is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(rethrow);
+        return output;
+    }
+
+    /// <summary>
+    /// Runs every branch at once. The first failure cancels the other branches and fails the step; otherwise, if a branch
+    /// suspended, the step suspends until the earliest resume time once every branch finished or suspended.
+    /// </summary>
+    private async Task<JsonNode?> ParallelAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        using var siblings = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var suspends = new System.Collections.Concurrent.ConcurrentBag<FlowSuspended>();
+        Exception? failure = null;
+        await Task.WhenAll(action.Branches.Select(async branch =>
+        {
+            try { await RunListAsync(branch.Actions, scope, $"{path}.{branch.Key}.", run, siblings.Token); }
+            catch (FlowSuspended suspended) { suspends.Add(suspended); }
+            catch (OperationCanceledException) when (siblings.IsCancellationRequested && !ct.IsCancellationRequested) { }
+            catch (Exception e) { if (Interlocked.CompareExchange(ref failure, e, null) is null) await siblings.CancelAsync(); }
+        }));
+        ct.ThrowIfCancellationRequested();
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
+        if (FlowSuspended.Earliest(suspends) is { } first) throw first;
+        return new JsonObject { ["branches"] = action.Branches.Count };
     }
 
     /// <summary>
