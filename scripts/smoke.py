@@ -10,6 +10,8 @@ base = f'http://127.0.0.1:{port}'
 key = secrets.token_hex(32)
 operator_key = secrets.token_hex(32)
 viewer_key = secrets.token_hex(32)
+hook_flow = 'smoke.hook.'+secrets.token_hex(4)
+hook_secret = secrets.token_hex(32)
 operations = os.environ.get('SMOKE_OPERATIONS', 'false').lower() == 'true'
 deliveries = []
 class AlertReceiver(http.server.BaseHTTPRequestHandler):
@@ -27,7 +29,8 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Development', ASPNETCORE_URLS=base,
                Security__ApiKey=key, Security__ApiKeys__smokeoperator__Role='Operator', Security__ApiKeys__smokeoperator__Key=operator_key, Security__ApiKeys__smokeviewer__Role='Viewer', Security__ApiKeys__smokeviewer__Key=viewer_key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
                Storage__ConnectionString='Data Source='+tmp+'/jobs.db;Default Timeout=30', Runner__PollMilliseconds='100',
-               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Modules__dbqueue__Enabled=os.environ.get('SMOKE_DBQUEUE', 'true'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2')
+               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Modules__dbqueue__Enabled=os.environ.get('SMOKE_DBQUEUE', 'true'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2',
+               Flows__Triggers__smokehook__Flow=hook_flow, Flows__Triggers__smokehook__Version='1', Flows__Triggers__smokehook__SecretEnv='SMOKE_HOOK_SECRET', SMOKE_HOOK_SECRET=hook_secret)
     if os.environ.get('SMOKE_MSSQL') and os.environ.get('SMOKE_POSTGRES'):raise ValueError('Select one smoke storage provider')
     if os.environ.get('SMOKE_MSSQL'):env.update(Storage__Provider='Mssql',Storage__ConnectionString=os.environ['SMOKE_MSSQL'])
     if os.environ.get('SMOKE_POSTGRES'):
@@ -120,6 +123,21 @@ with tempfile.TemporaryDirectory() as tmp:
         assert done['attempts']==1, done
         assert 'Suspended until' in json.dumps(request(f"/api/jobs/{delayed['id']}/logs")[1])
         print('PASS: durable flow delay suspends and resumes without using an attempt')
+        # Flow triggers: Operator run endpoint (Viewer refused) and a signed webhook (bad signature refused).
+        assert request('/api/flows','POST',{'name':hook_flow,'version':1,'definition':{'actions':[{'name':'echo','type':'compose','value':'{{input.order}}'}]}})[0]==201
+        assert request(f'/api/flow-runs/{hook_flow}/1','POST',{'order':1},auth=False,headers={'X-Runner-Key':viewer_key})[0]==403
+        code, run=request(f'/api/flow-runs/{hook_flow}/1','POST',{'order':1},auth=False,headers={'X-Runner-Key':operator_key}); assert code==201, (code, run)
+        wait_job(run['id'],'Succeeded',30)
+        def hook(body, secret=hook_secret, at=None):
+            t=str(int(at or time.time())); sig=hmac.new(secret.encode(),t.encode()+b'.'+body,hashlib.sha256).hexdigest()
+            try:
+                with urllib.request.urlopen(urllib.request.Request(base+'/hooks/flows/smokehook',data=body,method='POST',headers={'Content-Type':'application/json','X-Runner-Signature':f't={t},v1={sig}','X-Delivery-Id':secrets.token_hex(8)}),timeout=5) as r: return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e: return e.code, e.read().decode()
+        assert hook(b'{"order":7}',secret='wrong')[0]==401
+        assert hook(b'{"order":7}',at=time.time()-600)[0]==401
+        code, hooked=hook(b'{"order":7}'); assert code==202, (code, hooked)
+        wait_job(hooked['id'],'Succeeded',30)
+        print('PASS: flow run endpoint (Operator, Viewer refused) and signed webhook trigger (bad or stale signature refused)')
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting

@@ -21,6 +21,7 @@ public sealed class FlowsModule : IRunnerModule
     public string Title => "Flows";
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration) => services.AddRunnerFlows(configuration);
     public void MapEndpoints(RouteGroupBuilder api) => api.MapFlows();
+    public void MapPublicEndpoints(IEndpointRouteBuilder app) => app.MapFlowWebhooks();
     public IReadOnlyList<string> AdminWritePrefixes => ["/api/flows"];
     public ModuleDashboard Dashboard => new(typeof(FlowsModule).Assembly, "Runner.Flows.flows.js");
     public void ConfigureModel(ModelBuilder builder)
@@ -90,6 +91,7 @@ public static class FlowsRegistration
         services.AddScoped<FlowJobHandler>();
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<FlowJobHandler>());
         services.AddSingleton<IJobPayloadValidator, FlowPayloadValidator>();
+        services.AddSingleton<FlowLauncher>();
         return services;
     }
 
@@ -109,6 +111,20 @@ public static class FlowsRegistration
     /// <summary>Definition writes are Admin-only (they carry SQL text); running a flow is an ordinary Operator job submission.</summary>
     public static void MapFlows(this RouteGroupBuilder api)
     {
+        // Operator: start a pinned flow version (writes under /api/flows need Admin, so runs live under /api/flow-runs).
+        api.MapPost("/flow-runs/{name}/{version:int}", async (string name, int version, HttpContext http, IDbContextFactory<RunnerDb> factory,
+            FlowLauncher launcher, ClusterClock clock, CancellationToken ct) =>
+        {
+            JsonNode? input;
+            try { input = http.Request.ContentLength is 0 ? null : await JsonNode.ParseAsync(http.Request.Body, cancellationToken: ct); }
+            catch (JsonException) { return Results.BadRequest(new { error = "Body must be a JSON object" }); }
+            var key = http.Request.Headers["Idempotency-Key"].ToString() is { Length: > 0 } header ? header : null;
+            await using var db = await factory.CreateDbContextAsync(ct);
+            var launch = await launcher.EnqueueAsync(db, name, version, input, key, null, clock.UtcNow, ct);
+            http.Items["RunnerAudit"] = new { flow = name, version, job = launch.Job?.Id };
+            return launch.Job is null ? Results.Json(new { error = launch.Error }, statusCode: launch.Status)
+                : Results.Json(launch.Job, statusCode: launch.Status);
+        });
         var flows = api.MapGroup("/flows");
         flows.MapGet("/", async (int? page, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {

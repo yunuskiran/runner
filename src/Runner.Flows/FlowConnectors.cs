@@ -12,6 +12,16 @@ public sealed class FlowOptions
 {
     public Dictionary<string, HttpConnection> Http { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, SmtpConnection> Smtp { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Signed webhook triggers by name (<c>POST /hooks/flows/{name}</c>).</summary>
+    public Dictionary<string, FlowTrigger> Triggers { get; set; } = new(StringComparer.Ordinal);
+}
+
+/// <summary>A signed webhook trigger. The secret is read from the configuration key <see cref="SecretEnv"/> (an environment variable).</summary>
+public sealed class FlowTrigger
+{
+    public string Flow { get; set; } = "";
+    public int Version { get; set; }
+    public string SecretEnv { get; set; } = "";
 }
 
 public sealed class HttpConnection
