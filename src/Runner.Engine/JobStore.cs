@@ -230,6 +230,43 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         return true;
     }
 
+    /// <summary>
+    /// Durable suspend: under the same lease fencing as completion the job returns to Pending at
+    /// <paramref name="resumeAtUtc"/>, gives back the attempt its claim took and keeps its checkpoints.
+    /// Completion participants are not called; a suspend is not a completion.
+    /// </summary>
+    public async Task<bool> SuspendAsync(Job job, DateTime now, DateTime resumeAtUtc, string step, CancellationToken ct)
+    {
+        if (job.LeaseToken is not { } token) return false;
+        var resumeAt = resumeAtUtc < now ? now : resumeAtUtc;
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (job.PackageId is not null)
+        {
+            await PackageConcurrency.LockAsync(db, job.PackageId, ct);
+            if (!await PackageConcurrency.OwnsLeaseAsync(db, job.PackageId, token, now, ct)) return false;
+        }
+        var suspended = await db.Jobs.Where(x => x.Id == job.Id && x.State == JobState.Running &&
+                x.LeaseToken == token && x.LeaseUntilUtc > now && !x.CancellationRequested)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, JobState.Pending)
+                .SetProperty(x => x.Attempts, x => x.Attempts > 0 ? x.Attempts - 1 : 0)
+                .SetProperty(x => x.AvailableUtc, resumeAt).SetProperty(x => x.ErrorCode, (string?)null)
+                .SetProperty(x => x.LeaseToken, (Guid?)null).SetProperty(x => x.LeaseUntilUtc, (DateTime?)null), ct) == 1;
+        if (!suspended) return false;
+        if (job.PackageId is not null) await PackageConcurrency.ReleaseAsync(db, job.PackageId, token, ct);
+        await ExecutionJournal.FinishAttemptAsync(db, token, now, "Suspended", null, ct);
+        var name = step.Length <= 200 ? step : step[..200];
+        ExecutionJournal.AddLog(db, job, $"Suspended until {resumeAt.ToString("HH:mm:ss", System.Globalization.CultureInfo.InvariantCulture)} UTC at \"{name}\"", now);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return true;
+    }
+
+    /// <summary>Makes a waiting (Pending, not yet due) job claimable now. Used by signals and child completion.</summary>
+    public static Task<int> WakeAsync(RunnerDb db, Guid jobId, DateTime now, CancellationToken ct) =>
+        db.Jobs.Where(x => x.Id == jobId && x.State == JobState.Pending && x.AvailableUtc > now)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.AvailableUtc, now), ct);
+
     public async Task<int> DispatchSchedulesAsync(DateTime now, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);

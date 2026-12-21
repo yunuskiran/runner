@@ -133,6 +133,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
         var timer = Stopwatch.StartNew();
         string? error = null;
         string? resultJson = null;
+        JobSuspendedException? suspend = null;
         try
         {
             await using var scope = scopes.CreateAsyncScope();
@@ -146,6 +147,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             }), execution.Token);
             execution.Token.ThrowIfCancellationRequested();
         }
+        catch (JobSuspendedException e) when (!execution.IsCancellationRequested) { suspend = e; }
         catch (OperationCanceledException) { error = stopping.IsCancellationRequested ? "shutdown" : "cancelled_or_timed_out"; }
         catch (RunnerOperationException e) { error = ErrorCodes.Safe(e.Code); log.LogError("Job operation failed: {ErrorCode}", error); }
         catch (Exception e) { error = "handler_failed"; log.LogError("Job handler failed: {ErrorType}", e.GetType().Name); }
@@ -158,6 +160,14 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
         // On shutdown leave ownership to expire; another process can recover the job.
         if (stopping.IsCancellationRequested) { JobTelemetry.End(activity, "shutdown"); return; }
         using var finalization = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        if (suspend is not null)
+        {
+            var parked = await store.SuspendAsync(job, nodes.UtcNow, suspend.ResumeAtUtc, suspend.Step, finalization.Token);
+            if (!parked) log.LogWarning("Suspend rejected: lease lost or cancellation requested");
+            JobTelemetry.End(activity, parked ? "suspended" : "lease_lost");
+            Finished.Add(1, new KeyValuePair<string, object?>("outcome", parked ? "suspended" : "lease_lost"));
+            return;
+        }
         var completed = await store.CompleteAsync(job, nodes.UtcNow, error, finalization.Token, resultJson);
         if (!completed) log.LogWarning("Completion rejected: lease lost or cancellation requested");
         var outcome = completed ? error ?? "succeeded" : "lease_lost";
