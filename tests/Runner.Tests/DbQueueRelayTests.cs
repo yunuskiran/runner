@@ -221,6 +221,27 @@ public sealed partial class StoreTests
         Assert.Equal(first.Id, (await check.Set<DbQueueSessionRow>().SingleAsync()).InFlightJobId);
     }
 
+    [Fact] public async Task Requeue_all_skips_busy_sessions_and_retries_the_rest()
+    {
+        await CreateQueue("orders", DbQueueKinds.Topic, session: true);
+        await Subscribe("orders", "a");
+        await Publish("orders", "m1", session: "s1"); await Publish("orders", "m2", session: "s1"); await Publish("orders", "n1", session: "s2");
+        var work = new DbQueueWork();
+        var jobs = new JobStore(factory, participants: [new DbQueueParticipant(work)]);
+        await Drain(Relay(work), now);
+        await using (var db = factory.CreateDbContext()) await db.Jobs.ExecuteUpdateAsync(s => s.SetProperty(x => x.MaxAttempts, 1));
+        for (var i = 0; i < 2; i++) Assert.True(await jobs.CompleteAsync((await jobs.ClaimAsync("w", now, TimeSpan.FromSeconds(30), default))!, now, "boom", default));
+        await Drain(Relay(work), now); // m2 takes session s1; s2 is free.
+        var dead = (await DeliveryJobs()).Where(x => x.State == JobState.DeadLetter).ToDictionary(x => JsonDocument.Parse(x.Payload).RootElement.GetProperty("messageId").GetString()!, x => x.Id);
+        await using (var db = factory.CreateDbContext()) // The busy session's job is tried first.
+            await db.Jobs.Where(x => x.Id == dead["m1"]).ExecuteUpdateAsync(s => s.SetProperty(x => x.FinishedUtc, now.AddMinutes(-1)));
+        var result = (BulkResult)(await Admin().RequeueAllAsync("orders")).Body!;
+        Assert.Equal(new BulkResult(1, 1), result);
+        await using var check = factory.CreateDbContext();
+        Assert.Equal(JobState.Pending, (await check.Jobs.SingleAsync(x => x.Id == dead["n1"])).State);
+        Assert.Equal(JobState.DeadLetter, (await check.Jobs.SingleAsync(x => x.Id == dead["m1"])).State);
+    }
+
     [Fact] public async Task Package_subscriptions_wait_while_packages_are_disabled()
     {
         await CreateQueue("events", DbQueueKinds.Topic);

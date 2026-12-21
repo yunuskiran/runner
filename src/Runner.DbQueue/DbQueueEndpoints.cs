@@ -214,7 +214,7 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
         if (keys.Count == 0) return AdminOutcome.Error(404, "No dead-lettered message or delivery job with this ID");
         await using var transaction = await db.Database.BeginTransactionAsync(ct);
         await Admission.LockAsync(db, ct);
-        if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return AdminOutcome.Error(409, "The job queue is full");
+        if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return QueueFull;
         var job = await DeliveryJobs(db, keys.Select(x => x.ToString("N")).ToArray()).AsNoTracking().SingleOrDefaultAsync(x => x.Id == id && x.State == JobState.DeadLetter, ct);
         if (job is null) return AdminOutcome.Error(404, "No dead-lettered message or delivery job with this ID");
         // A session topic keeps one delivery in flight per session: the retried job must take the session back first.
@@ -241,6 +241,7 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
     }
 
     public const int BulkBatch = 1000;
+    private static readonly AdminOutcome QueueFull = AdminOutcome.Error(409, "The job queue is full");
     private static Task<int> RequeueMessagesAsync(IQueryable<DbQueueMessage> messages, DateTime now, CancellationToken ct) =>
         messages.ExecuteUpdateAsync(s => s.SetProperty(x => x.State, DbQueueStates.Ready).SetProperty(x => x.DeliveryCount, 0)
             .SetProperty(x => x.DeadLetterReason, (string?)null).SetProperty(x => x.VisibleUtc, now)
@@ -281,7 +282,8 @@ public sealed partial class DbQueueAdmin(IDbContextFactory<RunnerDb> factory, Db
                 {
                     var outcome = await RequeueAsync(name, job, ct);
                     if (outcome.Status == 204) processed++;
-                    else if (outcome.Status == 409) break; // job queue full or session busy: the rest stays for a later call
+                    else if (ReferenceEquals(outcome, QueueFull)) break; // the rest stays for a later call
+                    // A busy session (or a job that changed meanwhile) is skipped; other sessions still get their retries.
                 }
             }
         }

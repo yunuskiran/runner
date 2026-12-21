@@ -73,7 +73,7 @@ The bundled sample plugin (`sample.echo`) forwards only host operations whose na
 
 ## Flows
 
-The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. While a flow run lasts, it renews its message locks (and its session lock) every half of the queue's lock duration. Renewal stops at the end of the run or when a lock is reported lost (`dbqueue_lock_lost`, logged as a warning on the job); another consumer can then receive that message (at least once). A session `receive` without a `sessionId` waits up to `maxWaitSeconds` for a session to become free, polling at most every 500 ms, and returns no messages when none frees up in time. The designer's **DbQueue** card lists queues from `GET /api/queues`.
+The `dbqueue` action supports the `send`, `receive` and `deadletter` operations; see [flows.md](flows.md#dbqueue). Received messages are completed when the flow run succeeds and returned to the queue when it fails. A `deadletter` step inside a `foreach` (`{{item.lockToken}}`) dead-letters selected messages instead. While a flow run lasts, it renews its message locks (and its session lock) every half of the queue's lock duration. The receive response carries that duration (`lockSeconds`), so renewal does not depend on the worker's clock agreeing with the database's. Renewal stops at the end of the run or when a lock is reported lost (`dbqueue_lock_lost`, logged as a warning on the job); another consumer can then receive that message (at least once). A session `receive` without a `sessionId` waits up to `maxWaitSeconds` for a session to become free, polling at most every 500 ms, and returns no messages when none frees up in time. The designer's **DbQueue** card lists queues from `GET /api/queues`.
 
 ## Topics and subscriptions
 
@@ -101,7 +101,7 @@ Queue health is published as OpenTelemetry gauges on the `Runner` meter, tagged 
 
 Audit intent is persisted before every write, as for the rest of the API. Audit details name the queue, message ID and sizes, never the body. Requeue resets the delivery count; for a topic delivery job it retries the job through the same admission check as `/api/jobs/{id}/retry`.
 
-**Requeue all** and **Delete all** handle at most 1000 dead letters per call, oldest first, and return `{processed, remaining}`; call again until `remaining` is 0. Requeue all returns messages first, then retries dead-lettered delivery jobs one at a time and stops early when the job queue is full or a session has a delivery in flight. Delete all removes dead-lettered messages only; delivery jobs leave through job retention. The audit entry records the queue, the action and the count.
+**Requeue all** and **Delete all** handle at most 1000 dead letters per call, oldest first, and return `{processed, remaining}`; call again until `remaining` is 0. Requeue all returns messages first, then retries dead-lettered delivery jobs one at a time. It skips a job whose session has another delivery in flight (that job stays in `remaining` for a later call) and stops early when the job queue is full. Delete all removes dead-lettered messages only; delivery jobs leave through job retention. The audit entry records the queue, the action and the count.
 
 ## Limits and defaults
 

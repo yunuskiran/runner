@@ -78,4 +78,34 @@ public sealed class TelemetrySetupTests
         await host.StartAsync();
         await host.StopAsync();
     }
+
+    [Fact] public async Task Otlp_trace_exporter_reads_its_endpoint_from_configuration()
+    {
+        var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        probe.Start();
+        var port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+        probe.Stop();
+        using var collector = new System.Net.HttpListener();
+        collector.Prefixes.Add($"http://127.0.0.1:{port}/");
+        collector.Start();
+        var traces = new TaskCompletionSource();
+        _ = Task.Run(async () =>
+        {
+            while (collector.IsListening)
+            {
+                var call = await collector.GetContextAsync();
+                if (call.Request.Url!.AbsolutePath == "/v1/traces") traces.TrySetResult();
+                call.Response.StatusCode = 200; call.Response.Close();
+            }
+        });
+        // appsettings, not environment variables: the host's configuration is the source.
+        var builder = Builder(("Telemetry:OtlpEnabled", "true"), ("OTEL_EXPORTER_OTLP_ENDPOINT", $"http://127.0.0.1:{port}"), ("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf"));
+        TelemetrySetup.Configure(builder);
+        using var host = builder.Build();
+        var provider = host.Services.GetRequiredService<TracerProvider>();
+        System.Diagnostics.Activity.Current = null;
+        using (var root = Runner.Engine.Worker.Activities.StartActivity("job.execute")!) root.SetTag("runner.outcome", "handler_failed");
+        provider.ForceFlush();
+        await traces.Task.WaitAsync(TimeSpan.FromSeconds(15));
+    }
 }

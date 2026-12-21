@@ -6,6 +6,7 @@ using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
 using OpenTelemetry.Logs;
 using OpenTelemetry.Metrics;
 using OpenTelemetry.Resources;
@@ -57,7 +58,8 @@ public static class TelemetrySetup
                 if (!otlp && azure is null) return;
                 // The exporters sit behind the tail filter: only failed or slow jobs' traces leave the process.
                 var filter = config.GetSection("Telemetry").Get<JobTraceOptions>() ?? new JobTraceOptions();
-                if (otlp) t.AddProcessor(_ => new JobTraceFilter(filter, new OtlpTraceExporter(new OtlpExporterOptions())));
+                // The SDK's options factory reads OTEL_EXPORTER_OTLP_* from the host configuration (appsettings and environment).
+                if (otlp) t.AddProcessor(sp => new JobTraceFilter(filter, new OtlpTraceExporter(sp.GetRequiredService<IOptionsMonitor<OtlpExporterOptions>>().Get(Options.DefaultName))));
                 if (azure is not null) t.AddProcessor(_ => { var o = new AzureMonitorExporterOptions(); Azure(o); return new JobTraceFilter(filter, new AzureMonitorTraceExporter(o)); });
             })
             .WithMetrics(m =>
