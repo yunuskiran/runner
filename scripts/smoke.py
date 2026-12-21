@@ -75,6 +75,12 @@ with tempfile.TemporaryDirectory() as tmp:
             assert request(path,'POST',{},auth=False,headers=operator)[0]==403, path
         assert request('/api/Audit',auth=False,headers=operator)[0]==403
         assert request('/api/jobs?page=0',auth=False,headers=operator)[0]==200
+        # "Why isn't it running?": Viewer can read it, payloads never appear, unknown jobs are 404.
+        code, later=request('/api/jobs','POST',{'type':'sample.echo','payload':{'secret':'why-s3cret'},'delaySeconds':600}); assert code==201, later
+        code, why=request(f"/api/jobs/{later['id']}/why",auth=False,headers={'X-Runner-Key':viewer_key}); assert code==200, (code, why)
+        assert why['code']=='not_due' and why['message'].startswith('Scheduled for ') and 'why-s3cret' not in json.dumps(why), why
+        assert request(f'/api/jobs/{uuid.uuid4()}/why')[0]==404
+        request(f"/api/jobs/{later['id']}/cancel",'POST')
         dbqueue = os.environ.get('SMOKE_DBQUEUE', 'true').lower() == 'true'
         if not dbqueue:
             assert request('/api/queues')[0] == 404 and request('/api/queue-ops/x/messages','POST',{'body':'x'})[0] == 404
