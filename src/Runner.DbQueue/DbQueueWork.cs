@@ -15,5 +15,7 @@ public sealed class DbQueueWork
     public Task<bool> WaitAsync(TimeSpan delay, CancellationToken ct) => signals.WaitAsync(delay, ct);
     public void Mark(Guid leaseToken) => leases.TryAdd(leaseToken, 0);
     public bool Has(Guid? leaseToken) => leaseToken is { } token && leases.ContainsKey(token);
+    /// <summary>Up to <paramref name="max"/> tracked lease tokens, for maintenance to drop those whose attempt ended elsewhere.</summary>
+    public IReadOnlyList<Guid> Snapshot(int max) => leases.Keys.Take(max).ToArray();
     public void Clear(Guid? leaseToken) { if (leaseToken is { } token) leases.TryRemove(token, out _); }
 }

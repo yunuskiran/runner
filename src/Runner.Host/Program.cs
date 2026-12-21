@@ -1,4 +1,3 @@
-using OpenTelemetry.Logs;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.AspNetCore.HttpOverrides;
 using System.Net;
@@ -16,21 +15,12 @@ using Microsoft.EntityFrameworkCore;
 using Runner.Engine;
 using Runner.Engine.Packaging;
 using Runner.Host;
-using OpenTelemetry.Resources;
-using OpenTelemetry.Trace;
-using OpenTelemetry.Metrics;
 
 HostModules.RegisterChildRunners();
 if (args.Contains("--execute-child")) { Environment.ExitCode = await ChildExecution.RunAsync(); return; }
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.AddProblemDetails();
-builder.Logging.ClearProviders();
-builder.Logging.AddJsonConsole(o => { o.IncludeScopes = true; o.TimestampFormat = "O"; });
-builder.Logging.AddOpenTelemetry(o =>
-{
-    o.IncludeScopes = true; o.IncludeFormattedMessage = true;
-    if (builder.Configuration.GetValue<bool>("Telemetry:OtlpEnabled")) o.AddOtlpExporter();
-});
+TelemetrySetup.Configure(builder);
 builder.Services.AddOptions<OperationOptions>().BindConfiguration("Operations").Validate(o =>
     o.Connections.All(c => c.Value.Provider is "Mssql" or "Postgres" && !string.IsNullOrWhiteSpace(c.Value.ConnectionString)),
     "Configured connections must specify Mssql or Postgres and a connection string").ValidateOnStart();
@@ -41,11 +31,6 @@ builder.Services.AddOptions<AlertOptions>().BindConfiguration("Alerts").Validate
 builder.Services.AddSingleton<AlertStore>(); builder.Services.AddSingleton<AlertSignals>();
 builder.Services.AddHttpClient("runner-alerts").ConfigurePrimaryHttpMessageHandler(() => new HttpClientHandler { AllowAutoRedirect = false }).RemoveAllLoggers();
 builder.Services.AddHostedService<AlertDispatcher>();
-builder.Services.AddOpenTelemetry().ConfigureResource(r => r.AddService("runner"))
-    .WithTracing(t => { t.AddSource("Runner").AddAspNetCoreInstrumentation();
-        if (builder.Configuration.GetValue<bool>("Telemetry:OtlpEnabled")) t.AddOtlpExporter(); })
-    .WithMetrics(m => { m.AddMeter("Runner").AddAspNetCoreInstrumentation().AddRuntimeInstrumentation();
-        if (builder.Configuration.GetValue<bool>("Telemetry:OtlpEnabled")) m.AddOtlpExporter(); });
 builder.Services.ConfigureHttpJsonOptions(o => o.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.Configure<HostOptions>(o => o.ShutdownTimeout = TimeSpan.FromSeconds(30));
 builder.WebHost.ConfigureKestrel(o => o.Limits.MaxRequestBodySize = 128 * 1024);

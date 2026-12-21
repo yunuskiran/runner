@@ -6,20 +6,23 @@
 <div class="function-grid"><form id="queue-form"><h3>New queue or topic</h3><div class="form-row"><label>Name<input id="queue-name" value="orders" pattern="[a-zA-Z][a-zA-Z0-9_.\\-]{0,119}" maxlength="120" required></label><label>Kind<select id="queue-kind"><option value="queue">Queue · pulled by plugins and flows</option><option value="topic">Topic · pushed to subscriptions as jobs</option></select></label></div>
 <label class="fd-check"><input type="checkbox" id="queue-session"> Sessions · FIFO per session ID</label>
 <div class="form-row"><label>Lock · seconds<input id="queue-lock" type="number" min="5" max="3600" value="60"></label><label>Max deliveries<input id="queue-deliveries" type="number" min="1" max="1000" value="10"></label></div>
-<div class="form-row"><label>Default time to live · seconds, empty for none<input id="queue-ttl" type="number" min="1" max="31622400"></label><label>Duplicate window · seconds<input id="queue-duplicates" type="number" min="0" max="604800" value="600"></label></div>
+<div class="form-row"><label>Default time to live · seconds, 0 for none<input id="queue-ttl" type="number" min="0" max="31622400" value="0"></label><label>Duplicate window · seconds<input id="queue-duplicates" type="number" min="0" max="604800" value="600"></label></div>
 <button id="queue-create">Create →</button></form>
 <div class="function-run"><h3>Selected</h3><label>Queue or topic<input id="queue-selected" readonly placeholder="Select a row below"></label>
 <h3>Test send</h3><label>Body<textarea id="queue-body" rows="4" spellcheck="false">{"hello":"world"}</textarea></label><div class="form-row"><label>Message ID · optional<input id="queue-message-id" maxlength="128"></label><label>Session ID<input id="queue-session-id" maxlength="128"></label></div>
 <button id="queue-send" type="button" disabled>Send now →</button><p>A test send is published at once. Messages sent by jobs are published only when the sending job succeeds.</p>
+<div id="queue-settings-editor" hidden><h3>Settings</h3><div class="form-row"><label>Lock · seconds<input id="queue-edit-lock" type="number" min="5" max="3600"></label><label>Max deliveries<input id="queue-edit-deliveries" type="number" min="1" max="1000"></label></div>
+<div class="form-row"><label>Default time to live · seconds, 0 for none<input id="queue-edit-ttl" type="number" min="0" max="31622400"></label><label>Duplicate window · seconds<input id="queue-edit-duplicates" type="number" min="0" max="604800"></label></div>
+<p>Only changed fields are sent; the others keep their stored value.</p><div class="form-row"><button id="queue-settings-save" type="button">Save settings</button><button id="queue-delete" class="secondary" type="button">Delete queue</button></div></div>
 <div id="queue-subscription-editor" hidden><h3>Add subscription</h3><div class="form-row"><label>Name<input id="subscription-name" value="audit" maxlength="120"></label><label>Target<select id="subscription-kind"><option value="job">Job type or plugin package</option><option value="flow">Flow version</option></select></label></div>
 <label id="subscription-job-label">Job type or package<select id="subscription-job"></select></label><label id="subscription-flow-label" hidden>Flow version<select id="subscription-flow"></select></label>
 <label>Max attempts<input id="subscription-attempts" type="number" min="1" max="100" value="5"></label><button id="subscription-add" type="button">Add subscription</button></div></div></div>
 <div class="table-wrap"><table><thead><tr><th>QUEUE</th><th>STATE</th><th>READY</th><th>SCHEDULED</th><th>LOCKED</th><th>DEAD-LETTER</th><th>ACTIONS</th></tr></thead><tbody id="queue-rows"></tbody></table></div>
 <div class="pager"><button id="queues-prev" class="secondary" type="button">← Previous</button><span id="queues-page"></span><button id="queues-next" class="secondary" type="button">Next →</button></div>
 <div id="queue-subscriptions-wrap" hidden><h3>Subscriptions</h3><div class="table-wrap"><table><thead><tr><th>SUBSCRIPTION</th><th>TARGET</th><th>MAX ATTEMPTS</th><th>ACTIONS</th></tr></thead><tbody id="subscription-rows"></tbody></table></div></div>
-<div id="queue-deadletters-wrap" hidden><h3>Dead letters</h3><div class="table-wrap"><table><thead><tr><th>MESSAGE</th><th>REASON</th><th>DELIVERIES</th><th>PREVIEW · FIRST 512 CHARACTERS</th><th>ACTIONS</th></tr></thead><tbody id="deadletter-rows"></tbody></table></div></div>
+<div id="queue-deadletters-wrap" hidden><h3>Dead letters</h3><div class="actions"><button class="text" id="deadletters-requeue-all" data-deadletter="bulk">Requeue all</button><button class="text" id="deadletters-delete-all" data-deadletter="bulk">Delete all</button></div><div class="table-wrap"><table><thead><tr><th>MESSAGE</th><th>REASON</th><th>DELIVERIES</th><th>PREVIEW · FIRST 512 CHARACTERS</th><th>ACTIONS</th></tr></thead><tbody id="deadletter-rows"></tbody></table></div></div>
 </section>`);
-  let page = 0, selected = null, rows = [];
+  let page = 0, selected = null, rows = [], current = null;
   const role = r => Array.isArray(sessionRoles) && sessionRoles.includes(r);
   const path = name => encodeURIComponent(name);
 
@@ -37,7 +40,7 @@
   }
   function permissions() {
     if (!sessionRoles) return;
-    for (const id of ['queue-create', 'queue-name', 'subscription-add']) $(id).disabled = !role('Admin');
+    for (const id of ['queue-create', 'queue-name', 'subscription-add', 'queue-settings-save', 'queue-delete']) $(id).disabled = !role('Admin');
     for (const b of document.querySelectorAll('[data-queue-action="enable"],[data-queue-action="disable"],[data-subscription-delete]')) b.disabled = !role('Admin');
     $('queue-send').disabled = !role('Operator') || !selected;
     for (const b of document.querySelectorAll('[data-deadletter]')) b.disabled = !role('Operator');
@@ -45,6 +48,12 @@
   async function showSelected() {
     const q = rows.find(x => x.name === selected) ?? await api(`/queues/${path(selected)}/stats`);
     $('queue-selected').value = `${q.name} · ${q.kind}`;
+    if (current?.name !== q.name || current.lockSeconds !== q.lockSeconds || current.maxDeliveryCount !== q.maxDeliveryCount
+      || current.defaultTtlSeconds !== q.defaultTtlSeconds || current.duplicateWindowSeconds !== q.duplicateWindowSeconds) {
+      $('queue-edit-lock').value = q.lockSeconds; $('queue-edit-deliveries').value = q.maxDeliveryCount;
+      $('queue-edit-ttl').value = q.defaultTtlSeconds ?? 0; $('queue-edit-duplicates').value = q.duplicateWindowSeconds;
+    }
+    current = q; $('queue-settings-editor').hidden = false;
     const topic = q.kind === 'topic';
     $('queue-subscription-editor').hidden = !topic; $('queue-subscriptions-wrap').hidden = !topic; $('queue-deadletters-wrap').hidden = false;
     if (topic) {
@@ -73,15 +82,32 @@
   const number = id => $(id).value === '' ? null : Number($(id).value);
   $('queue-form').onsubmit = e => { e.preventDefault(); act(async () => {
     await api('/queues', 'POST', {name: $('queue-name').value, kind: $('queue-kind').value, requiresSession: $('queue-session').checked, lockSeconds: number('queue-lock'),
-      maxDeliveryCount: number('queue-deliveries'), defaultTtlSeconds: number('queue-ttl'), duplicateWindowSeconds: number('queue-duplicates')});
+      maxDeliveryCount: number('queue-deliveries'), defaultTtlSeconds: number('queue-ttl') || null, duplicateWindowSeconds: number('queue-duplicates')});
     selected = $('queue-name').value; await refreshQueues();
   }, 'Queue created.'); };
   $('queue-rows').onclick = e => {
     const b = e.target.closest('[data-queue-action]'); if (!b) return;
     const q = rows.find(x => x.name === b.dataset.name);
     if (b.dataset.queueAction === 'select') { selected = q.name; act(showSelected, `Selected ${q.name}.`); return; }
-    act(async () => { await api(`/queues/${path(q.name)}`, 'PUT', {enabled: b.dataset.queueAction === 'enable', lockSeconds: q.lockSeconds, maxDeliveryCount: q.maxDeliveryCount,
-      defaultTtlSeconds: q.defaultTtlSeconds, duplicateWindowSeconds: q.duplicateWindowSeconds}); await refreshQueues(); }, 'Queue updated.');
+    act(async () => { await api(`/queues/${path(q.name)}`, 'PUT', {enabled: b.dataset.queueAction === 'enable'}); await refreshQueues(); }, 'Queue updated.');
+  };
+  // Partial update: only the fields that differ from the selected queue are sent.
+  $('queue-settings-save').onclick = () => act(async () => {
+    const q = current, change = {}, ttl = number('queue-edit-ttl') ?? 0;
+    if (number('queue-edit-lock') !== q.lockSeconds) change.lockSeconds = number('queue-edit-lock');
+    if (number('queue-edit-deliveries') !== q.maxDeliveryCount) change.maxDeliveryCount = number('queue-edit-deliveries');
+    if (ttl !== (q.defaultTtlSeconds ?? 0)) change.defaultTtlSeconds = ttl;
+    if (number('queue-edit-duplicates') !== q.duplicateWindowSeconds) change.duplicateWindowSeconds = number('queue-edit-duplicates');
+    await api(`/queues/${path(q.name)}`, 'PUT', change); current = null; await refreshQueues();
+  }, 'Queue updated.');
+  $('queue-delete').onclick = () => {
+    const name = current?.name;
+    if (!name || !confirm(`Delete ${name}? Its messages, dead letters, subscriptions and sessions are removed permanently.`)) return;
+    act(async () => {
+      await api(`/queues/${path(name)}`, 'DELETE'); selected = null; current = null; $('queue-selected').value = '';
+      for (const id of ['queue-settings-editor', 'queue-subscription-editor', 'queue-subscriptions-wrap', 'queue-deadletters-wrap']) $(id).hidden = true;
+      await refreshQueues();
+    }, 'Queue deleted.');
   };
   // Not act(): the outcome (sent or duplicate) is the status message.
   $('queue-send').onclick = async () => {
@@ -107,6 +133,17 @@
     if (remove && !confirm('Delete this dead-lettered message permanently?')) return;
     act(async () => { await api(`/queue-ops/${path(selected)}/deadletters/${path(b.dataset.id)}${remove ? '' : '/requeue'}`, remove ? 'DELETE' : 'POST'); await refreshQueues(); },
       remove ? 'Dead letter deleted.' : 'Requeued.');
+  };
+  // Bulk actions handle up to 1000 dead letters per click; the result says how many remain.
+  const bulk = async (method, verb) => {
+    try {
+      const r = await api(`/queue-ops/${path(selected)}/deadletters${method === 'POST' ? '/requeue-all' : ''}`, method); await refreshQueues();
+      status(`${verb} ${r.processed} dead letters; ${r.remaining} remaining.`);
+    } catch (e) { status(e.message, true); }
+  };
+  $('deadletters-requeue-all').onclick = () => bulk('POST', 'Requeued');
+  $('deadletters-delete-all').onclick = () => {
+    if (confirm(`Delete up to 1000 dead-lettered messages of ${selected} permanently? Dead-lettered delivery jobs stay in job history.`)) bulk('DELETE', 'Deleted');
   };
   $('queues-prev').onclick = () => { page = Math.max(0, page - 1); refreshQueues().catch(e => status(e.message, true)); };
   $('queues-next').onclick = () => { page++; refreshQueues().catch(e => status(e.message, true)); };

@@ -145,14 +145,14 @@ public static class SchemaUpgrade
             foreach (var batch in sql.Split("\nGO", StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
             { command.CommandText = batch; await command.ExecuteNonQueryAsync(ct); }
         }
-        await db.WorkerNodes.AsNoTracking().Take(1).ToListAsync(ct);
+        await db.WorkerNodes.Probe(db).Take(1).ToListAsync(ct);
         await db.Jobs.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
-        await db.PluginPackages.AsNoTracking().Select(x => x.ManifestJson).Take(1).ToListAsync(ct);
-        await db.PluginChannels.AsNoTracking().Select(x => x.MaxConcurrency).Take(1).ToListAsync(ct);
-        await db.JobDependencies.AsNoTracking().Take(1).ToListAsync(ct);
-        await db.Workflows.AsNoTracking().Take(1).ToListAsync(ct);
-        await db.AuditRecords.AsNoTracking().Take(1).ToListAsync(ct);
-        await db.Schedules.AsNoTracking().Take(1).ToListAsync(ct);
+        await db.PluginPackages.Probe(db).Select(x => x.ManifestJson).Take(1).ToListAsync(ct);
+        await db.PluginChannels.Probe(db).Select(x => x.MaxConcurrency).Take(1).ToListAsync(ct);
+        await db.JobDependencies.Probe(db).Take(1).ToListAsync(ct);
+        await db.Workflows.Probe(db).Take(1).ToListAsync(ct);
+        await db.AuditRecords.Probe(db).Take(1).ToListAsync(ct);
+        await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
         await RecordVersionAsync(db, 6, ct); await tx.CommitAsync(ct);
     }
 

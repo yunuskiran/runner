@@ -388,7 +388,7 @@ Every new execution attempt is recorded in the shared Runner database with job I
 
 **Job details** includes attempt history and centralized logs from all workers. Lifecycle records are automatic; plugins can use `JobContext.WriteLogAsync`, and scripts use `Log`. Business messages are limited to 4000 retained characters and 200 entries per attempt; extra messages are dropped. Ready process stdout/stderr use the same sink. Avoid printing secrets, SQL parameter values, or sensitive business data. Infrastructure errors are classified without persisting raw connection strings or exception messages.
 
-Application logs use structured JSON console output and optionally OTLP logs alongside existing metrics/traces. Set `Telemetry__OtlpEnabled=true` and standard `OTEL_EXPORTER_OTLP_*` settings to send telemetry to your central collector (for example, an OpenTelemetry Collector forwarding to your organization's logging backend). Runner does not deploy that external backend.
+Application logs use structured JSON console output. Exporting telemetry is opt-in and limited to Runner jobs: job traces only for failed or slow jobs, `runner.jobs.*` and `runner.dbqueue.*` metrics, and Warning-and-above logs; no runtime, GC, process or HTTP request telemetry. Set `Telemetry__OtlpEnabled=true` and standard `OTEL_EXPORTER_OTLP_*` settings to send it to your collector, or `Telemetry__AzureMonitor__Enabled=true` with `APPLICATIONINSIGHTS_CONNECTION_STRING` to send it to Application Insights / Log Analytics. See [cluster operations: telemetry](docs/platform.md#9-telemetry-azure-monitor-and-otlp) for setup, cost controls and sample queries. Runner does not deploy the external backend.
 
 The dashboard reports attempts by job type/outcome over the last 24 hours and exports CSV. `/api/reports/summary?hours=24` and `/api/reports/summary.csv?hours=24` accept 1–720 hours; available history is bounded by retention. Reports count attempts, including retries, rather than unique jobs. Job logs and finished attempts follow `Runner__RetentionDays`. Dead-letter jobs and unacknowledged/undelivered alerts are retained for investigation.
 
@@ -583,10 +583,13 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Runner__JobTimeoutSeconds` | 300; process-mode DLL/scripts receive cancellation followed by termination |
 | `Runner__RetentionDays` | 14; deletes only succeeded and cancelled jobs |
 | `Runner__WorkerEnabled` | true |
-| `Telemetry__OtlpEnabled` | false; enable to export traces and metrics |
+| `Telemetry__OtlpEnabled` | false; enable to export job telemetry over OTLP |
+| `Telemetry__AzureMonitor__Enabled` | false; enable to export job telemetry to Application Insights |
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | Application Insights connection string (secret: set it in the environment, never in committed settings) |
+| `Telemetry__SlowJobSeconds` | 30; successful jobs at least this long keep their trace (`Telemetry__SlowJobSecondsByType__<type>` per type) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Collector address, using standard SDK configuration |
 
-The `Runner` ActivitySource and Meter expose `runner.jobs.finished` and `runner.jobs.duration`, alongside ASP.NET request and runtime metrics. `runner.jobs.finished` measures local execution completions rather than durable job counts. Log scopes include JobId, JobType, and Attempt. API error responses exclude exceptions and payloads. Plugin exceptions are logged; plugins must avoid logging secrets.
+The `Runner` ActivitySource and Meter expose `job.execute` spans and the `runner.jobs.finished`, `runner.jobs.duration` and `runner.dbqueue.*` metrics; nothing else is exported. `runner.jobs.finished` measures local execution completions rather than durable job counts. Log scopes include JobId, JobType, and Attempt. API error responses exclude exceptions and payloads. Plugin exceptions are logged; plugins must avoid logging secrets.
 
 ## SQL Server as Runner storage
 

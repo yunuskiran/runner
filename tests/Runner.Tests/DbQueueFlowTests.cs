@@ -154,4 +154,114 @@ public sealed partial class StoreTests
         Assert.True(await RunFlow(flow, null, null, api: api));
         Assert.Empty(await Messages("work"));
     }
+
+    [Fact] public async Task Flow_session_receive_waits_for_a_session_to_become_available()
+    {
+        await CreateQueue("orders", session: true);
+        await Publish("orders", "late", visible: DateTime.UtcNow.AddMilliseconds(800), session: "s1");
+        await Add(attempts: 3);
+        const string flow = """
+            {"actions":[{"name":"r","type":"dbqueue","operation":"receive","queue":"orders","maxWaitSeconds":5}]}
+            """;
+        Assert.True(await RunFlow(flow, null, null));
+        Assert.Empty(await Messages("orders")); // Received within the wait, then completed by the successful run.
+    }
+
+    private async Task SetLockSeconds(string queue, int seconds)
+    {
+        await using var db = factory.CreateDbContext();
+        await db.Set<DbQueueEntity>().Where(x => x.Name == queue).ExecuteUpdateAsync(s => s.SetProperty(x => x.LockSeconds, seconds));
+    }
+
+    private const string ReceiveThenCall = """
+        {"actions":[
+          {"name":"r","type":"dbqueue","operation":"receive","queue":"work"},
+          {"name":"list","type":"http","connection":"shop","path":"/orders"}
+        ]}
+        """;
+
+    [Fact] public async Task Flow_run_longer_than_the_lock_keeps_its_messages()
+    {
+        await CreateQueue("work"); await SetLockSeconds("work", 5); await Publish("work", "m1");
+        await Add(attempts: 3);
+        var api = new FakeApi
+        {
+            OnCall = async () => // A slow step that outlasts the 5 s lock twice over; maintenance must not release the message.
+            {
+                await Task.Delay(TimeSpan.FromSeconds(12));
+                await new DbQueueStore(factory, new DbQueueWork()).MaintainAsync(DateTime.UtcNow, default);
+                var held = Assert.Single(await Messages("work"));
+                Assert.Equal((DbQueueStates.Locked, 1), (held.State, held.DeliveryCount));
+                Assert.True(held.LockedUntilUtc > DateTime.UtcNow);
+            }
+        };
+        Assert.True(await RunFlow(ReceiveThenCall, null, null, api: api));
+        Assert.Empty(await Messages("work")); // Completed once by the successful run.
+    }
+
+    [Fact] public async Task Flow_lock_renewal_stops_after_lock_lost()
+    {
+        await CreateQueue("work"); await SetLockSeconds("work", 5); await Publish("work", "m1");
+        await Add(attempts: 3);
+        var (runner, host, jobs) = QueueFlowHarness(new FakeApi
+        {
+            OnCall = async () =>
+            {
+                // Another owner takes the lock: the next renewal answers dbqueue_lock_lost and renewal stops.
+                await using (var db = factory.CreateDbContext())
+                    await db.Set<DbQueueMessage>().ExecuteUpdateAsync(s => s.SetProperty(x => x.LockOwnerLeaseToken, Guid.NewGuid()));
+                await Task.Delay(TimeSpan.FromSeconds(8));
+            }
+        });
+        var job = (await Claim())!;
+        var context = JobContexts.Create(job, jobs, host, _ => { });
+        var renewals = 0; var lost = 0;
+        var invoke = context.InvokeHostAsync!;
+        context = context with
+        {
+            InvokeHostAsync = async (operation, request, ct) =>
+            {
+                if (operation != "dbqueue.renewLock") return await invoke(operation, request, ct);
+                Interlocked.Increment(ref renewals);
+                try { return await invoke(operation, request, ct); }
+                catch (RunnerOperationException e) when (e.Code == "dbqueue_lock_lost") { Interlocked.Increment(ref lost); throw; }
+            }
+        };
+        await runner.RunAsync(FlowParser.Parse(ReceiveThenCall), null, context, default);
+        Assert.Equal((1, 1), (renewals, lost)); // One renewal at LockSeconds/2 found the lock lost; no further attempts.
+        Assert.True(await jobs.CompleteAsync(job, now, null, default));
+        Assert.Single(await Messages("work")); // The stale lock is not settled by this run.
+    }
+
+    [Fact] public async Task Flow_session_lock_renewal_stops_after_session_lock_lost()
+    {
+        await CreateQueue("orders", session: true); await SetLockSeconds("orders", 5); await Publish("orders", "m1", session: "s1");
+        await Add(attempts: 3);
+        var (runner, host, jobs) = QueueFlowHarness(new FakeApi
+        {
+            OnCall = async () =>
+            {
+                // Another owner takes the session: the next session renewal answers dbqueue_session_lock_lost and renewal stops.
+                await using (var db = factory.CreateDbContext())
+                    await db.Set<DbQueueSessionRow>().ExecuteUpdateAsync(s => s.SetProperty(x => x.LockOwnerLeaseToken, Guid.NewGuid()));
+                await Task.Delay(TimeSpan.FromSeconds(8));
+            }
+        });
+        var job = (await Claim())!;
+        var context = JobContexts.Create(job, jobs, host, _ => { });
+        int sessionRenewals = 0, messageRenewals = 0;
+        var invoke = context.InvokeHostAsync!;
+        context = context with
+        {
+            WriteLogAsync = (_, _, _) => throw new InvalidOperationException("log sink full"), // a failing log never fails the run
+            InvokeHostAsync = (operation, request, ct) =>
+            {
+                if (operation == "dbqueue.renewSessionLock") Interlocked.Increment(ref sessionRenewals);
+                if (operation == "dbqueue.renewLock") Interlocked.Increment(ref messageRenewals);
+                return invoke(operation, request, ct);
+            }
+        };
+        await runner.RunAsync(FlowParser.Parse(ReceiveThenCall.Replace("\"work\"", "\"orders\"")), null, context, default);
+        Assert.Equal((1, 0), (sessionRenewals, messageRenewals));
+    }
 }

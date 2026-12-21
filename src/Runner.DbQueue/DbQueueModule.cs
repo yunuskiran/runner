@@ -21,6 +21,8 @@ public sealed class DbQueueModule : IRunnerModule
         services.AddSingleton<DbQueueReceiver>();
         services.AddSingleton<DbQueueSessions>();
         services.AddSingleton<DbQueueRelay>();
+        services.AddSingleton(sp => new DbQueueMetrics(sp.GetRequiredService<IDbContextFactory<RunnerDb>>(), () => DateTime.UtcNow));
+        services.AddHostedService(sp => sp.GetRequiredService<DbQueueMetrics>());
         services.AddSingleton<IJobCompletionParticipant, DbQueueParticipant>();
         services.AddSingleton(sp => DbQueueHostOperations.Create(
             sp.GetRequiredService<DbQueueStore>(), sp.GetRequiredService<DbQueueReceiver>(), sp.GetRequiredService<DbQueueSessions>()));
@@ -74,11 +76,11 @@ public sealed class DbQueueModule : IRunnerModule
     [
         new(SchemaVersion, "DbQueues", typeof(DbQueueModule).Assembly, "Runner.DbQueue.Migrations.011-dbqueue", async (db, ct) =>
         {
-            await db.Set<DbQueueEntity>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueSubscription>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueMessage>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueSessionRow>().AsNoTracking().Take(1).ToListAsync(ct);
-            await db.Set<DbQueueDuplicate>().AsNoTracking().Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueEntity>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueSubscription>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueMessage>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueSessionRow>(db).Take(1).ToListAsync(ct);
+            await SchemaProbe.Ordered<DbQueueDuplicate>(db).Take(1).ToListAsync(ct);
         })
     ];
 }
