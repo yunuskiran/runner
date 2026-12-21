@@ -60,7 +60,7 @@ builder.Services.AddSingleton<PackageManager>();
 builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
 HostModules.Register(builder);
-builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>();
+builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
 PluginLoader.AddPlugins(builder.Services, (builder.Configuration.GetSection("Plugins").Get<string[]>() ?? [])
     .Select(p => Path.Combine(AppContext.BaseDirectory, p)));
@@ -210,6 +210,9 @@ api.MapGet("/jobs/{id:guid}", async (Guid id, CancellationToken ct) =>
     var job = await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
     return job is null ? Results.NotFound() : Results.Ok(job);
 });
+// Why a job is (not) running, in plain English; read-only, so Viewer is enough. Never returns payloads or results.
+api.MapGet("/jobs/{id:guid}/why", async (Guid id, JobExplainer explainer, CancellationToken ct) =>
+    await explainer.ExplainAsync(id, ct) is { } why ? Results.Ok(why) : Results.NotFound());
 api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
     if (!ValidInput(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
