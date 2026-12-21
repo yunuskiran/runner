@@ -13,6 +13,9 @@ public sealed class FlowDurableTests
     private DateTime clock;
     private readonly Dictionary<string, string> saved = [];
     private readonly FakeApi api = new();
+    private readonly FlakyApi flaky = new();
+    private readonly List<TimeSpan> slept = [];
+    private bool useFlaky;
     private readonly FakeMail mail = new();
 
     public FlowDurableTests() => clock = start;
@@ -24,7 +27,8 @@ public sealed class FlowDurableTests
             Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } },
             Smtp = { ["smtp"] = new SmtpConnection { Host = "smtp.example.com", From = "runner@example.com" } }
         });
-        return new FlowRunner(new FlowConnectors(api, options, mail), new DatabaseCommands(Options.Create(new OperationOptions()))) { Clock = () => clock };
+        return new FlowRunner(new FlowConnectors(useFlaky ? flaky : api, options, mail), new DatabaseCommands(Options.Create(new OperationOptions())))
+            { Clock = () => clock, Sleep = (span, _) => { lock (slept) slept.Add(span); return Task.CompletedTask; } };
     }
 
     private JobContext Context() => new(Guid.NewGuid(), "{}", 1)
@@ -109,4 +113,66 @@ public sealed class FlowDurableTests
                 """)).Message);
         Assert.Single(FlowParser.Parse("""{"actions":[{"name":"d","type":"delay","seconds":2678400}]}""").Actions);
     }
+
+    private static string RetryFlow(string retry) => $$"""{"actions":[{"name":"get","type":"http","connection":"shop","path":"/orders","retry":{{retry}}}]}""";
+
+    [Fact] public async Task Retry_short_backoff_retries_in_process()
+    {
+        useFlaky = true; flaky.FailFirst = 2;
+        var result = await Run(RetryFlow("""{"count":3,"interval":1}"""));
+        Assert.Equal("Succeeded", result["status"]!.GetValue<string>());
+        Assert.Equal(3, flaky.Calls);
+        Assert.Equal([TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(1)], slept);
+    }
+
+    [Fact] public async Task Retry_long_backoff_suspends()
+    {
+        useFlaky = true; flaky.FailFirst = 1;
+        var suspended = await Assert.ThrowsAsync<JobSuspendedException>(() => Run(RetryFlow("""{"count":3,"interval":120}""")));
+        Assert.Equal((start.AddSeconds(120), "get"), (suspended.ResumeAtUtc, suspended.Step));
+        Assert.Equal(1, JsonNode.Parse(saved["get#retry1"])!["count"]!.GetValue<int>());
+        clock = start.AddSeconds(60);
+        Assert.Equal(start.AddSeconds(120), (await Assert.ThrowsAsync<JobSuspendedException>(() => Run(RetryFlow("""{"count":3,"interval":120}""")))).ResumeAtUtc);
+        Assert.Equal(1, flaky.Calls); // an early wake does not retry
+        clock = start.AddSeconds(121);
+        Assert.Equal("Succeeded", (await Run(RetryFlow("""{"count":3,"interval":120}""")))["status"]!.GetValue<string>());
+        Assert.Equal(2, flaky.Calls);
+    }
+
+    [Fact] public async Task Retry_exhausted_fails_with_original_code()
+    {
+        useFlaky = true; flaky.FailFirst = 100;
+        Assert.Equal("http_status_500", (await Assert.ThrowsAsync<JobExecutionException>(() => Run(RetryFlow("""{"count":2,"interval":5}""")))).Code);
+        Assert.Equal(3, flaky.Calls);
+    }
+
+    [Fact] public async Task Retry_exponential_caps_at_maxInterval()
+    {
+        useFlaky = true; flaky.FailFirst = 100;
+        await Assert.ThrowsAsync<JobExecutionException>(() => Run(RetryFlow("""{"count":4,"interval":4,"type":"exponential","maxInterval":10}""")));
+        Assert.Equal(4, slept.Count);
+        Assert.InRange(slept[0].TotalSeconds, 3.6, 4.4);
+        Assert.InRange(slept[1].TotalSeconds, 7.2, 8.8);
+        Assert.InRange(slept[2].TotalSeconds, 9, 11);
+        Assert.InRange(slept[3].TotalSeconds, 9, 11);
+    }
+
+    [Fact] public void Retry_validation()
+    {
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse(RetryFlow("""{"count":0,"interval":5}""")));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse(RetryFlow("""{"count":11,"interval":5}""")));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse(RetryFlow("""{"count":2,"interval":5,"type":"linear"}""")));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"c","type":"compose","value":1,"retry":{"count":2,"interval":5}}]}"""));
+        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"checkpoints":false,"actions":[{"name":"get","type":"http","connection":"shop","path":"/x","retry":{"count":2,"interval":60}}]}"""));
+        Assert.Single(FlowParser.Parse("""{"checkpoints":false,"actions":[{"name":"get","type":"http","connection":"shop","path":"/x","retry":{"count":2,"interval":30}}]}""").Actions);
+    }
+}
+
+internal sealed class FlakyApi : HttpMessageHandler, IHttpClientFactory
+{
+    public int Calls, FailFirst;
+    public HttpClient CreateClient(string name) => new(this, disposeHandler: false);
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct) =>
+        Task.FromResult(Interlocked.Increment(ref Calls) <= FailFirst ? new HttpResponseMessage(System.Net.HttpStatusCode.InternalServerError)
+            : new HttpResponseMessage(System.Net.HttpStatusCode.OK) { Content = new StringContent("{}", System.Text.Encoding.UTF8, "application/json") });
 }

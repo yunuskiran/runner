@@ -31,6 +31,21 @@ public static partial class FlowParser
     public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024;
     public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay"];
     public const int MaxDelaySeconds = 31 * 86400;
+    public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
+
+    /// <summary>Back-off before retry <paramref name="n"/> (1-based): fixed, or exponential with ±10% jitter, capped at maxInterval.</summary>
+    public static TimeSpan Backoff(JsonObject retry, int n, double random)
+    {
+        var interval = retry["interval"]!.GetValue<int>();
+        if (retry["type"]?.GetValue<string>() != "exponential") return TimeSpan.FromSeconds(interval);
+        var cap = retry["maxInterval"]?.GetValue<int>() ?? MaxRetryIntervalSeconds;
+        var seconds = Math.Min(cap, interval * Math.Pow(2, n - 1)) * (0.9 + 0.2 * random);
+        return TimeSpan.FromSeconds(seconds);
+    }
+
+    /// <summary>Longest back-off a retry policy can produce, jitter included.</summary>
+    public static double MaxBackoffSeconds(JsonObject retry) =>
+        Enumerable.Range(1, retry["count"]!.GetValue<int>()).Max(n => Backoff(retry, n, 1).TotalSeconds);
 
     [GeneratedRegex("^[A-Za-z][A-Za-z0-9_]{0,63}$")] public static partial Regex ActionName();
     [GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex FlowName();
@@ -86,7 +101,8 @@ public static partial class FlowParser
         actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Actions)).Concat(Flatten(a.Else)));
 
     /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
-    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay";
+    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" ||
+        (a.Settings["retry"] is JsonObject retry && MaxBackoffSeconds(retry) > MaxInProcessBackoffSeconds);
 
     private static void ValidateAction(FlowAction a)
     {
@@ -166,6 +182,18 @@ public static partial class FlowParser
                 Require(until is null || until.Length > 0, "'until' must be a time or an expression that yields one");
                 break;
             }
+        }
+        if (a.Settings["retry"] is { } policy)
+        {
+            Require(a.Type is "http" or "database" or "mail" || (a.Type == "dbqueue" && Text("operation") == "send"), "'retry' applies to http, database, mail and dbqueue send");
+            int? Int(string key) => policy[key] is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) ? n : null;
+            Require(policy is JsonObject, "'retry' must be an object");
+            Require(Int("count") is >= 1 and <= 10, "'retry.count' must be 1–10");
+            Require(Int("interval") is >= 1 and <= MaxRetryIntervalSeconds, $"'retry.interval' must be 1–{MaxRetryIntervalSeconds} seconds");
+            Require(policy["type"] is null || (policy["type"] is JsonValue t && t.GetValueKind() == JsonValueKind.String && t.GetValue<string>() is "fixed" or "exponential"),
+                "'retry.type' must be fixed or exponential");
+            Require(policy["maxInterval"] is null || Int("maxInterval") is { } max && max >= Int("interval") && max <= MaxRetryIntervalSeconds,
+                "'retry.maxInterval' must be at least 'interval' and at most a day");
         }
         if (a.Type is not ("condition" or "foreach") && (a.Actions.Count > 0 || a.Else.Count > 0))
             throw new FlowValidationException($"Action '{a.Name}': only condition and foreach may nest actions");

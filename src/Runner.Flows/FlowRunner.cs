@@ -15,6 +15,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
 {
     /// <summary>Current UTC time for suspend points; the sampled cluster clock in the host.</summary>
     public Func<DateTime> Clock { get; init; } = () => clusterClock?.UtcNow ?? DateTime.UtcNow;
+    /// <summary>In-process wait for short retry back-offs (at most <see cref="FlowParser.MaxInProcessBackoffSeconds"/>).</summary>
+    public Func<TimeSpan, CancellationToken, Task> Sleep { get; init; } = Task.Delay;
     public const int MaxForeachItems = 10000, MaxCheckpointBytes = 256 * 1024;
     private static readonly string[] Checkpointed = ["http", "database", "mail"];
 
@@ -117,7 +119,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             var path = prefix + action.Name;
             if (Checkpointed.Contains(action.Type) && run.TryReplay(path, out var replayed)) { scope.Set(action.Name, replayed); continue; }
             JsonNode? output;
-            try { output = await ExecuteAsync(action, scope, path, run, ct); }
+            try { output = action.Settings["retry"] is JsonObject retry ? await RetryAsync(action, retry, scope, path, run, ct) : await ExecuteAsync(action, scope, path, run, ct); }
             catch (FlowValidationException e)
             {
                 await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Message}", ct);
@@ -204,6 +206,38 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return await DelayAsync(s, scope, path, run, ct);
             default: throw new JobExecutionException("flow_unknown_action");
         }
+    }
+
+    /// <summary>
+    /// Retries a failed leaf step. Short back-offs wait in process; longer ones record <c>path#retryN</c> and suspend, so the
+    /// resumed run knows how many retries were used. Only step failures are retried, never cancellation or flow errors.
+    /// </summary>
+    private async Task<JsonNode?> RetryAsync(FlowAction action, JsonObject retry, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        var count = retry["count"]!.GetValue<int>();
+        var failures = 0;
+        while (failures < count && run.Pending($"{path}#retry{failures + 1}") is { } pending)
+        {
+            failures++;
+            var resumeAt = DateTime.SpecifyKind(pending["resumeAt"]!.GetValue<DateTime>(), DateTimeKind.Utc);
+            if (failures == count || run.Pending($"{path}#retry{failures + 1}") is null)
+                if (resumeAt > Clock()) throw new FlowSuspended(resumeAt, path);
+        }
+        while (true)
+        {
+            try { return await ExecuteAsync(action, scope, path, run, ct); }
+            catch (Exception e) when (failures < count && e is JobExecutionException or RunnerOperationException && !Code(e).StartsWith("flow_", StringComparison.Ordinal))
+            {
+                failures++;
+                var backoff = FlowParser.Backoff(retry, failures, Random.Shared.NextDouble());
+                await run.LogAsync("Warning", $"Flow action '{path}' failed with {Code(e)}; retry {failures} of {count} in {backoff.TotalSeconds:0.#} s", ct);
+                if (backoff.TotalSeconds <= FlowParser.MaxInProcessBackoffSeconds) { await Sleep(backoff, ct); continue; }
+                var resumeAt = Clock() + backoff;
+                await run.SavePendingAsync($"{path}#retry{failures}", new JsonObject { ["count"] = failures, ["resumeAt"] = resumeAt }, ct);
+                throw new FlowSuspended(resumeAt, path);
+            }
+        }
+        static string Code(Exception e) => e is JobExecutionException j ? j.Code : ((RunnerOperationException)e).Code;
     }
 
     /// <summary>
