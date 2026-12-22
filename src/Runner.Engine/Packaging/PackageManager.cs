@@ -116,8 +116,10 @@ public sealed class PackageManager(IDbContextFactory<RunnerDb> factory, IOptions
         var channel = await db.PluginChannels.AsNoTracking().SingleOrDefaultAsync(x => x.PackageId == request.PackageId, ct);
         if (channel is null || !channel.Enabled) throw new PackageException("Package is not enabled");
         var version = request.Version ?? channel.ActiveVersion;
-        if (version is null || !await db.PluginPackages.AnyAsync(x => x.PackageId == request.PackageId && x.Version == version, ct))
-            throw new PackageException("Package version not installed");
+        var manifest = version is null ? null : await db.PluginPackages.Where(x => x.PackageId == request.PackageId && x.Version == version)
+            .Select(x => x.ManifestJson).SingleOrDefaultAsync(ct);
+        if (manifest is null) throw new PackageException("Package version not installed");
+        if (PluginManifest.Parse(manifest).Schema()?.Validate(request.Payload) is { } mismatch) throw new PackageException(mismatch);
         return request with { Version = version };
     }
     public async Task<(string Directory, PackageInfo Info)> MaterializeAsync(string id, string version, CancellationToken ct)

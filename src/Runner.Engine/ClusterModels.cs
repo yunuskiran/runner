@@ -65,7 +65,7 @@ public sealed record NodeCapabilities(string Os, string Architecture, string Hos
 
 /// <summary>Portable runner.manifest.json, pinned as part of the immutable archive.</summary>
 public sealed record PluginManifest(int SchemaVersion = 1, string MinimumHostVersion = "1.0.0", string MinimumSdkVersion = "0.1.0",
-    string[]? OperatingSystems = null, string[]? Architectures = null, string[]? RequiredResources = null, string[]? RequiredTags = null)
+    string[]? OperatingSystems = null, string[]? Architectures = null, string[]? RequiredResources = null, string[]? RequiredTags = null, JsonElement? PayloadSchema = null)
 {
     public static PluginManifest Parse(string json)
     {
@@ -79,8 +79,12 @@ public sealed record PluginManifest(int SchemaVersion = 1, string MinimumHostVer
             (result.RequiredResources ?? []).Concat(result.RequiredTags ?? []).Any(x => string.IsNullOrWhiteSpace(x) || x.Length > 120) ||
             (result.RequiredResources?.Length ?? 0) + (result.RequiredTags?.Length ?? 0) > 64)
             throw new PackageException("Unsupported manifest schema, version or capabilities");
+        _ = result.Schema();
         return result;
     }
+
+    /// <summary>The parsed payload schema, or null when the package does not declare one.</summary>
+    public PayloadSchema? Schema() => PayloadSchema is { ValueKind: not JsonValueKind.Null } schema ? new PayloadSchema(schema) : null;
 
     public string[] Incompatibilities(NodeCapabilities node)
     {
