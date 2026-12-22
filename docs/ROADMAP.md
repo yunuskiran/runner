@@ -11,6 +11,10 @@ The eight requested areas now have implementations and automated validation path
 | Queue controls | Shared package concurrency limits, named queues, priority aging, durable admission limit and per-API submission rate limit. | Competing claims/admissions, busy-package backlog test and two-host global-limit smoke. |
 | Calendar scheduling | Cronos five-field cron calculation, named zones, DST handling and Coalesce/Skip/bounded CatchUp. | DST/misfire store tests and real schedule API validation. |
 | Workflows | Atomic DAG creation, validation, blocked steps, success dependencies, terminal-failure propagation and retry dependency checks. | Store tests and real success/failure workflows on two hosts. |
+| Schedule operations | Names, edits, pause/resume, run-now, history, next occurrences and a success deadline alert. | Three-provider store/API tests and browser check. |
+| Job search/bulk retry | Filters by state, type, queue and time; bounded bulk retry. | Three-provider tests and browser check. |
+| Plugin payload forms | Optional manifest `payloadSchema`: dashboard form plus server-side validation when a version is pinned. | Schema tests and package browser check. |
+| Durable flow steps | Delay, retry, scope, switch, parallel, variables, waits/signals, child flows, run endpoint and signed webhooks; suspended runs hold no worker. | Interpreter and three-provider store tests, designer browser check, two-host resume after a node kill. |
 | Database cost/recovery | One adaptive dispatcher per node, leased scheduler, bounded periodic cleanup, report/readiness caches, sampled DB/monotonic lease clock, command metrics, load/fault and native restore tools. | Three-provider tests and local load, TCP-fault, restore and clock-jump checks described in validation. |
 
 Still required for each deployment:
@@ -20,6 +24,6 @@ Still required for each deployment:
 - Validate native DLL dependencies and actual Windows/Linux business behavior on the target OS. Manifest selection is implemented; native Windows runtime validation has not been performed in the Linux development environment.
 - Approve a release license/name ownership and publish Runner.PluginSdk explicitly to the selected feed. Local package creation does not reserve its name or publish it.
 
-Remaining optional product work includes: a hardened container/OS sandbox for untrusted code; package publisher signature policy and remote feed discovery; safe package/archive cache cleanup; workflow/audit archival policies; workflow result bindings/checkpoints; schema-driven plugin configuration forms; native incident adapters; and a separate worker-only executable/deployment presets. These features were not substituted for the eight implementations above. No Windows Service/SCM integration is planned under the current scope.
+Remaining optional product work includes: a hardened container/OS sandbox for untrusted code; package publisher signature policy and remote feed discovery; safe package/archive cache cleanup; workflow/audit archival policies; workflow result bindings/checkpoints; native incident adapters; and a separate worker-only executable/deployment presets. These features were not substituted for the eight implementations above. No Windows Service/SCM integration is planned under the current scope.
 
 At-least-once delivery, external idempotency requirements, one-valid-lease sequential semantics and explicit repeatable schema upgrades remain part of the contract.

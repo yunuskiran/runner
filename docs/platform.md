@@ -91,7 +91,7 @@ Register the HTTPS callback `/signin-oidc` with the provider and emit the config
 | Role | Permissions |
 | --- | --- |
 | Viewer | Read jobs/results/logs, reports, resources, packages/functions, schedules, workflows and nodes. |
-| Operator | Viewer plus submit/cancel/retry jobs, create/delete schedules, create workflows and acknowledge/redeliver alerts. Executes already registered trusted business code. |
+| Operator | Viewer plus submit/cancel/retry jobs, create/delete schedules, create workflows, start and signal flow runs, and acknowledge/redeliver alerts. Executes already registered trusted business code. |
 | Admin | Operator plus install/activate/configure packages, register/enable/disable source, drain/resume nodes and read audit records. |
 
 `GET /api/session` returns the current identity/roles. The UI disables unauthorized mutation controls; the server enforces permissions independently. `Security__SessionVersion` defaults to `1`; rotate it consistently on all replicas to revoke older cookies on their next request. API key rotation alone does not revoke cookies. Shared keys identify the key owner, not individual humans; use OIDC for personal attribution.

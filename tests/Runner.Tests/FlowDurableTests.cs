@@ -307,6 +307,7 @@ public sealed partial class StoreTests
         var validator = new FlowPayloadValidator(new FlowConnectors(new FakeApi(), Options.Create(new FlowOptions()), new FakeMail()), Options.Create(new OperationOptions()));
         using var forged = System.Text.Json.JsonDocument.Parse("""{"flow":"demo","version":1,"parent":{"jobId":"00000000-0000-0000-0000-000000000001","path":"x","depth":0}}""");
         Assert.Contains("child flows only", await validator.ValidateAsync(FlowJobHandler.JobType, forged.RootElement, db, default));
+        using var nothing = System.Text.Json.JsonDocument.Parse("null"); Assert.NotNull(await validator.ValidateAsync(FlowJobHandler.JobType, nothing.RootElement, db, default));
     }
 
     private const string Approval = """{"actions":[{"name":"ok","type":"wait","signals":["approve","reject"],"timeoutSeconds":3600}],"output":"{{actions.ok.signal}} by {{actions.ok.by}}: {{actions.ok.payload.note}}"}""";

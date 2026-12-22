@@ -56,7 +56,7 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
         FlowRunRequest? request;
         try { request = payload.Deserialize<FlowRunRequest>(JsonSerializerOptions.Web); }
         catch (JsonException) { return "Flow payload must be {\"flow\":name,\"version\":n,\"input\":{...}}"; }
-        if (request?.Parent is not null || payload.TryGetProperty("parent", out _)) return "'parent' is set by Runner for child flows only";
+        if (request?.Parent is not null) return "'parent' is set by Runner for child flows only";
         return request is null ? "Flow payload needs a flow name and a pinned version" : await CheckAsync(request, db, ct);
     }
 

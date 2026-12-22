@@ -92,6 +92,20 @@ with tempfile.TemporaryDirectory() as tmp:
         # DbQueue across two processes: relays on both nodes create exactly one job per message and subscription,
         # and a consumer killed mid-receive leaves its message to be redelivered once to the retry.
         start(owner+'-restarted')
+        # A suspended flow belongs to no node: kill the node that ran its first half and the other one finishes it.
+        flow='cluster.flow.'+secrets.token_hex(3)
+        definition={'actions':[{'name':'d','type':'delay','seconds':5}],'output':'{{actions.d.resumedAt}}'}
+        assert api('/api/flows','POST',{'name':flow,'version':1,'definition':definition})[0]==201
+        code,run=api(f'/api/flow-runs/{flow}/1','POST',{});assert code==201,run
+        deadline=time.time()+4;history=[]
+        while time.time()<deadline and not any(x['outcome']=='Suspended' for x in history):time.sleep(.1);history=api(f"/api/jobs/{run['id']}/attempts")[1]
+        assert history and history[0]['outcome']=='Suspended',history
+        assert api('/api/jobs/'+run['id'])[1]['state']=='Pending'
+        first=history[0]['worker'].split(':')[0];nodes[first][0].kill();nodes[first][0].wait()
+        finished=done([run['id']],30)[0];history=api(f"/api/jobs/{run['id']}/attempts")[1]
+        assert finished['attempts']==1 and {x['worker'].split(':')[0] for x in history if x['outcome']=='Succeeded'}.isdisjoint({first}),(finished,history)
+        print('PASS: a flow suspended on one node was resumed by the other after the first was killed, in the same attempt.')
+        start(first+'-again')
         topic='cluster.events.'+secrets.token_hex(3);work='cluster.work.'+secrets.token_hex(3)
         assert api('/api/queues','POST',{'name':topic,'kind':'topic'})[0]==201 and api('/api/queues','POST',{'name':work,'kind':'queue'})[0]==201
         for name in ['audit','billing']:assert api(f'/api/queues/{topic}/subscriptions','POST',{'name':name,'targetKind':'job','jobType':'sample.echo'})[0]==201
