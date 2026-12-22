@@ -117,7 +117,7 @@ public sealed partial class StoreTests
     {
         var s = await AddSchedule(); await using var db = factory.CreateDbContext();
         db.Alerts.Add(new JobAlert { Id = Guid.NewGuid(), JobType = "old", NextDeliveryUtc = now }); await db.SaveChangesAsync(); db.ChangeTracker.Clear();
-        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"ScheduleRuns\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Name\"; ALTER TABLE \"Schedules\" DROP COLUMN \"DeadlineSeconds\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Revision\"; ALTER TABLE \"Alerts\" DROP COLUMN \"ScheduleId\";");
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"ScheduleRuns\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Name\"; ALTER TABLE \"Schedules\" DROP COLUMN \"DeadlineSeconds\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Revision\"; ALTER TABLE \"Alerts\" DROP COLUMN \"ScheduleId\"; ALTER TABLE \"Jobs\" DROP COLUMN \"WakeRequested\";");
         await SchemaUpgrade.ApplyAllAsync(db); await SchemaUpgrade.ApplyAllAsync(db);
         var read = await db.Schedules.AsNoTracking().SingleAsync(); Assert.Equal((s.Id, 0), (read.Id, read.Revision)); Assert.Null(read.Name);
         Assert.Equal("old", (await db.Alerts.AsNoTracking().SingleAsync()).JobType);

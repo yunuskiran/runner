@@ -27,6 +27,8 @@ public sealed class Job
     public Guid? LeaseToken { get; set; }
     public string? Worker { get; set; }
     public bool CancellationRequested { get; set; }
+    /// <summary>A wake arrived while the job was running; its next suspend resumes at once instead of losing the wake.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool WakeRequested { get; set; }
     public string? ErrorCode { get; set; }
     public string? ResultJson { get; set; }
 }

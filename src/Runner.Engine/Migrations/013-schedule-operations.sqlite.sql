@@ -1,4 +1,5 @@
 -- Version 13. Applied by --upgrade-platform with all hosts stopped. Transaction owned by the upgrade CLI.
+ALTER TABLE "Jobs" ADD COLUMN "WakeRequested" INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE "Schedules" ADD COLUMN "Name" TEXT NULL;
 ALTER TABLE "Schedules" ADD COLUMN "DeadlineSeconds" INTEGER NULL;
 ALTER TABLE "Schedules" ADD COLUMN "Revision" INTEGER NOT NULL DEFAULT 0;

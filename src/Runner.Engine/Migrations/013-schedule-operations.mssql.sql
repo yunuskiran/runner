@@ -1,4 +1,5 @@
 -- Version 13. Applied by --upgrade-platform with all hosts stopped. Transaction owned by the upgrade CLI.
+ALTER TABLE [dbo].[Jobs] ADD [WakeRequested] bit NOT NULL CONSTRAINT [DF_Jobs_WakeRequested] DEFAULT 0;
 ALTER TABLE [dbo].[Schedules] ADD
     [Name] nvarchar(120) COLLATE Latin1_General_100_BIN2 NULL,
     [DeadlineSeconds] int NULL,

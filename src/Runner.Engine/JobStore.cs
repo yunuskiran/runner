@@ -231,6 +231,47 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         return true;
     }
 
+    /// <summary>
+    /// Lease-fenced end of an attempt that waits: the job returns to Pending until <paramref name="resumeAtUtc"/>, the attempt is
+    /// given back, checkpoints stay, and there is no error or alert. Work staged by the attempt is dropped (participants see
+    /// Pending), because the handler stages it again when it resumes. A wake that arrived meanwhile makes the job due at once.
+    /// </summary>
+    public async Task<bool> SuspendAsync(Job job, DateTime now, DateTime resumeAtUtc, string step, CancellationToken ct)
+    {
+        var resumeAt = DateTime.SpecifyKind(resumeAtUtc > now ? resumeAtUtc : now, DateTimeKind.Utc);
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        if (job.PackageId is not null)
+        {
+            await PackageConcurrency.LockAsync(db, job.PackageId, ct);
+            if (!await PackageConcurrency.OwnsLeaseAsync(db, job.PackageId, job.LeaseToken!.Value, now, ct)) return false;
+        }
+        var suspended = await db.Jobs.Where(x => x.Id == job.Id && x.State == JobState.Running &&
+                x.LeaseToken == job.LeaseToken && x.LeaseUntilUtc > now && !x.CancellationRequested)
+            .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, JobState.Pending).SetProperty(x => x.ErrorCode, (string?)null)
+                .SetProperty(x => x.Attempts, x => x.Attempts > 0 ? x.Attempts - 1 : 0)
+                .SetProperty(x => x.AvailableUtc, x => x.WakeRequested ? now : resumeAt).SetProperty(x => x.WakeRequested, false)
+                .SetProperty(x => x.LeaseToken, (Guid?)null).SetProperty(x => x.LeaseUntilUtc, (DateTime?)null), ct) == 1;
+        if (!suspended) return false;
+        if (job.PackageId is not null) await PackageConcurrency.ReleaseAsync(db, job.PackageId, job.LeaseToken, ct);
+        foreach (var participant in completionParticipants.Where(x => x.HasWork(job))) await participant.OnCompletingAsync(db, job, JobState.Pending, now, ct);
+        await ExecutionJournal.FinishAttemptAsync(db, job.LeaseToken!.Value, now, "Suspended", null, ct);
+        ExecutionJournal.AddLog(db, job, $"Suspended until {resumeAt:yyyy-MM-dd HH:mm:ss} UTC at \"{step}\"", now);
+        await db.SaveChangesAsync(ct);
+        await transaction.CommitAsync(ct);
+        return true;
+    }
+
+    /// <summary>
+    /// Makes a suspended job due now. A running job is flagged instead, so a wake that races with its suspend is not lost.
+    /// Call inside the transaction that commits the reason for the wake. Returns 0 when the job is neither waiting nor running.
+    /// </summary>
+    public static Task<int> WakeAsync(RunnerDb db, Guid jobId, DateTime now, CancellationToken ct) =>
+        db.Jobs.Where(x => x.Id == jobId && (x.State == JobState.Pending || x.State == JobState.Running))
+            .ExecuteUpdateAsync(s => s
+                .SetProperty(x => x.AvailableUtc, x => x.State == JobState.Pending && x.AvailableUtc > now ? now : x.AvailableUtc)
+                .SetProperty(x => x.WakeRequested, x => x.State == JobState.Running), ct);
+
     public async Task<int> DispatchSchedulesAsync(DateTime now, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
