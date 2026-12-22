@@ -76,6 +76,9 @@ builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.AddTokenBucketLimiter("submission", l => { l.TokenLimit = 120; l.TokensPerPeriod = 60; l.ReplenishmentPeriod = TimeSpan.FromMinutes(1); l.AutoReplenishment = true; l.QueueLimit = 0; });
+    // Webhook callers have no session, so their budget is separate from operators' submissions and split by address.
+    o.AddPolicy("webhook", http => RateLimitPartition.GetTokenBucketLimiter(http.Connection.RemoteIpAddress?.ToString() ?? "", _ => new TokenBucketRateLimiterOptions
+        { TokenLimit = 120, TokensPerPeriod = 60, ReplenishmentPeriod = TimeSpan.FromMinutes(1), AutoReplenishment = true, QueueLimit = 0 }));
     o.AddFixedWindowLimiter("login", l => { l.PermitLimit = 10; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
     o.AddFixedWindowLimiter("package-install", l => { l.PermitLimit = 6; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
     o.AddFixedWindowLimiter("script-registration", l => { l.PermitLimit = 10; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
@@ -220,7 +223,7 @@ api.MapGet("/jobs/{id:guid}/why", async (Guid id, JobExplainer explainer, Cancel
 api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
     if (!JobInput.Valid(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
-        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || input.IdempotencyKey?.StartsWith("schedule:", StringComparison.Ordinal) == true)
+        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || JobInput.ReservedKey(input.IdempotencyKey))
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
     await using var db = await factory.CreateDbContextAsync(ct);
     if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });

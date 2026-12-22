@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text;
 using System.Text.Json;
@@ -11,12 +12,38 @@ namespace Runner.Flows;
 /// </summary>
 public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScope = null, JsonNode? itemValue = null, int? itemIndex = null)
 {
+    public const int MaxVariables = 50, MaxVariableBytes = 64 * 1024;
+    private JsonNode? error;
+    // One set per run. Validation keeps writes out of concurrent branches, so replay always rebuilds the same values.
+    private readonly JsonObject variables = parentScope?.variables ?? [];
     private readonly FlowScope? parent = parentScope;
     private readonly JsonNode? item = itemValue;
     private readonly int? index = itemIndex;
-    private readonly Dictionary<string, JsonNode?> actions = new(StringComparer.Ordinal);
+    private ConcurrentDictionary<string, JsonNode?> actions = new(StringComparer.Ordinal); // parallel branches share a scope
     public Guid RunId => runId;
     public FlowScope Child(JsonNode? childItem, int childIndex) => new(input, runId, this, childItem, childIndex);
+    /// <summary>The same scope with <c>error</c> visible, for a catch list; its outputs stay visible after the scope.</summary>
+    public FlowScope WithError(JsonNode value) => new(input, runId, this) { error = value, actions = actions };
+
+    public JsonNode? WriteVariable(string op, string name, JsonNode? value)
+    {
+        if (op != "init" && !variables.ContainsKey(name)) throw new FlowValidationException($"Variable '{name}' is not initialized");
+        var current = variables[name];
+        JsonNode? next;
+        switch (op)
+        {
+            case "increment": next = JsonValue.Create(FlowTemplate.Number(current) + FlowTemplate.Number(value ?? JsonValue.Create(1))); break;
+            case "append" when current is JsonArray list: var copy = (JsonArray)list.DeepClone(); copy.Add(value); next = copy; break;
+            case "append" when current is JsonValue text && text.GetValueKind() == JsonValueKind.String: next = JsonValue.Create(text.GetValue<string>() + FlowTemplate.Format(value)); break;
+            case "append": throw new FlowValidationException("append needs an array or text variable");
+            default: next = value; break;
+        }
+        variables[name] = next;
+        if (variables.Count > MaxVariables || Encoding.UTF8.GetByteCount(variables.ToJsonString()) > MaxVariableBytes)
+            throw new Runner.Engine.JobExecutionException("flow_variables_too_large");
+        return next?.DeepClone();
+    }
+    public bool TryGetVariable(string name, out JsonNode? value) => variables.TryGetPropertyValue(name, out value);
     public void Set(string action, JsonNode? output) => actions[action] = output;
 
     public bool TryGet(string root, out JsonNode? value)
@@ -25,6 +52,7 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
         {
             case "input": value = input; return true;
             case "run": value = new JsonObject { ["id"] = runId.ToString() }; return true;
+            case "error": for (var s = this; s is not null; s = s.parent) if (s.error is not null) { value = s.error; return true; } break;
             case "item": for (var s = this; s is not null; s = s.parent) if (s.index is not null) { value = s.item; return true; } break;
             case "index": for (var s = this; s is not null; s = s.parent) if (s.index is not null) { value = s.index; return true; } break;
         }
@@ -107,6 +135,11 @@ public static partial class FlowTemplate
             if (segments.Count < 2 || !scope.TryGetAction(segments[1], out current)) throw new FlowValidationException($"Unknown or not yet executed action in '{path}'");
             start = 2;
         }
+        else if (segments[0] == "variables")
+        {
+            if (segments.Count < 2 || !scope.TryGetVariable(segments[1], out current)) throw new FlowValidationException($"Unknown variable in '{path}'");
+            start = 2;
+        }
         else if (!scope.TryGet(segments[0], out current)) throw new FlowValidationException($"Unknown expression root in '{path}'");
         for (var i = start; i < segments.Count && current is not null; i++)
         {
@@ -154,7 +187,7 @@ public static partial class FlowTemplate
     private static JsonNode? Normalize(JsonNode? node) =>
         node is JsonValue v && v.GetValueKind() == JsonValueKind.Number ? JsonValue.Create(Number(v)) : node;
 
-    private static decimal Number(JsonNode? node) => node switch
+    internal static decimal Number(JsonNode? node) => node switch
     {
         JsonValue v when v.GetValueKind() == JsonValueKind.Number => decimal.Parse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture),
         JsonValue v when v.GetValueKind() == JsonValueKind.String && decimal.TryParse(v.GetValue<string>(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) => d,

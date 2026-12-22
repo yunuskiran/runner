@@ -26,7 +26,7 @@ public static class HostModules
 
     public static void Map(WebApplication app, RouteGroupBuilder api)
     {
-        foreach (var module in RunnerModules.All) module.MapEndpoints(api);
+        foreach (var module in RunnerModules.All) { module.MapEndpoints(api); module.MapPublicEndpoints(app); }
         api.MapGet("/modules", () => RunnerModules.All.Where(m => m.Dashboard is not null)
             .Select(m => new { name = m.Name, title = m.Title, script = $"/modules/{m.Name}.js" }));
         app.MapGet("/modules/{name}.js", (string name) =>

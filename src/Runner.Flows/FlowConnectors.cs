@@ -12,6 +12,7 @@ public sealed class FlowOptions
 {
     public Dictionary<string, HttpConnection> Http { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, SmtpConnection> Smtp { get; set; } = new(StringComparer.Ordinal);
+    public Dictionary<string, FlowTrigger> Triggers { get; set; } = new(StringComparer.Ordinal);
 }
 
 public sealed class HttpConnection
