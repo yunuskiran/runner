@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -525,15 +525,21 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | GET | `/api/audit?page=0` | Admin: inspect attributable mutation intents/outcomes |
 | GET | `/api/diagnostics/database` | Process-local EF command counters without a DB query |
 | GET | `/api/packages/{id}/versions/{version}/placement` | Manifest and per-node incompatibility reasons |
+| GET | `/api/packages/{id}/versions/{version}/schema` | The version's `payloadSchema`, or null |
 | GET | `/api/handlers` | List loaded job types |
 | GET | `/api/stats` | Count retained jobs by state |
-| GET | `/api/jobs?page=0&state=Running` | List up to 50 jobs; maximum page index is 10000 |
+| GET | `/api/jobs?page=0&state=Running` | List up to 50 jobs; maximum page index is 10000. Optional exact filters: `type`, `queue`, `errorCode`, and `from`/`to` (ISO 8601 creation time, `to` exclusive) |
 | GET | `/api/jobs/{id}` | Get job details, including the payload |
 | POST | `/api/jobs` | Enqueue a job |
 | POST | `/api/jobs/{id}/cancel` | Request cooperative cancellation |
 | POST | `/api/jobs/{id}/retry` | Reset and requeue a dead-letter or cancelled job |
+| POST | `/api/jobs/bulk-retry` | Requeue up to 1,000 dead-letter or cancelled jobs matching the same filter, oldest first; returns `processed`, `remaining` and `queueDeliveries` |
 | GET / POST | `/api/schedules` | List the first 100 schedules or create a schedule |
-| DELETE | `/api/schedules/{id}` | Delete a schedule |
+| GET | `/api/schedules/{id}?page=0` | Schedule, next five occurrences and 20 recorded runs per page |
+| PUT | `/api/schedules/{id}` | Replace the editable fields; needs the current `revision`, otherwise 409 |
+| POST | `/api/schedules/{id}/enabled` | Pause or resume with `{"enabled": false}` |
+| POST | `/api/schedules/{id}/run` | Queue one job now without moving the timetable |
+| DELETE | `/api/schedules/{id}` | Delete a schedule and its run history |
 | GET | `/health/live`, `/health/ready` | Check the process and database schema access |
 
 Job request:
