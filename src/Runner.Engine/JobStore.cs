@@ -29,7 +29,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     public IAsyncEnumerable<Job> ClaimAvailableForNodeAsync(NodeRegistry node, int capacity, TimeSpan lease, CancellationToken ct) =>
         ClaimWindowAsync(node.Id, () => node.UtcNow, lease, node.Capabilities, node.CompatiblePackages, false, capacity, ct, () => !node.Draining);
 
-    public sealed record BackgroundWork(bool Schedules, bool Workflows, bool Recovery);
+    public sealed record BackgroundWork(bool Schedules, bool Workflows, bool Recovery, bool Deadlines = false);
 
     /// <summary>One indexed existence probe replaces four empty background scans per scheduler cycle.</summary>
     public async Task<BackgroundWork> BackgroundWorkAsync(DateTime now, CancellationToken ct)
@@ -40,7 +40,8 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             db.Jobs.Any(x => x.State == JobState.Blocked && !x.CancellationRequested),
             db.Jobs.Any(x => x.State == JobState.Running && x.LeaseUntilUtc <= now &&
                 (x.CancellationRequested || x.Attempts >= x.MaxAttempts)) ||
-            db.Jobs.Any(x => x.CancellationRequested && (x.State == JobState.Pending || x.State == JobState.Blocked))))
+            db.Jobs.Any(x => x.CancellationRequested && (x.State == JobState.Pending || x.State == JobState.Blocked)),
+            db.ScheduleRuns.Any(x => x.CheckUtc <= now)))
             .SingleAsync(ct);
     }
 
@@ -243,13 +244,23 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             var emit = schedule.MisfirePolicy != "Skip" || now - schedule.NextUtc <= TimeSpan.FromSeconds(60);
             await Admission.LockAsync(db, ct);
             if (emit && !await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) continue;
-            if (await db.Schedules.Where(x => x.Id == schedule.Id && x.Enabled && x.NextUtc == schedule.NextUtc &&
+            if (await db.Schedules.Where(x => x.Id == schedule.Id && x.Enabled && x.NextUtc == schedule.NextUtc && x.Revision == schedule.Revision &&
                 (x.PackageId == null || (packagesEnabled && db.PluginChannels.Any(p => p.PackageId == x.PackageId && p.Enabled))))
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextUtc, next), ct) == 1 && emit)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextUtc, next), ct) == 1)
             {
-                db.Jobs.Add(new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion,
-                    IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now });
-                await db.SaveChangesAsync(ct); count++;
+                Job? job = null;
+                if (emit)
+                {
+                    job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion,
+                        IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now };
+                    db.Jobs.Add(job); count++;
+                }
+                // The deadline check may already have recorded (and alerted) this occurrence while it could not be dispatched.
+                if (await db.ScheduleRuns.Where(x => x.ScheduleId == schedule.Id && x.DueUtc == schedule.NextUtc && !x.Manual)
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.JobId, job == null ? (Guid?)null : job.Id), ct) == 0)
+                    db.ScheduleRuns.Add(new ScheduleRun { ScheduleId = schedule.Id, DueUtc = schedule.NextUtc, JobId = job?.Id,
+                        CheckUtc = schedule.DeadlineSeconds is { } deadline ? schedule.NextUtc.AddSeconds(deadline) : null });
+                await db.SaveChangesAsync(ct);
             }
             await tx.CommitAsync(ct);
         }
@@ -272,7 +283,9 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             .OrderBy(x => x.FinishedUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
         await db.Checkpoints.Where(x => jobs.Contains(x.JobId)).ExecuteDeleteAsync(ct);
         await db.Jobs.Where(x => jobs.Contains(x.Id)).ExecuteDeleteAsync(ct);
-        return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || jobs.Length == 1000;
+        var runs = await db.ScheduleRuns.Where(x => x.DueUtc < cutoff && x.CheckUtc == null).OrderBy(x => x.DueUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
+        await db.ScheduleRuns.Where(x => runs.Contains(x.Id)).ExecuteDeleteAsync(ct);
+        return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || jobs.Length == 1000 || runs.Length == 1000;
     }
     public async Task WriteLogAsync(Job job, string level, string message, CancellationToken ct)
     {

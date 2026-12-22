@@ -9,7 +9,7 @@ namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
     IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
-    HostOperationRegistry? host = null) : BackgroundService
+    ScheduleService schedules, HostOperationRegistry? host = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -65,6 +65,8 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                 {
                     var work = await store.BackgroundWorkAsync(now, ct);
                     var dispatched = work.Schedules ? await store.DispatchSchedulesAsync(now, ct) : 0;
+                    // After dispatch, so only occurrences that really could not start count as stuck.
+                    if (work.Schedules || work.Deadlines) await schedules.CheckDeadlinesAsync(now, ct);
                     if (work.Workflows) dispatched += await workflows.AdvanceAsync(now, ct);
                     if (work.Recovery) await store.RecoverAsync(now, ct);
                     if (dispatched > 0) signals.Pulse();
