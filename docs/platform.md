@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies versions 2–7 and then module versions (8: flows, 9: integration, 10: scripting function registry), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -36,9 +36,27 @@ Add a root `runner.manifest.json` beside the files uploaded through the dashboar
   "operatingSystems": ["linux"],
   "architectures": ["x64", "arm64"],
   "requiredResources": ["connection:Warehouse", "application:Reconcile"],
-  "requiredTags": ["finance"]
+  "requiredTags": ["finance"],
+  "payloadSchema": {
+    "type": "object",
+    "required": ["customer"],
+    "properties": {
+      "customer": { "type": "string", "title": "Customer", "maxLength": 40 },
+      "copies": { "type": "integer", "minimum": 1, "maximum": 5, "default": 1 }
+    }
+  }
 }
 ```
+
+`payloadSchema` is optional. When present, the dashboard draws a form for the selected version (the JSON box stays available and in step with it), and the server checks every job, schedule and workflow payload when it pins that version. A payload that does not match is refused with 400 and a message naming the field, never its value. Jobs that were already queued are not rechecked.
+
+The schema is a flat JSON Schema subset:
+
+- Root: `type: "object"`, `properties` (at most 50), `required`, `additionalProperties` (true or false), `title`, `description`.
+- Property types: `string`, `integer`, `number`, `boolean`, with `title`, `description`, `default` and `enum` (not for `boolean`).
+- Strings: `minLength`, `maxLength`, `format` (`date` or `date-time`). Numbers: `minimum`, `maximum`.
+
+Installation refuses any other keyword instead of ignoring it, so a rule that is accepted is a rule that is enforced.
 
 Absent requirements mean any supported node. Packages without a manifest keep that behavior. `minimumHostVersion` and `minimumSdkVersion` are semantic numeric compatibility versions, independent of database schema version. This release advertises host `1.0.0` and SDK `0.1.0`. Resource/tag comparisons are case-sensitive. A resource entry declares availability, not an authorization boundary or a connectivity check; workers still need permissions and connectivity to the underlying system.
 
@@ -73,7 +91,7 @@ Register the HTTPS callback `/signin-oidc` with the provider and emit the config
 | Role | Permissions |
 | --- | --- |
 | Viewer | Read jobs/results/logs, reports, resources, packages/functions, schedules, workflows and nodes. |
-| Operator | Viewer plus submit/cancel/retry jobs, create/delete schedules, create workflows and acknowledge/redeliver alerts. Executes already registered trusted business code. |
+| Operator | Viewer plus submit/cancel/retry jobs, create/delete schedules, create workflows, start and signal flow runs, and acknowledge/redeliver alerts. Executes already registered trusted business code. |
 | Admin | Operator plus install/activate/configure packages, register/enable/disable source, drain/resume nodes and read audit records. |
 
 `GET /api/session` returns the current identity/roles. The UI disables unauthorized mutation controls; the server enforces permissions independently. `Security__SessionVersion` defaults to `1`; rotate it consistently on all replicas to revoke older cookies on their next request. API key rotation alone does not revoke cookies. Shared keys identify the key owner, not individual humans; use OIDC for personal attribution.
@@ -117,6 +135,16 @@ Cron uses **five fields**, minute resolution, via the small Cronos expression li
 - `Coalesce` advances from now and emits one overdue occurrence.
 - `Skip` advances from now and drops occurrences more than 60 seconds late.
 - `CatchUp` advances from the previous occurrence and emits at most **one per schedule per scheduler cycle**, within the 50-schedule batch. Backlog drains gradually.
+
+### Names, edits, pause and run now
+
+A schedule has an optional `name` (up to 120 characters). **Open** in the dashboard, or `GET /api/schedules/{id}`, shows its next five occurrences and its recorded runs. Editing sends the `revision` that was read; if someone else changed the schedule first, the server answers 409 and changes nothing. A pause stops new dispatches only: jobs already queued continue. A resumed schedule starts at its next future occurrence and does not make up for the time it was paused. **Run now** queues one job and leaves the timetable alone.
+
+Each dispatch records a run in the same transaction as its job. Runs outlive the job: after job retention the result shows as removed, and runs themselves follow the retention period.
+
+### Alert when a run is missed
+
+`deadlineSeconds` (60–86400) raises one `schedule_missed` alert when a due run has not **succeeded** within that time, whether it failed, is still waiting, or was never dispatched. Alerts use the normal inbox and webhook outbox; the body carries `scheduleId`. Only the elected scheduler node checks deadlines. If no node runs at all, nobody can raise the alert, so also monitor `/health/ready` from outside.
 
 Schedule advancement and the pinned job insert remain one transaction; competing/stale schedulers use compare-and-swap. Cron is calculated only for due schedules. There are no per-schedule timers, polling loops or persisted tick rows. Schedule dispatch resolution also includes `Runner__SchedulerSeconds` (default 5 seconds) and worker discovery latency.
 

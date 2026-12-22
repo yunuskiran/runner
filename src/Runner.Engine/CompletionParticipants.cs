@@ -13,6 +13,6 @@ public interface IJobCompletionParticipant
     /// </summary>
     bool HasWork(Job job);
 
-    /// <param name="finalState">Succeeded, Pending (retry scheduled) or DeadLetter.</param>
+    /// <param name="finalState">Succeeded, Pending (retry scheduled, or suspended: the handler will run from the start again) or DeadLetter.</param>
     Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct);
 }

@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies versions 2–7 and then installed module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -418,7 +418,7 @@ Runner is a small core (jobs, leases, schedules, workflows, nodes, packages, sec
 
 ## Automation flows
 
-Chain HTTP calls, loops, conditions, database commands and mail into durable, checkpointed jobs, defined and scheduled from the dashboard **Flows** screen. See [docs/flows.md](docs/flows.md).
+Chain HTTP calls, database commands, mail and queue messages with loops, branches, retries, error handling, delays, approvals and child flows. Each run is a durable, checkpointed job that holds no worker while it waits. Flows are defined and scheduled from the dashboard **Flows** screen, and can be started by the API or a signed webhook. See [docs/flows.md](docs/flows.md).
 
 ## DbQueue
 
@@ -521,19 +521,29 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | GET | `/api/nodes` | Worker inventory, capabilities, status and drain progress |
 | POST | `/api/nodes/{id}/drain` | Admin: request drain/resume with a deadline |
 | GET / POST | `/api/workflows` | List runs or atomically register a dependency DAG |
+| POST | `/api/flow-runs/{name}/{version}` | Operator: start a flow; the body is its input, `Idempotency-Key` is optional |
+| GET | `/api/flow-runs/{jobId}/waits` | Signals a flow run is waiting for |
+| POST | `/api/flow-runs/{jobId}/signals/{name}` | Operator: send a signal, for example an approval |
+| POST | `/hooks/flows/{trigger}` | Start a flow with an HMAC-signed request (no session) |
 | GET | `/api/workflows/{id}` | Inspect pinned steps, results and dependencies |
 | GET | `/api/audit?page=0` | Admin: inspect attributable mutation intents/outcomes |
 | GET | `/api/diagnostics/database` | Process-local EF command counters without a DB query |
 | GET | `/api/packages/{id}/versions/{version}/placement` | Manifest and per-node incompatibility reasons |
+| GET | `/api/packages/{id}/versions/{version}/schema` | The version's `payloadSchema`, or null |
 | GET | `/api/handlers` | List loaded job types |
 | GET | `/api/stats` | Count retained jobs by state |
-| GET | `/api/jobs?page=0&state=Running` | List up to 50 jobs; maximum page index is 10000 |
+| GET | `/api/jobs?page=0&state=Running` | List up to 50 jobs; maximum page index is 10000. Optional exact filters: `type`, `queue`, `errorCode`, and `from`/`to` (ISO 8601 creation time, `to` exclusive) |
 | GET | `/api/jobs/{id}` | Get job details, including the payload |
 | POST | `/api/jobs` | Enqueue a job |
 | POST | `/api/jobs/{id}/cancel` | Request cooperative cancellation |
 | POST | `/api/jobs/{id}/retry` | Reset and requeue a dead-letter or cancelled job |
+| POST | `/api/jobs/bulk-retry` | Requeue up to 1,000 dead-letter or cancelled jobs matching the same filter, oldest first; returns `processed`, `remaining` and `queueDeliveries` |
 | GET / POST | `/api/schedules` | List the first 100 schedules or create a schedule |
-| DELETE | `/api/schedules/{id}` | Delete a schedule |
+| GET | `/api/schedules/{id}?page=0` | Schedule, next five occurrences and 20 recorded runs per page |
+| PUT | `/api/schedules/{id}` | Replace the editable fields; needs the current `revision`, otherwise 409 |
+| POST | `/api/schedules/{id}/enabled` | Pause or resume with `{"enabled": false}` |
+| POST | `/api/schedules/{id}/run` | Queue one job now without moving the timetable |
+| DELETE | `/api/schedules/{id}` | Delete a schedule and its run history |
 | GET | `/health/live`, `/health/ready` | Check the process and database schema access |
 
 Job request:
@@ -634,7 +644,7 @@ For initial schema setup, run `dotnet Runner.Host.dll --schema` in the publish d
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records schema versions 2 through 7 plus module versions (8: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
+The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records core schema versions 2 through 7 and 13 plus module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
 
 Before production, validate database backup and restore procedures, resource limits and load behavior, TLS, network policy, secret rotation, the telemetry collector, alert thresholds for queue age/dead-letter/lease loss, schema rollout, graceful draining, and plugin contract compatibility. Share cookie keys across replicas and manage encryption at rest through the platform or KMS. Rotating an API key does not revoke existing eight-hour cookies; rotate Security__SessionVersion consistently across replicas to reject old sessions on their next request. Built-in identity supports named Viewer/Operator/Admin keys, OIDC role mapping and durable audit intents/outcomes; configure organizational identity and protected audit export as described in [cluster operations](docs/platform.md). Restrict access before exposing the service to the public internet.
 

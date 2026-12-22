@@ -27,6 +27,8 @@ public sealed class Job
     public Guid? LeaseToken { get; set; }
     public string? Worker { get; set; }
     public bool CancellationRequested { get; set; }
+    /// <summary>A wake arrived while the job was running; its next suspend resumes at once instead of losing the wake.</summary>
+    [System.Text.Json.Serialization.JsonIgnore] public bool WakeRequested { get; set; }
     public string? ErrorCode { get; set; }
     public string? ResultJson { get; set; }
 }
@@ -44,6 +46,23 @@ public sealed class Schedule
     public int IntervalSeconds { get; set; }
     public DateTime NextUtc { get; set; }
     public bool Enabled { get; set; } = true;
+    public string? Name { get; set; }
+    /// <summary>An occurrence must have succeeded this many seconds after its due time, or a <c>schedule_missed</c> alert is raised.</summary>
+    public int? DeadlineSeconds { get; set; }
+    public int Revision { get; set; }
+}
+
+/// <summary>One due occurrence of a schedule (or one manual run) and the job it created, if any.</summary>
+public sealed class ScheduleRun
+{
+    public Guid Id { get; set; } = Guid.NewGuid();
+    public Guid ScheduleId { get; set; }
+    public DateTime DueUtc { get; set; }
+    public Guid? JobId { get; set; }
+    public bool Manual { get; set; }
+    /// <summary>When the deadline check is still open; null when there is no deadline or it was settled.</summary>
+    public DateTime? CheckUtc { get; set; }
+    public bool Missed { get; set; }
 }
 
 public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(options)
@@ -55,6 +74,7 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<AuditRecord> AuditRecords => Set<AuditRecord>();
     public DbSet<Job> Jobs => Set<Job>();
     public DbSet<Schedule> Schedules => Set<Schedule>();
+    public DbSet<ScheduleRun> ScheduleRuns => Set<ScheduleRun>();
     public DbSet<PackageChange> PackageChanges => Set<PackageChange>();
     public DbSet<PluginPackage> PluginPackages => Set<PluginPackage>();
     public DbSet<PluginChannel> PluginChannels => Set<PluginChannel>();
@@ -108,6 +128,10 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<Job>().Property(x => x.Type).HasMaxLength(120);
         b.Entity<Job>().Property(x => x.IdempotencyKey).HasMaxLength(160);
         b.Entity<Schedule>().HasIndex(x => new { x.Enabled, x.NextUtc });
+        b.Entity<Schedule>().Property(x => x.Name).HasMaxLength(120);
+        b.Entity<ScheduleRun>().HasIndex(x => new { x.ScheduleId, x.DueUtc, x.Manual }).IsUnique();
+        b.Entity<ScheduleRun>().HasIndex(x => x.CheckUtc);
+        b.Entity<ScheduleRun>().HasIndex(x => x.DueUtc);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });
         b.Entity<JobCheckpoint>().Property(x => x.Key).HasMaxLength(400);
         // Module entities are added before provider conventions so they get the same collation/UTC handling.

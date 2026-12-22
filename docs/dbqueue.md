@@ -144,4 +144,4 @@ Audit intent is persisted before every write, as for the rest of the API. Audit 
 
 ## Upgrading
 
-`--upgrade-platform` applies module version 11 (dbqueue) after versions 2–10. It is repeatable. The provider-specific SQL is under `src/Runner.DbQueue/Migrations/`. New databases are created with `EnsureCreated`.
+`--upgrade-platform` applies module version 11 (dbqueue) after the core versions and module versions 8–10. It is repeatable. The provider-specific SQL is under `src/Runner.DbQueue/Migrations/`. New databases are created with `EnsureCreated`.

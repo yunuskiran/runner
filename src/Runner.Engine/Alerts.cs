@@ -84,7 +84,7 @@ public sealed class AlertDispatcher(AlertStore store, IHttpClientFactory clients
     }
     public static HttpRequestMessage BuildRequest(JobAlert alert, AlertOptions options)
     {
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { alert.Id, alert.JobId, alert.JobType, alert.ErrorCode, alert.CreatedUtc }, JsonSerializerOptions.Web);
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new { alert.Id, alert.JobId, alert.ScheduleId, alert.JobType, alert.ErrorCode, alert.CreatedUtc }, JsonSerializerOptions.Web);
         var request = new HttpRequestMessage(HttpMethod.Post, options.WebhookUrl);
         request.Content = new ByteArrayContent(bytes); request.Content.Headers.ContentType = new("application/json");
         request.Headers.Add("X-Runner-Alert-Id", alert.Id.ToString());

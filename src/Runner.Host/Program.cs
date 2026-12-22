@@ -61,6 +61,7 @@ builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
 HostModules.Register(builder);
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
+builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
 PluginLoader.AddPlugins(builder.Services, (builder.Configuration.GetSection("Plugins").Get<string[]>() ?? [])
     .Select(p => Path.Combine(AppContext.BaseDirectory, p)));
@@ -75,6 +76,9 @@ builder.Services.AddRateLimiter(o =>
 {
     o.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
     o.AddTokenBucketLimiter("submission", l => { l.TokenLimit = 120; l.TokensPerPeriod = 60; l.ReplenishmentPeriod = TimeSpan.FromMinutes(1); l.AutoReplenishment = true; l.QueueLimit = 0; });
+    // Webhook callers have no session, so their budget is separate from operators' submissions and split by address.
+    o.AddPolicy("webhook", http => RateLimitPartition.GetTokenBucketLimiter(http.Connection.RemoteIpAddress?.ToString() ?? "", _ => new TokenBucketRateLimiterOptions
+        { TokenLimit = 120, TokensPerPeriod = 60, ReplenishmentPeriod = TimeSpan.FromMinutes(1), AutoReplenishment = true, QueueLimit = 0 }));
     o.AddFixedWindowLimiter("login", l => { l.PermitLimit = 10; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
     o.AddFixedWindowLimiter("package-install", l => { l.PermitLimit = 6; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
     o.AddFixedWindowLimiter("script-registration", l => { l.PermitLimit = 10; l.Window = TimeSpan.FromMinutes(1); l.QueueLimit = 0; });
@@ -97,7 +101,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -189,6 +193,7 @@ var api = app.MapGroup("/api").RequireAuthorization();
 api.MapOperations();
 api.MapPackages();
 api.MapPlatform();
+api.MapSchedules();
 HostModules.Map(app, api);
 api.MapPost("/logout", async (HttpContext c) => { await c.SignOutAsync(); return Results.NoContent(); });
 api.MapGet("/handlers", (HandlerCatalog c) => c.Types.Keys.Order());
@@ -197,12 +202,14 @@ api.MapGet("/stats", async (DashboardCache cache, CancellationToken ct) =>
     await using var db = await factory.CreateDbContextAsync(ct);
     return await cache.ReadAsync("stats", () => db.Jobs.GroupBy(x => x.State).Select(g => new JobStateCount(g.Key, g.Count())).ToListAsync(ct), ct);
 });
-api.MapGet("/jobs", async (int? page, JobState? state, CancellationToken ct) =>
+api.MapGet("/jobs", async (int? page, JobState? state, string? type, string? queue, string? errorCode, DateTimeOffset? from, DateTimeOffset? to, CancellationToken ct) =>
 {
+    var filter = new JobFilter(state, type, queue, errorCode, from, to);
+    if (!filter.Valid) return Results.BadRequest(new { error = "Invalid job filter" });
     await using var db = await factory.CreateDbContextAsync(ct);
-    var query = db.Jobs.AsNoTracking(); if (state is not null) query = query.Where(x => x.State == state);
-    return await query.OrderByDescending(x => x.CreatedUtc).Skip(Math.Clamp(page ?? 0, 0, 10000) * 50).Take(50)
-        .Select(x => new { x.Id, x.Type, x.State, x.Attempts, x.MaxAttempts, x.CreatedUtc, x.AvailableUtc, x.FinishedUtc, x.ErrorCode, x.CancellationRequested }).ToListAsync(ct);
+    var query = filter.Apply(db.Jobs.AsNoTracking());
+    return Results.Ok(await query.OrderByDescending(x => x.CreatedUtc).Skip(Math.Clamp(page ?? 0, 0, 10000) * 50).Take(50)
+        .Select(x => new { x.Id, x.Type, x.Queue, x.State, x.Attempts, x.MaxAttempts, x.CreatedUtc, x.AvailableUtc, x.FinishedUtc, x.ErrorCode, x.CancellationRequested }).ToListAsync(ct));
 });
 api.MapGet("/jobs/{id:guid}", async (Guid id, CancellationToken ct) =>
 {
@@ -215,8 +222,8 @@ api.MapGet("/jobs/{id:guid}/why", async (Guid id, JobExplainer explainer, Cancel
     await explainer.ExplainAsync(id, ct) is { } why ? Results.Ok(why) : Results.NotFound());
 api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
-    if (!ValidInput(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
-        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || input.IdempotencyKey?.StartsWith("schedule:", StringComparison.Ordinal) == true)
+    if (!JobInput.Valid(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
+        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || JobInput.ReservedKey(input.IdempotencyKey))
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
     await using var db = await factory.CreateDbContextAsync(ct);
     if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });
@@ -252,6 +259,14 @@ api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageMana
     }
     return Results.Created($"/api/jobs/{job.Id}", job);
 }).RequireRateLimiting("submission");
+api.MapPost("/jobs/bulk-retry", async (JobFilter filter, BulkRetryService bulk, HttpContext http, CancellationToken ct) =>
+{
+    if (!filter.Valid || filter.State is not (JobState.DeadLetter or JobState.Cancelled)) return Results.BadRequest(new { error = "Choose DeadLetter or Cancelled and a valid filter" });
+    http.Items["RunnerAudit"] = new { action = "bulk-retry", filter };
+    var result = await bulk.RetryAsync(filter, clock.UtcNow, ct);
+    http.Items["RunnerAudit"] = new { action = "bulk-retry", filter, result.Processed };
+    return Results.Ok(result);
+}).RequireRateLimiting("submission");
 api.MapPost("/jobs/{id:guid}/cancel", async (Guid id, CancellationToken ct) =>
 {
     await using var db = await factory.CreateDbContextAsync(ct);
@@ -273,31 +288,10 @@ api.MapPost("/jobs/{id:guid}/retry", async (Guid id, CancellationToken ct) =>
     await tx.CommitAsync(ct);
     return n == 1 ? Results.Accepted() : Results.Conflict();
 });
-api.MapGet("/schedules", async (CancellationToken ct) =>
-{ await using var db = await factory.CreateDbContextAsync(ct); return await db.Schedules.AsNoTracking().OrderBy(x => x.NextUtc).Take(100).ToListAsync(ct); });
-api.MapPost("/schedules", async (SubmitSchedule input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
-{
-    if (!ValidInput(input.Type, input.Payload, catalog)) return Results.BadRequest();
-    await using var db = await factory.CreateDbContextAsync(ct);
-    if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } scheduleError) return Results.BadRequest(new { error = scheduleError });
-    PluginRequest? plugin = null;
-    try { if (input.Type == PackageJobHandler.JobType) plugin = await packages.PinAsync(input.Payload, ct); }
-    catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }
-    var schedule = new Schedule { PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Type = input.Type, Payload = plugin is null ? input.Payload.GetRawText() : JsonSerializer.Serialize(plugin, JsonSerializerOptions.Web), IntervalSeconds = input.IntervalSeconds, Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy };
-    try { CalendarSchedule.Validate(schedule); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow); }
-    catch (Exception e) when (e is ArgumentException or TimeZoneNotFoundException or InvalidTimeZoneException or Cronos.CronFormatException)
-    { return Results.BadRequest(new { error = "Invalid cron, time zone, interval or misfire policy" }); }
-    db.Schedules.Add(schedule); await db.SaveChangesAsync(ct); return Results.Created($"/api/schedules/{schedule.Id}", schedule);
-});
-api.MapDelete("/schedules/{id:guid}", async (Guid id, CancellationToken ct) =>
-{ await using var db = await factory.CreateDbContextAsync(ct); return await db.Schedules.Where(x => x.Id == id).ExecuteDeleteAsync(ct) == 1 ? Results.NoContent() : Results.NotFound(); });
 // Resolve at startup to fail early on missing handlers or duplicate job type names.
 _ = app.Services.GetRequiredService<HandlerCatalog>();
 await app.RunAsync();
 
-static bool ValidInput(string? type, JsonElement payload, HandlerCatalog catalog) => type is not null && catalog.Types.ContainsKey(type) &&
-    payload.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(payload.GetRawText()) <= 65536;
 public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0);
-public sealed record SubmitSchedule(string Type, JsonElement Payload, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce");
 
 public sealed record JobStateCount(JobState State, int Count);

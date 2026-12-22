@@ -32,6 +32,10 @@ with tempfile.TemporaryDirectory() as tmp:
     if os.environ.get('SMOKE_MSSQL'):env.update(Storage__Provider='Mssql',Storage__ConnectionString=os.environ['SMOKE_MSSQL'])
     if os.environ.get('SMOKE_POSTGRES'):
         env.update(Storage__Provider='Postgres', Storage__ConnectionString=os.environ['SMOKE_POSTGRES'])
+    hook_secret = secrets.token_hex(32)
+    env.update(SMOKE_HOOK_SECRET=hook_secret, SMOKE_SHORT_SECRET='too-short')
+    for trigger, variable in [('orders','SMOKE_HOOK_SECRET'),('weak','SMOKE_SHORT_SECRET'),('unset','SMOKE_MISSING_SECRET')]:
+        env.update({f'Flows__Triggers__{trigger}__Flow':'smoke.approval',f'Flows__Triggers__{trigger}__Version':'1',f'Flows__Triggers__{trigger}__SecretEnv':variable})
     if operations:
         env.update(Operations__Applications__echo__FileName='/usr/bin/printf',Operations__Applications__echo__Arguments__0='%s',Operations__Applications__echo__AllowAdditionalArguments='true',
                    Operations__Applications__fail__FileName='/usr/bin/python3',Operations__Applications__fail__Arguments__0='-c',Operations__Applications__fail__Arguments__1="import sys;print('central log');sys.exit(7)",
@@ -81,6 +85,41 @@ with tempfile.TemporaryDirectory() as tmp:
         assert why['code']=='not_due' and why['message'].startswith('Scheduled for ') and 'why-s3cret' not in json.dumps(why), why
         assert request(f'/api/jobs/{uuid.uuid4()}/why')[0]==404
         request(f"/api/jobs/{later['id']}/cancel",'POST')
+        # Flow runs: signed webhooks, starting and signalling with Operator, and a wait that holds no worker.
+        flow={'actions':[{'name':'ok','type':'wait','signals':['approve','reject'],'timeoutSeconds':600}],'output':'{{actions.ok.signal}}:{{actions.ok.payload.note}}'}
+        assert request('/api/flows','POST',{'name':'smoke.approval','version':1,'definition':flow})[0] in (201,409)
+        def hook(trigger, body, secret=None, age=0):
+            t=str(int(time.time())-age);signature=hmac.new((secret or hook_secret).encode(),(t+'.'+json.dumps(body)).encode(),hashlib.sha256).hexdigest()
+            return request('/hooks/flows/'+trigger,'POST',body,auth=False,headers={'X-Runner-Signature':f't={t},v1={signature}'})
+        marker='hook-'+secrets.token_hex(8)
+        t=str(int(time.time()));signed={'X-Runner-Signature':f"t={t},v1="+hmac.new(hook_secret.encode(),(t+'.'+json.dumps({'order':marker})).encode(),hashlib.sha256).hexdigest()}
+        code, started=request('/hooks/flows/orders','POST',{'order':marker},auth=False,headers=signed);assert code==202,(code,started)
+        assert request('/hooks/flows/orders','POST',{'order':marker},auth=False,headers=signed)==(202,started), 'a repeated delivery must return the same run'
+        assert request('/hooks/flows/orders','POST',{'order':'changed'},auth=False,headers=signed)[0]==401
+        assert hook('orders',{'n':1},secret='x'*32)[0]==401 and hook('orders',{'n':1},age=400)[0]==401 and hook('orders',['n'])[0]==400
+        assert request('/hooks/flows/orders','POST',{'n':1})[0]==401, 'an operator key is not a signature'
+        assert hook('weak',{},secret='too-short')[0]==503 and hook('unset',{})[0]==503 and hook('unknown',{})[0]==404
+        assert hook('orders',{'x':'y'*(260*1024)})[0]==413
+        run=started['id'];viewer_header={'X-Runner-Key':viewer_key}
+        for _ in range(100):
+            code, waits=request(f'/api/flow-runs/{run}/waits',auth=False,headers=viewer_header)
+            if code==200 and waits: break
+            time.sleep(.1)
+        assert waits[0]['step']=='ok' and waits[0]['signals']==['approve','reject'], waits
+        assert request(f'/api/flow-runs/{run}/signals/approve','POST',{},auth=False,headers=viewer_header)[0]==403
+        assert request('/api/flow-runs/smoke.approval/1','POST',{},auth=False,headers=viewer_header)[0]==403
+        assert request(f'/api/flow-runs/{run}/signals/typo','POST',{},auth=False,headers=operator)[0]==400
+        assert request(f'/api/flow-runs/{run}/signals/approve','POST',{'note':'s3cret-note'},auth=False,headers=operator)[0]==202
+        done_run=wait_job(run,'Succeeded');assert json.loads(done_run['resultJson'])['output']=='approve:s3cret-note' and done_run['attempts']==1, done_run
+        assert request(f'/api/flow-runs/{run}/signals/reject','POST',{},auth=False,headers=operator)[0]==409
+        run_key={**operator,'Idempotency-Key':'run-'+marker}
+        first_run=request('/api/flow-runs/smoke.approval/1','POST',{'a':1},auth=False,headers=run_key);assert first_run[0]==201 and request('/api/flow-runs/smoke.approval/1','POST',{'a':1},auth=False,headers=run_key)==first_run, first_run
+        assert request('/api/flow-runs/smoke.approval/1','POST',{'a':2},auth=False,headers=run_key)[0]==409
+        assert request('/api/flow-runs/smoke.approval/9','POST',{},auth=False,headers=operator)[0]==400
+        request(f"/api/jobs/{first_run[1]['id']}/cancel",'POST')
+        assert request('/api/jobs','POST',{'type':'sample.echo','payload':{},'idempotencyKey':'runner-hook:x'})[0]==400
+        audit=json.dumps(request('/api/audit?page=0')[1]);assert 'webhook:orders' in audit and '/signals/approve' in audit and marker not in audit and 's3cret-note' not in audit
+        print('PASS: signed flow webhooks (replay, tamper, age, size, secrets), Operator run/signal, Viewer read-only, approval resume without using an attempt, payload-free audit')
         dbqueue = os.environ.get('SMOKE_DBQUEUE', 'true').lower() == 'true'
         if not dbqueue:
             assert request('/api/queues')[0] == 404 and request('/api/queue-ops/x/messages','POST',{'body':'x'})[0] == 404
