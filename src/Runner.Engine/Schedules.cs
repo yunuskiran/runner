@@ -8,7 +8,7 @@ public sealed record ScheduleDetails(Schedule Schedule, IReadOnlyList<DateTime> 
 
 /// <summary>Editable part of a schedule. The job type never changes; create another schedule for another handler.</summary>
 public sealed record ScheduleEdit(string? Name, string Payload, string? PackageId, string? PackageVersion, int IntervalSeconds, string? Cron,
-    string TimeZoneId, string MisfirePolicy, int? DeadlineSeconds);
+    string TimeZoneId, string MisfirePolicy, int? DeadlineSeconds, int? MaxAttempts = null);
 public enum ScheduleChange { Done, NotFound, Conflict }
 
 /// <summary>Operator actions on schedules and the deadline check. Everything is a conditional database write, so any node may act.</summary>
@@ -22,6 +22,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
     {
         if (schedule.Name is { } name && (string.IsNullOrWhiteSpace(name) || name.Length > 120)) throw new ArgumentException("Invalid schedule name");
         if (schedule.DeadlineSeconds is < MinDeadlineSeconds or > MaxDeadlineSeconds) throw new ArgumentException("Invalid deadline");
+        if (schedule.MaxAttempts is < 1 or > 20) throw new ArgumentException("Invalid attempt limit");
         CalendarSchedule.Validate(schedule);
     }
 
@@ -67,7 +68,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         if (current.Revision != revision) return ScheduleChange.Conflict;
         var updated = new Schedule { Id = id, Type = current.Type, Enabled = current.Enabled, Name = edit.Name, Payload = edit.Payload, PackageId = edit.PackageId,
             PackageVersion = edit.PackageVersion, IntervalSeconds = edit.IntervalSeconds, Cron = edit.Cron, TimeZoneId = edit.TimeZoneId,
-            MisfirePolicy = edit.MisfirePolicy, DeadlineSeconds = edit.DeadlineSeconds };
+            MisfirePolicy = edit.MisfirePolicy, DeadlineSeconds = edit.DeadlineSeconds, MaxAttempts = edit.MaxAttempts ?? current.MaxAttempts };
         Validate(updated);
         // Only a timing change moves the calendar; renaming a schedule must not postpone its next run.
         var retimed = current.Cron != updated.Cron || current.TimeZoneId != updated.TimeZoneId || (updated.Cron is null && current.IntervalSeconds != updated.IntervalSeconds);
@@ -80,7 +81,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
                 .SetProperty(x => x.PackageId, updated.PackageId).SetProperty(x => x.PackageVersion, updated.PackageVersion)
                 .SetProperty(x => x.IntervalSeconds, updated.IntervalSeconds).SetProperty(x => x.Cron, updated.Cron)
                 .SetProperty(x => x.TimeZoneId, updated.TimeZoneId).SetProperty(x => x.MisfirePolicy, updated.MisfirePolicy)
-                .SetProperty(x => x.DeadlineSeconds, updated.DeadlineSeconds).SetProperty(x => x.Revision, x => x.Revision + 1);
+                .SetProperty(x => x.DeadlineSeconds, updated.DeadlineSeconds).SetProperty(x => x.MaxAttempts, updated.MaxAttempts).SetProperty(x => x.Revision, x => x.Revision + 1);
             if (retimed) s.SetProperty(x => x.NextUtc, next);
         }, ct);
         return changed == 1 ? ScheduleChange.Done : ScheduleChange.Conflict;
@@ -115,7 +116,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         var schedule = await db.Schedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
         if (schedule is null) return (ScheduleChange.NotFound, null);
         if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return (ScheduleChange.Conflict, null);
-        var job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion,
+        var job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
             IdempotencyKey = $"schedule:{id}:manual:{Guid.NewGuid():N}", AvailableUtc = now, PriorityUtc = now };
         db.Jobs.Add(job);
         db.ScheduleRuns.Add(new ScheduleRun { ScheduleId = id, DueUtc = now, JobId = job.Id, Manual = true });

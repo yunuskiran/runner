@@ -30,15 +30,19 @@ public sealed class ApplicationDefinition
 public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300, Dictionary<string, JsonElement>? Settings = null);
 public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
 
-public sealed partial class ApplicationCommands(IOptions<OperationOptions> options)
+public sealed partial class ApplicationCommands(IOptions<OperationOptions> options, ApplicationCatalog? catalog = null)
 {
     private const int MaxHookLine = 256 * 1024;
     public static string HookPath => Path.Combine(AppContext.BaseDirectory, "hooks", "Runner.AppHook.dll");
 
-    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9_.\-]*(:[A-Za-z0-9_][A-Za-z0-9_.\-]*)*$")] private static partial Regex SettingName();
+    [GeneratedRegex(@"^[A-Za-z0-9_][A-Za-z0-9_.\-]*(:[A-Za-z0-9_][A-Za-z0-9_.\-]*)*$")] public static partial Regex SettingName();
 
-    public bool IsValid(ProcessRequest? request) => request is not null && request.Application is not null &&
-        options.Value.Applications.TryGetValue(request.Application, out var application) &&
+    private async Task<ApplicationDefinition?> FindAsync(string? name, CancellationToken ct) => name is null ? null :
+        options.Value.Applications.GetValueOrDefault(name) ?? (catalog is null ? null : await catalog.FindAsync(name, ct));
+
+    public async Task<bool> IsValidAsync(ProcessRequest? request, CancellationToken ct) => IsValid(request, await FindAsync(request?.Application, ct));
+
+    public static bool IsValid(ProcessRequest? request, ApplicationDefinition? application) => request is not null && application is not null &&
         Path.IsPathFullyQualified(application.FileName) &&
         (string.IsNullOrEmpty(application.WorkingDirectory) || Path.IsPathFullyQualified(application.WorkingDirectory)) &&
         request.TimeoutSeconds is >= 1 and <= 86400 &&
@@ -76,8 +80,8 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
 
     private async Task<ProcessResult> RunAsync(ProcessRequest request, ApplicationLog? log, CancellationToken ct)
     {
-        if (!IsValid(request)) throw new JobExecutionException("invalid_application_operation");
-        var definition = options.Value.Applications[request.Application];
+        var definition = await FindAsync(request.Application, ct);
+        if (definition is null || !IsValid(request, definition)) throw new JobExecutionException("invalid_application_operation");
         if (!File.Exists(definition.FileName) || (!string.IsNullOrEmpty(definition.WorkingDirectory) && !Directory.Exists(definition.WorkingDirectory)))
             throw new JobExecutionException("application_not_installed");
         var fileName = definition.FileName;
@@ -126,8 +130,9 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         try
         {
             await process.WaitForExitAsync(timeout.Token);
-            // Everything the application sent is already in the pipe; one that never connected must not be waited for.
-            hookStop.CancelAfter(hook is { IsConnected: true } ? TimeSpan.FromSeconds(5) : TimeSpan.Zero);
+            // Everything the application sent is already in the pipe, even when its connection has not been accepted yet.
+            hookStop.CancelAfter(TimeSpan.FromSeconds(5));
+            if (hook is { IsConnected: false }) await ReleaseHookAsync(start.Environment["RUNNER_HOOK_PIPE"]!);
             await relayed;
             var stdout = await output; var stderr = await error;
             return new(process.ExitCode, stdout.Text, stderr.Text, stdout.Truncated || stderr.Truncated);
@@ -193,10 +198,14 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     private static int? TargetMajor(ProcessStartInfo start)
     {
         var program = Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? start.ArgumentList.FirstOrDefault(x => x.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) : start.FileName;
-        if (program is null) return null;
+        return program is null ? null : TargetMajor(Path.Combine(start.WorkingDirectory, program));
+    }
+
+    public static int? TargetMajor(string program)
+    {
         // Linux programs have no extension, and a dot in "Company.App" is not one.
         var stem = Path.GetExtension(program).ToLowerInvariant() is ".exe" or ".dll" ? program[..^4] : program;
-        var file = Path.Combine(start.WorkingDirectory, stem + ".runtimeconfig.json");
+        var file = stem + ".runtimeconfig.json";
         try
         {
             if (!File.Exists(file)) return null;
@@ -205,6 +214,16 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
                 Regex.Match(text, @"^net(?:coreapp)?(\d+)\.") is { Success: true } match ? int.Parse(match.Groups[1].Value, CultureInfo.InvariantCulture) : null;
         }
         catch (Exception e) when (e is JsonException or IOException or KeyNotFoundException or InvalidOperationException or UnauthorizedAccessException) { return null; }
+    }
+
+    /// <summary>
+    /// Ends the wait for an application that has exited. Connections are accepted in order, so one the application made is
+    /// still read first; without one, this empty connection is accepted and closed instead.
+    /// </summary>
+    private static async Task ReleaseHookAsync(string name)
+    {
+        try { await using var client = new NamedPipeClientStream(".", name, PipeDirection.Out, PipeOptions.Asynchronous); await client.ConnectAsync(200); }
+        catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException) { } // the application's own connection is in use
     }
 
     private sealed record HookMessage(string? Kind, string? Level, DateTime Time, string? Text, JsonElement Span);

@@ -171,16 +171,26 @@ public static class SchemaUpgrade
         "Runner.Engine.Migrations.013-schedule-operations", async (db, ct) =>
         {
             await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
-            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+            // Only this version's columns: later versions add more to the same table.
+            await db.Schedules.Probe(db).Select(x => new { x.Name, x.DeadlineSeconds, x.Revision }).Take(1).ToListAsync(ct);
             await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
             await db.Jobs.Probe(db).Take(1).ToListAsync(ct);
         });
 
-    /// <summary>Core versions 2–7 and 13 together with every registered module upgrade, in version order. Repeatable.</summary>
+    /// <summary>Version 14: applications set up in the dashboard and the attempt limit of schedules.</summary>
+    public const int ApplicationsVersion = 14;
+    private static readonly ModuleUpgrade Applications = new(ApplicationsVersion, "Applications", typeof(SchemaUpgrade).Assembly,
+        "Runner.Engine.Migrations.014-applications", async (db, ct) =>
+        {
+            await db.Applications.Probe(db).Take(1).ToListAsync(ct);
+            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+        });
+
+    /// <summary>Core versions 2–7, 13 and 14 together with every registered module upgrade, in version order. Repeatable.</summary>
     public static async Task ApplyAllAsync(RunnerDb db, CancellationToken ct = default)
     {
         await ApplyCheckpointsAsync(db, ct);
-        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).OrderBy(x => x.Version).ToList();
+        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).OrderBy(x => x.Version).ToList();
         if (upgrades.Select(x => x.Version).Distinct().Count() != upgrades.Count || upgrades.Any(x => x.Version <= 7))
             throw new InvalidOperationException("Module schema versions must be unique, greater than 7 and not a core version");
         foreach (var upgrade in upgrades) await ApplyVersionAsync(db, upgrade, ct);

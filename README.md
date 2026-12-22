@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7, 13 and 14 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -365,7 +365,19 @@ Child processes do not inherit the worker's environment credentials. Supply only
 
 #### Existing .NET applications without code changes
 
-Console applications that run from Windows Task Scheduler and read `appsettings.json` can move to Runner as they are. Runner supplies the parameters and keeps the timetable, log, trace, retry and alerts:
+Console applications that run from Windows Task Scheduler and read `appsettings.json` can move to Runner as they are. Runner supplies the parameters and keeps the timetable, log, trace, retry and alerts. No configuration file is needed:
+
+1. In **Ready to run**, an administrator opens **Set up applications → Add an application** and chooses the program on the server.
+2. Runner reads the names (never the values) in its `appsettings.json` or `.config` file. Tick the ones that may be set for each run and save.
+3. **Run an application** now shows a field for each of them. **Run it on a schedule** offers daily, weekday, weekly, monthly, hourly and cron timetables. **Attempts if it fails** is 1 by default, so a failed run is not started again.
+
+![Choosing the settings of an application](docs/images/application-setup.png)
+
+![Application parameters and timetable](docs/images/application-parameters.png)
+
+The definition is stored in Runner's database and used by every server, so the program must be at the same place on each of them. Only administrators can open the setup, because it shows folders and program paths. Command shells and batch files are refused. To limit the choice, set `Operations__ApplicationFolders__0=C:\Apps` and restart; the limit also applies to applications that were set up earlier. Runner's user needs read access to the folder.
+
+The same can be done in configuration. An application defined there cannot be changed in the dashboard and wins over one with the same name, and only these count as `application:` resources for plugin placement:
 
 ```json
 {
@@ -385,9 +397,7 @@ Console applications that run from Windows Task Scheduler and read `appsettings.
 { "type": "runner.process", "payload": { "application": "DailyReport", "settings": { "Report:Day": "2026-12-22" } }, "maxAttempts": 1 }
 ```
 
-`AllowedSettings` lists the configuration keys a job may set: exact names, or a section with `:*`. Everything else is refused. The dashboard's **Run an application** form shows a field for each of them and can also create the schedule. Settings are stored in the job payload, so do not use them for secrets.
-
-![Application parameters](docs/images/application-parameters.png)
+`AllowedSettings` lists the configuration keys a job may set: exact names, or a section with `:*`. Everything else is refused. Settings are stored in the job payload, so do not use them for secrets.
 
 There are three ways a setting reaches the application, from least to most intrusive:
 
@@ -402,7 +412,7 @@ Limits and points to check:
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
 - The console logger is replaced by Runner's while attached, so messages are not recorded twice. Loggers that replace `ILoggerFactory`, such as Serilog, are recorded through their console sink; output that goes only to a file is not visible to Runner.
 - Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful.
-- A failed scheduled run is attempted up to 5 times. Applications that must not repeat their work need their own protection against that.
+- Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
 - Span names and tags are allow-listed: SQL text, URLs and parameter values are not recorded. While tracing is on, the application's outgoing HTTP requests carry a `traceparent` header.
 - The application runs as the user of the Runner service and does not inherit its environment. Set variables it needs under `Environment`, and disable the old Task Scheduler entry after moving it.
 
@@ -608,6 +618,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Operations__Connections__<name>__Provider` | `Postgres` or `Mssql` for business commands; independent of Runner storage |
 | `Operations__Connections__<name>__ConnectionString` | Secret DSN, never stored in a job payload |
 | `Operations__Applications__<name>__FileName` | Allowlisted absolute executable path |
+| `Operations__ApplicationFolders__0` | Folder in which administrators may choose programs in the dashboard; empty allows all |
 | `Operations__Applications__<name>__AllowedSettings__0` | Configuration key a job may set (`Report:Day`, or `Report:*` for a section) |
 | `Operations__Applications__<name>__Attach` | Load the startup hook into a .NET 6+ application (`false`) |
 | `Operations__Applications__<name>__SettingsFile` | File edited in a temporary copy, for applications that read only a file |

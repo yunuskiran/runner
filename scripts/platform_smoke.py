@@ -15,6 +15,8 @@ with Hosts() as hosts:
     audit=hosts.api('/api/audit')[1];assert any(x['actor']=='viewer' and x['statusCode']==403 for x in audit)
     assert any(x['actor']=='operator' and x['statusCode']==201 for x in audit)
     assert hosts.api('/api/audit',role='Operator')[0]==403
+    for path in ['/api/applications','/api/Applications/browse?path=/','/api/applications/inspect?path=/usr/bin/env']:
+        assert hosts.api(path,role='Operator')[0]==403 and hosts.api(path)[0]==200,path
     steps=[{'key':'a','job':{'type':'sample.echo','payload':{'delayMs':300}}},{'key':'b','dependsOn':['a'],'job':{'type':'sample.echo','payload':{}}},{'key':'c','dependsOn':['a','b'],'job':{'type':'sample.echo','payload':{}}}]
     code,workflow=hosts.api('/api/workflows','POST',{'name':'ordered','steps':steps});assert code==201,workflow
     jobs={key:hosts.job(value) for key,value in workflow['jobs'].items()}

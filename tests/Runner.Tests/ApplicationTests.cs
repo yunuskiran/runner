@@ -25,6 +25,7 @@ public sealed class ApplicationTests
         return new(Options.Create(new OperationOptions { Applications = new() { ["app"] = definition } }));
     }
     private static Dictionary<string, JsonElement> Set(params (string, object)[] values) => values.ToDictionary(x => x.Item1, x => JsonSerializer.SerializeToElement(x.Item2));
+    private static bool Valid(ApplicationCommands apps, ProcessRequest request) => apps.IsValidAsync(request, default).GetAwaiter().GetResult();
     private Task<ProcessResult> Run(ApplicationCommands apps, string mode, Dictionary<string, JsonElement>? settings = null, int timeout = 60, params string[] more) =>
         apps.ExecuteAsync(new("app", [mode, .. more], timeout, settings), new JobContext(Guid.NewGuid(), "{}", 1)
         { WriteLogAsync = (level, message, _) => { logs.Enqueue((level, message)); return Task.CompletedTask; } }, default);
@@ -93,6 +94,18 @@ public sealed class ApplicationTests
         }
         Assert.DoesNotContain(mine, x => x.OperationName.Contains("secret") || x.TagObjects.Any(t => t.Value?.ToString()?.Contains("secret") == true));
     }
+    [Fact] public async Task Messages_of_an_application_that_ends_at_once_are_not_lost()
+    {
+        // A busy host: every pool thread is blocked for a while, so the application has often exited before its connection is handled.
+        using var stop = new CancellationTokenSource();
+        var busy = Enumerable.Range(0, Environment.ProcessorCount * 4).Select(_ => Task.Run(async () => { while (!stop.IsCancellationRequested) { Thread.Sleep(150); await Task.Yield(); } })).ToArray();
+        try
+        {
+            var runs = Enumerable.Range(0, 24).Select(async _ => { var own = new ApplicationTests(); await own.Run(Apps(), "strict"); return own.Log; });
+            Assert.All(await Task.WhenAll(runs), x => Assert.Contains("day=from-file", x));
+        }
+        finally { await stop.CancelAsync(); await Task.WhenAll(busy); }
+    }
     [Fact] public async Task Hook_does_not_reach_programs_started_by_the_application()
     {
         await Run(Apps(), "child"); Assert.DoesNotContain("RUNNER_HOOK", Log); Assert.DoesNotContain("STARTUP_HOOKS", Log);
@@ -124,12 +137,12 @@ public sealed class ApplicationTests
     [Theory]
     [InlineData("Report:Day", true)] [InlineData("report:day", true)] [InlineData("Report:A:B", true)]
     [InlineData("Report", false)] [InlineData("Reporting:Day", false)] [InlineData("PATH", false)] [InlineData("DOTNET_STARTUP_HOOKS", false)] [InlineData("Report:Day=x", false)] [InlineData("Report::Day", false)]
-    public void Only_allowed_settings_are_accepted(string name, bool valid) => Assert.Equal(valid, Apps().IsValid(new("app", null, 60, Set((name, "x")))));
+    public void Only_allowed_settings_are_accepted(string name, bool valid) => Assert.Equal(valid, Valid(Apps(), new("app", null, 60, Set((name, "x")))));
     [Fact] public void Settings_are_scalar_and_bounded()
     {
-        Assert.True(Apps().IsValid(new("app", null, 60, Set(("Report:Count", 5), ("Report:On", true)))));
-        Assert.False(Apps().IsValid(new("app", null, 60, Set(("Report:Day", new[] { 1 })))));
-        Assert.False(Apps().IsValid(new("app", null, 60, Set(("Report:Day", new string('x', 4097))))));
-        Assert.False(Apps(x => x.AllowedSettings = []).IsValid(new("app", null, 60, Set(("Report:Day", "x")))));
+        Assert.True(Valid(Apps(), new("app", null, 60, Set(("Report:Count", 5), ("Report:On", true)))));
+        Assert.False(Valid(Apps(), new("app", null, 60, Set(("Report:Day", new[] { 1 })))));
+        Assert.False(Valid(Apps(), new("app", null, 60, Set(("Report:Day", new string('x', 4097))))));
+        Assert.False(Valid(Apps(x => x.AllowedSettings = []), new("app", null, 60, Set(("Report:Day", "x")))));
     }
 }

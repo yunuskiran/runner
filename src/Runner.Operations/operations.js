@@ -1,7 +1,35 @@
 // Operations module screen: queue named database commands and configured applications. Uses app.js helpers.
 (() => {
 let resources = null;
-mountModule('operations', '↗ Ready to run', "<section id=\"operations\" class=\"panel\"><div class=\"section-title\"><div><h2>Ready-to-run operations</h2><p>Named resources · shared execution, logs, retry and alerting</p></div><span class=\"tag\">BUILT IN</span></div><div class=\"function-grid\">\n<form id=\"database-operation\"><h3>Database command</h3><div class=\"form-row\"><label>Provider<select id=\"db-provider\"><option>Postgres</option><option>Mssql</option></select></label><label>Connection<select id=\"db-connection\" required></select></label></div><label>SQL command<textarea id=\"db-command\" rows=\"4\" spellcheck=\"false\" required>SELECT @value AS value</textarea></label><label>JSON parameters<textarea id=\"db-parameters\" rows=\"2\">{\"value\":42}</textarea></label><div class=\"form-row\"><label>Mode<select id=\"db-mode\"><option value=\"query\">Query rows</option><option value=\"execute\">Execute</option><option value=\"scalar\">Scalar</option></select></label><label>Timeout · seconds<input id=\"db-timeout\" type=\"number\" min=\"1\" max=\"300\" value=\"30\" required></label></div><label>Max attempts · use 1 for non-idempotent writes<input id=\"db-attempts\" type=\"number\" min=\"1\" max=\"20\" value=\"1\" required></label><button id=\"db-submit\">Queue database command →</button><p>Connection strings are configured outside job payloads. SQL parameters are bound by the selected provider.</p></form>\n<form id=\"process-operation\" class=\"function-run\"><h3>Run an application</h3><label>Configured application<select id=\"process-application\" required></select></label><div id=\"process-settings\"></div><label id=\"process-arguments-label\">Additional arguments · JSON array<textarea id=\"process-arguments\" rows=\"2\" spellcheck=\"false\">[]</textarea></label><label>Timeout · seconds<input id=\"process-timeout\" type=\"number\" min=\"1\" max=\"86400\" value=\"300\" required></label><label>Max attempts<input id=\"process-attempts\" type=\"number\" min=\"1\" max=\"20\" value=\"1\" required></label><button id=\"process-submit\">Queue application run →</button><details id=\"process-timetable\"><summary>Run it on a schedule</summary><label>Schedule name<input id=\"process-schedule-name\" maxlength=\"120\" placeholder=\"Nightly report\"></label><div class=\"form-row\"><label>Cron · five fields<input id=\"process-cron\" maxlength=\"120\" value=\"0 9 * * *\"></label><label>Time zone<input id=\"process-timezone\" maxlength=\"120\"></label></div><label>Alert if not successful within · minutes, optional<input id=\"process-deadline\" type=\"number\" min=\"1\" max=\"1440\" step=\"any\" placeholder=\"No alert\"></label><button id=\"process-schedule\" class=\"secondary\" type=\"button\">Add schedule with these parameters</button><p>A scheduled run that fails is started again, up to 5 attempts in total. Max attempts above applies to single runs only.</p></details><p>Only configured applications can run, without a shell. Parameters are stored with the job and visible to everyone who can open it, so keep secrets in the application's own configuration. Output appears in the job log while the application runs.</p></form></div><p id=\"resource-status\"></p></section>");
+mountModule('operations', '↗ Ready to run', "<section id=\"operations\" class=\"panel\"><div class=\"section-title\"><div><h2>Ready-to-run operations</h2><p>Named resources · shared execution, logs, retry and alerting</p></div><span class=\"tag\">BUILT IN</span></div><div class=\"function-grid\">\n<form id=\"database-operation\"><h3>Database command</h3><div class=\"form-row\"><label>Provider<select id=\"db-provider\"><option>Postgres</option><option>Mssql</option></select></label><label>Connection<select id=\"db-connection\" required></select></label></div><label>SQL command<textarea id=\"db-command\" rows=\"4\" spellcheck=\"false\" required>SELECT @value AS value</textarea></label><label>JSON parameters<textarea id=\"db-parameters\" rows=\"2\">{\"value\":42}</textarea></label><div class=\"form-row\"><label>Mode<select id=\"db-mode\"><option value=\"query\">Query rows</option><option value=\"execute\">Execute</option><option value=\"scalar\">Scalar</option></select></label><label>Timeout · seconds<input id=\"db-timeout\" type=\"number\" min=\"1\" max=\"300\" value=\"30\" required></label></div><label>Max attempts · use 1 for non-idempotent writes<input id=\"db-attempts\" type=\"number\" min=\"1\" max=\"20\" value=\"1\" required></label><button id=\"db-submit\">Queue database command →</button><p>Connection strings are configured outside job payloads. SQL parameters are bound by the selected provider.</p></form>\n<form id=\"process-operation\" class=\"function-run\"></form></div><p id=\"resource-status\"></p></section>");
+$('process-operation').innerHTML=`<div class="section-title"><h3>Run an application</h3><button id="application-setup" class="secondary" type="button" hidden>Set up applications</button></div>
+<label>Application<select id="process-application" required></select></label><p id="process-empty" hidden>No application is set up yet. An administrator can choose one with "Set up applications".</p>
+<div id="process-parameters" class="parameters"></div>
+<div class="form-row"><label>Stop after · minutes<input id="process-timeout" type="number" min="1" max="1440" value="5" required></label><label>Attempts if it fails<input id="process-attempts" type="number" min="1" max="20" value="1" required></label></div>
+<p>1 attempt means a failed run is not started again. Use more only when repeating the work does no harm.</p>
+<button id="process-submit">Run now →</button>
+<details id="process-timetable"><summary>Run it on a schedule</summary><label>Schedule name<input id="process-schedule-name" maxlength="120" placeholder="Nightly report"></label>
+<div class="form-row"><label>Repeat<select id="process-repeat"><option value="daily">Every day</option><option value="weekdays">Monday to Friday</option><option value="weekly">Every week</option><option value="monthly">Every month</option><option value="hourly">Every hour</option><option value="minutes">Every few minutes</option><option value="cron">Cron expression</option></select></label>
+<label data-repeat="weekly">Day<select id="process-weekday"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
+<label data-repeat="monthly">Day of the month<input id="process-monthday" type="number" min="1" max="31" value="1"></label>
+<label data-repeat="daily weekdays weekly monthly">Time<input id="process-time" type="time" value="09:00"></label>
+<label data-repeat="hourly">At minute<input id="process-minute" type="number" min="0" max="59" value="0"></label>
+<label data-repeat="minutes">Minutes between runs<select id="process-every"><option>5</option><option>10</option><option selected>15</option><option>20</option><option>30</option></select></label>
+<label data-repeat="cron">Cron · five fields<input id="process-cron" maxlength="120" placeholder="0 9 * * 1-5"></label></div>
+<p id="process-monthnote" hidden>Months without this day are skipped.</p>
+<div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label></div>
+<button id="process-schedule" class="secondary" type="button">Add schedule with these parameters</button></details>
+<p>Parameters are stored with the job and visible to everyone who can open it: do not enter passwords. The output appears in the job log while the application runs.</p>`;
+$('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog"><div class="section-title"><h2>Applications</h2><button id="application-close" class="secondary" type="button">Close</button></div><p id="application-status" role="status"></p>
+<div id="application-overview"><div id="application-list"></div><button id="application-add" type="button">Add an application</button></div>
+<div id="application-picker" hidden><h3>Choose the program</h3><p id="picker-where"></p><div class="picker-path"><input id="picker-path" aria-label="Folder" spellcheck="false"><button id="picker-go" class="secondary" type="button">Open folder</button></div><div id="picker-list"></div><button id="picker-back" class="secondary" type="button">Back</button></div>
+<form id="application-form" hidden><label>Program<span class="picker-path"><input id="application-file" readonly><button id="application-change" class="secondary" type="button">Change</button></span></label><p id="application-found"></p>
+<label>Name in Runner<input id="application-name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]*" title="Letters, digits, dot, minus and underscore" required></label>
+<fieldset><legend>Parameters that can be set for each run</legend><input id="application-search" type="search" placeholder="Filter settings" aria-label="Filter settings"><div id="application-settings"></div><div class="picker-path"><input id="application-extra" placeholder="Another setting, for example Report:Day" aria-label="Another setting"><button id="application-extra-add" class="secondary" type="button">Add</button></div></fieldset>
+<label>How the application receives them<select id="application-method"></select></label>
+<label class="check"><input id="application-attach" type="checkbox"> Collect its log messages and trace (.NET 6 or later)</label>
+<details><summary>More options</summary><label class="check"><input id="application-additional" type="checkbox"> Allow extra command-line arguments for each run</label><label>Fixed command-line arguments · one per line<textarea id="application-arguments" rows="3" spellcheck="false"></textarea></label><label>Environment variables · one "NAME=value" per line, not for passwords<textarea id="application-environment" rows="3" spellcheck="false" placeholder="DOTNET_ENVIRONMENT=Production"></textarea></label><label>Working folder · empty uses the program's folder<input id="application-folder" spellcheck="false"></label></details>
+<div class="form-row"><button type="submit">Save application</button><button id="application-cancel" class="secondary" type="button">Cancel</button></div></form></dialog>`);
 function connectionOptions() {
   const connections=resources?.connections.filter(x=>x.provider===$('db-provider').value)||[];
   $('db-connection').innerHTML=connections.map(c=>`<option value="${esc(c.name)}">${esc(c.name)}</option>`).join('');
@@ -9,39 +37,145 @@ function connectionOptions() {
 }
 $('db-provider').onchange=connectionOptions;
 $('database-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.database',maxAttempts:Number($('db-attempts').value),payload:{connection:$('db-connection').value,commandText:$('db-command').value,parameters:JSON.parse($('db-parameters').value),mode:$('db-mode').value,timeoutSeconds:Number($('db-timeout').value)}}),'Database command queued.');};
-// One field per setting the administrator allowed; a section (Report:*) gets a box for "Key=value" lines.
-function applicationSettings() {
-  const application=resources?.applications.find(a=>a.name===$('process-application').value),box=$('process-settings');box.replaceChildren();
-  $('process-arguments-label').hidden=!application?.acceptsArguments;$('process-arguments').value='[]';
-  for(const name of application?.settings||[]) {
-    const section=name.endsWith(':*'),label=document.createElement('label'),input=document.createElement(section?'textarea':'input');
-    label.append(section?`${name.slice(0,-2)} settings · one "Key=value" per line`:name);
-    input.placeholder=section?'Day=2026-12-22':'Unchanged';input.dataset[section?'section':'setting']=section?name.slice(0,-1):name;
-    if(section){input.rows=3;input.spellcheck=false;}else input.maxLength=4096;
-    label.append(input);box.append(label);
+const element=(tag,properties={},...children)=>{const node=Object.assign(document.createElement(tag),properties);node.append(...children);return node;};
+const pairs=text=>text.split('\n').filter(x=>x.trim()).map(line=>{const at=line.indexOf('=');if(at<1)throw Error(`Write "Name=value" instead of "${line.trim()}".`);return [line.slice(0,at).trim(),line.slice(at+1).trim()];});
+const lines=text=>text.split('\n').map(x=>x.replace(/\r$/,'')).filter(x=>x!=='');
+
+// ---- Parameter fields of one application, used by the run form and the schedule editor ----
+// One field per allowed setting; a section (Report:*) gets a box for "Name=value" lines. Returns a function that reads them.
+function parameterFields(box,application,payload={}) {
+  box.replaceChildren();const values={...payload.settings},fields=[];
+  const take=name=>{const key=Object.keys(values).find(x=>x.toLowerCase()===name.toLowerCase());if(key===undefined)return '';const value=values[key];delete values[key];return String(value);};
+  for(const name of (application?.settings||[]).filter(x=>!x.endsWith(':*'))) {
+    const input=element('input',{maxLength:4096,placeholder:'Unchanged',value:take(name)});input.dataset.setting=name;
+    box.append(element('label',{},name,input));fields.push(()=>input.value===''?[]:[[name,input.value]]);
   }
+  for(const name of (application?.settings||[]).filter(x=>x.endsWith(':*'))) {
+    const prefix=name.slice(0,-1),own=Object.keys(values).filter(x=>x.toLowerCase().startsWith(prefix.toLowerCase()));
+    const input=element('textarea',{rows:3,spellcheck:false,placeholder:'Name=value',value:own.map(x=>x.slice(prefix.length)+'='+take(x)).join('\n')});input.dataset.section=prefix;
+    box.append(element('label',{},`${name.slice(0,-2)} settings · one "Name=value" per line`,input));fields.push(()=>pairs(input.value).map(([key,value])=>[prefix+key,value]));
+  }
+  let extra=null;
+  if(application?.acceptsArguments) {
+    extra=element('textarea',{rows:2,spellcheck:false,value:(payload.arguments||[]).join('\n')});extra.dataset.arguments='';
+    box.append(element('label',{},'Extra command-line arguments · one per line',extra));
+  }
+  return ()=>{const settings=Object.fromEntries(fields.flatMap(read=>read()));
+    return {...(extra&&lines(extra.value).length?{arguments:lines(extra.value)}:{}),...(Object.keys(settings).length?{settings}:{})};};
 }
-$('process-application').onchange=applicationSettings;
-function processPayload() {
-  const settings={};
-  for(const input of $('process-settings').querySelectorAll('[data-setting]'))if(input.value!=='')settings[input.dataset.setting]=input.value;
-  for(const input of $('process-settings').querySelectorAll('[data-section]'))for(const line of input.value.split('\n')) {
-    if(!line.trim())continue;
-    const at=line.indexOf('=');if(at<1)throw Error(`Write "Key=value" instead of "${line.trim()}".`);
-    settings[input.dataset.section+line.slice(0,at).trim()]=line.slice(at+1).trim();
-  }
-  return {application:$('process-application').value,arguments:JSON.parse($('process-arguments').value),timeoutSeconds:Number($('process-timeout').value),...(Object.keys(settings).length?{settings}:{})};
+const applicationNamed=name=>resources?.applications.find(a=>a.name===name);
+let readParameters=()=>({});
+const selectApplication=()=>{readParameters=parameterFields($('process-parameters'),applicationNamed($('process-application').value));};
+$('process-application').onchange=selectApplication;
+const processPayload=()=>({application:$('process-application').value,timeoutSeconds:Math.round(Number($('process-timeout').value)*60),...readParameters()});
+
+// ---- Timetable without cron knowledge ----
+const showRepeat=()=>{const kind=$('process-repeat').value;for(const label of $('process-timetable').querySelectorAll('[data-repeat]'))label.hidden=!label.dataset.repeat.split(' ').includes(kind);
+  $('process-monthnote').hidden=kind!=='monthly'||Number($('process-monthday').value)<29;};
+$('process-repeat').onchange=$('process-monthday').oninput=showRepeat;showRepeat();
+function timetable() {
+  const kind=$('process-repeat').value,number=(id,min,max)=>{const n=Number($(id).value);if($(id).value===''||!Number.isInteger(n)||n<min||n>max)throw Error(`Enter a whole number from ${min} to ${max}.`);return n;};
+  if(kind==='cron'){if(!$('process-cron').value.trim())throw Error('Enter a cron expression.');return $('process-cron').value.trim();}
+  if(kind==='minutes')return `*/${$('process-every').value} * * * *`;
+  if(kind==='hourly')return `${number('process-minute',0,59)} * * * *`;
+  if(!$('process-time').value)throw Error('Choose a time.');
+  const [hour,minute]=$('process-time').value.split(':').map(Number);
+  return `${minute} ${hour} ${kind==='monthly'?number('process-monthday',1,31):'*'} * ${kind==='weekdays'?'1-5':kind==='weekly'?$('process-weekday').value:'*'}`;
 }
 $('process-timezone').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
 $('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),payload:processPayload()}),'Application run queued.');};
 $('process-schedule').onclick=()=>act(()=>{
-  if(!$('process-cron').value.trim())throw Error('Enter a cron expression.');
-  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:$('process-cron').value,timeZoneId:$('process-timezone').value,name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline')});
+  if(!$('process-timeout').reportValidity()||!$('process-attempts').reportValidity())throw Error('Check the time limit and attempts.');
+  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:timetable(),timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline')});
 },'Application schedule created.');
-api('/resources').then(r=>{
-  resources=r;connectionOptions();
-  $('process-application').innerHTML=r.applications.map(a=>`<option value="${esc(a.name)}">${esc(a.name)}${a.acceptsArguments?' · arguments allowed':''}</option>`).join('');
-  $('process-submit').disabled=$('process-schedule').disabled=!r.applications.length;applicationSettings();
-  $('resource-status').textContent=`${r.connections.length} database connections · ${r.applications.length} applications configured. Configure named resources securely in Operations settings.`;
-}).catch(e=>status(e.message,true));
+
+// The schedule editor shows the same fields; its JSON box stays the value that is saved.
+document.addEventListener('runner:schedule-detail',e=>{
+  const {schedule,box,json}=e.detail;if(schedule.type!=='runner.process')return;
+  const payload=JSON.parse(schedule.payload),application=applicationNamed(payload.application);if(!application)return;
+  const fields=element('div'),limit=element('input',{type:'number',min:1,max:1440,step:'any',value:(payload.timeoutSeconds??300)/60,required:true}),problem=element('p',{className:'missed'});
+  const read=parameterFields(fields,application,payload);
+  box.append(element('p',{},'Application: ',element('strong',{textContent:payload.application})),fields,element('label',{},'Stop after · minutes',limit),problem);
+  box.oninput=()=>{try{json.value=JSON.stringify({application:payload.application,timeoutSeconds:Math.round(Number(limit.value)*60),...read()},null,2);problem.textContent='';}catch(error){json.value='';problem.textContent=error.message;}};
+  box.hidden=false;json.closest('label').hidden=true;
+});
+
+// ---- Setup by an administrator: choose the program, tick its settings ----
+const setup={revision:0,settings:new Map(),file:'',secrets:new Set()};
+const say=(text,error=false)=>{$('application-status').textContent=text;$('application-status').className=error?'missed':'';};
+const attempt=fn=>async e=>{e?.preventDefault();try{say('');await fn(e);}catch(error){say(error.message,true);}};
+const view=name=>{for(const id of ['overview','picker','form'])$('application-'+id).hidden=id!==name;};
+let applications=[],pickerReturn='overview';
+async function overview() {
+  const all=await api('/applications');applications=all.applications;view('overview');
+  $('application-list').innerHTML=applications.map(a=>`<div class="package-item"><div><strong>${esc(a.name)}</strong><small>${esc(a.definition.fileName)}</small>${a.installed?'':'<small class="missed">The program was not found on this server</small>'}</div><div><button class="text" type="button" data-application="${esc(a.name)}">Edit</button><button class="text" type="button" data-application="${esc(a.name)}" data-remove>Delete</button></div></div>`).join('')
+    +all.configured.map(name=>`<div class="package-item"><div><strong>${esc(name)}</strong><small>Defined in Runner's configuration</small></div></div>`).join('')||'<p>No applications yet.</p>';
+}
+async function browse(path) {
+  const found=await api('/applications/browse?path='+encodeURIComponent(path));view('picker');
+  $('picker-path').value=found.path;$('picker-where').textContent=`Files on the server ${found.server}. On a cluster, the program must be at the same place on every server.`;
+  const row=(text,value,kind)=>{const b=element('button',{type:'button',className:'text',textContent:text});b.dataset[kind]=value;return b;};
+  $('picker-list').replaceChildren(...(found.parent!=null&&found.path?[row('↑ Up','','folder')]:[]),...found.programs.map(x=>row('▣ '+x.name,x.path,'program')),...found.folders.map(x=>row('▸ '+x.name,x.path,'folder')));
+  if(found.parent!=null&&found.path)$('picker-list').firstChild.dataset.folder=found.parent;
+  if(!found.programs.length)$('picker-list').append(element('p',{textContent:'No programs in this folder.'}));
+  if(found.truncated)$('picker-list').append(element('p',{textContent:'Not everything is shown. Type the folder above.'}));
+}
+function drawSettings() {
+  const wanted=$('application-search').value.toLowerCase();
+  $('application-settings').replaceChildren(...[...setup.settings].filter(([name])=>name.toLowerCase().includes(wanted)).map(([name,on])=>{
+    const box=element('input',{type:'checkbox',checked:on,value:name});
+    return element('label',{className:'check'},box,' '+name,...(setup.secrets.has(name)?[element('small',{className:'missed',textContent:' looks like a password or connection: its value would be visible in jobs'})]:[]));
+  }));
+  if(!setup.settings.size)$('application-settings').append(element('p',{textContent:'No settings were found. Add the names below if you know them.'}));
+}
+async function edit(file,name='',definition=null,revision=0) {
+  let found;try{found=await api('/applications/inspect?path='+encodeURIComponent(file));}
+  catch(error){if(!definition)throw error;found={settings:[],canAttach:definition.attach,problem:error.message};}
+  const allowed=definition?.allowedSettings||[];
+  Object.assign(setup,{file,revision,secrets:new Set(found.settings.filter(x=>x.secret).map(x=>x.name))});
+  setup.settings=new Map(found.settings.map(x=>[x.name,allowed.some(a=>a.toLowerCase()===x.name.toLowerCase())]));
+  for(const other of allowed)if(![...setup.settings.keys()].some(x=>x.toLowerCase()===other.toLowerCase()))setup.settings.set(other,true);
+  $('application-file').value=file;$('application-name').value=name||found.name.replace(/[^A-Za-z0-9._-]/g,'-').replace(/^[^A-Za-z0-9]+/,'').slice(0,64);$('application-name').readOnly=revision!==0;
+  $('application-found').textContent=[found.runtime?`.NET ${found.runtime} application.`:'.NET version not detected.',found.settingsFile?`Settings read from ${found.settingsFile}.`:'',found.problem||''].filter(Boolean).join(' ');
+  const direct='Directly · the usual choice for appsettings.json',files=[...new Set([found.settingsFile,definition?.settingsFile].filter(Boolean))];
+  $('application-method').replaceChildren(new Option(direct,''),...files.map(x=>new Option(`Through a temporary copy with an edited ${x}`,x)));
+  $('application-method').value=definition?definition.settingsFile:found.settingsFile&&(!found.canAttach||found.settingsFile.endsWith('.config'))?found.settingsFile:'';
+  $('application-attach').checked=definition?definition.attach:!!found.canAttach;
+  $('application-additional').checked=!!definition?.allowAdditionalArguments;$('application-arguments').value=(definition?.arguments||[]).join('\n');
+  $('application-environment').value=Object.entries(definition?.environment||{}).map(x=>x.join('=')).join('\n');$('application-folder').value=definition?.workingDirectory||'';
+  $('application-search').value='';drawSettings();view('form');
+}
+const editing=()=>({fileName:setup.file,workingDirectory:$('application-folder').value.trim(),arguments:lines($('application-arguments').value),allowAdditionalArguments:$('application-additional').checked,
+  environment:Object.fromEntries(pairs($('application-environment').value)),allowedSettings:[...setup.settings].filter(x=>x[1]).map(x=>x[0]),attach:$('application-attach').checked,settingsFile:$('application-method').value});
+$('application-setup').onclick=()=>act(async()=>{say('');await overview();$('application-dialog').showModal();},'Applications loaded.');
+$('application-close').onclick=()=>$('application-dialog').close();
+$('application-add').onclick=attempt(()=>{Object.assign(setup,{revision:0,file:''});pickerReturn='overview';return browse('');});
+$('application-change').onclick=attempt(()=>{pickerReturn='form';return browse(setup.file.replace(/[\\/][^\\/]*$/,'')||'/');});
+$('picker-go').onclick=attempt(()=>browse($('picker-path').value.trim()));
+$('picker-path').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('picker-go').click();}};
+$('picker-back').onclick=()=>view(pickerReturn);$('application-cancel').onclick=attempt(overview);
+$('picker-list').onclick=attempt(e=>{const b=e.target.closest('button');if(!b)return;
+  if('folder' in b.dataset)return browse(b.dataset.folder);
+  return pickerReturn==='form'?edit(b.dataset.program,$('application-name').value,editing(),setup.revision):edit(b.dataset.program);});
+$('application-search').oninput=drawSettings;$('application-settings').onchange=e=>setup.settings.set(e.target.value,e.target.checked);
+$('application-extra-add').onclick=attempt(()=>{const name=$('application-extra').value.trim();if(!/^[A-Za-z0-9_][A-Za-z0-9_.\-]*(:[A-Za-z0-9_][A-Za-z0-9_.\-]*)*(:\*)?$/.test(name))throw Error('Write the setting as Section:Name.');setup.settings.set(name,true);$('application-extra').value='';$('application-search').value='';drawSettings();});
+$('application-extra').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('application-extra-add').click();}};
+$('application-list').onclick=attempt(async e=>{const b=e.target.closest('[data-application]');if(!b)return;const a=applications.find(x=>x.name===b.dataset.application);
+  if(!('remove' in b.dataset))return edit(a.definition.fileName,a.name,a.definition,a.revision);
+  if(!confirm(`Remove ${a.name} from Runner? The program itself stays on the server.`))return;
+  await api('/applications/'+encodeURIComponent(a.name),'DELETE');await loadResources();await overview();});
+$('application-form').onsubmit=attempt(async()=>{const name=$('application-name').value;
+  await api('/applications/'+encodeURIComponent(name),'PUT',{revision:setup.revision,definition:editing()});
+  await loadResources(name);$('application-dialog').close();status(`${name} is ready. Fill in its parameters and run it.`);});
+
+const loadResources=select=>api('/resources').then(r=>{
+  const current=select||$('process-application').value;resources=r;connectionOptions();
+  $('process-application').innerHTML=r.applications.map(a=>`<option>${esc(a.name)}</option>`).join('');
+  if(r.applications.some(a=>a.name===current))$('process-application').value=current;
+  $('process-submit').disabled=$('process-schedule').disabled=!r.applications.length;$('process-empty').hidden=r.applications.length>0;
+  if(select||!$('process-parameters').childElementCount||current!==$('process-application').value)selectApplication();
+  $('resource-status').textContent=`${r.connections.length} database connections · ${r.applications.length} applications.`;applyPermissions();
+});
+loadResources().catch(e=>status(e.message,true));
+api('/session').then(s=>{$('application-setup').hidden=!s.roles.includes('Admin');}).catch(()=>{});
 })();

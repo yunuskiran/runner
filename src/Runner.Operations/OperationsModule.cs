@@ -1,5 +1,6 @@
 using System.Text.Json;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Runner.Contracts;
@@ -8,8 +9,8 @@ namespace Runner.Operations;
 
 /// <summary>
 /// Ready-to-run jobs over the core's named Operations resources: <c>runner.database</c> runs a parameterized command on a
-/// configured connection and <c>runner.process</c> starts a configured application without a shell. Connection strings
-/// and executable paths stay in configuration; payloads name resources only.
+/// configured connection and <c>runner.process</c> starts an application without a shell. Applications come from
+/// configuration or from the Admin-only setup screen; payloads name resources only.
 /// </summary>
 public sealed class OperationsModule : IRunnerModule
 {
@@ -24,21 +25,24 @@ public sealed class OperationsModule : IRunnerModule
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<ProcessJobHandler>());
         services.AddSingleton<IJobPayloadValidator, OperationPayloadValidator>();
     }
+    public void MapEndpoints(RouteGroupBuilder api) => api.MapApplications();
+    /// <summary>Setup shows folders and program paths of the server, so reading it needs Admin too.</summary>
+    public IReadOnlyList<string> AdminPrefixes => ["/api/applications"];
     public ModuleDashboard Dashboard => new(typeof(OperationsModule).Assembly, "Runner.Operations.operations.js");
 }
 
 public sealed class OperationPayloadValidator(DatabaseCommands database, ApplicationCommands applications) : IJobPayloadValidator
 {
     public bool Handles(string type) => type is DatabaseJobHandler.JobType or ProcessJobHandler.JobType;
-    public Task<string?> ValidateAsync(string type, JsonElement payload, RunnerDb db, CancellationToken ct) =>
-        Task.FromResult(Valid(type, payload) ? null : "Invalid operation: unknown resource, arguments or limits");
-    private bool Valid(string type, JsonElement payload)
+    public async Task<string?> ValidateAsync(string type, JsonElement payload, RunnerDb db, CancellationToken ct) =>
+        await ValidAsync(type, payload, ct) ? null : "Invalid operation: unknown resource, arguments or limits";
+    private async Task<bool> ValidAsync(string type, JsonElement payload, CancellationToken ct)
     {
         try
         {
             return type == DatabaseJobHandler.JobType
                 ? database.IsValid(payload.Deserialize<DatabaseRequest>(JsonSerializerOptions.Web))
-                : applications.IsValid(payload.Deserialize<ProcessRequest>(JsonSerializerOptions.Web));
+                : await applications.IsValidAsync(payload.Deserialize<ProcessRequest>(JsonSerializerOptions.Web), ct);
         }
         catch (JsonException) { return false; }
     }

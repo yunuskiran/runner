@@ -13,6 +13,8 @@ public sealed class OperationOptions
 {
     public Dictionary<string, DatabaseConnection> Connections { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ApplicationDefinition> Applications { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Folders in which administrators may choose programs in the dashboard. Empty allows every folder.</summary>
+    public string[] ApplicationFolders { get; set; } = [];
 }
 public sealed class DatabaseConnection
 {

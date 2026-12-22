@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box smoke test: launch a real host with isolated state, assert behavior, clean up."""
-import uuid, http.cookiejar, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, time, urllib.request, urllib.error
+import uuid, http.cookiejar, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, time, urllib.request, urllib.error, urllib.parse
 import http.server, threading, hmac, hashlib
 root = pathlib.Path(__file__).resolve().parents[1]
 dotnet = os.environ.get('DOTNET_COMMAND', 'dotnet')
@@ -198,6 +198,16 @@ with tempfile.TemporaryDirectory() as tmp:
             result=wait_job(run['id'],'Succeeded'); assert 'literal; $(no-shell)' in result['resultJson']
             logs=request('/api/jobs/'+run['id']+'/logs')[1];assert any('literal; $(no-shell)' in row['message'] for row in logs)
             assert request('/api/jobs/'+run['id']+'/attempts')[1][0]['outcome']=='Succeeded'
+            app=str(root/'tests/Runner.TestApp/bin/Release/net11.0/Runner.TestApp');quoted=urllib.parse.quote(app)
+            assert request('/api/applications',auth=False)[0]==401
+            code,found=request('/api/applications/inspect?path='+quoted);assert code==200 and 'from-file' not in json.dumps(found) and any(s['name']=='Report:Day' for s in found['settings']),found
+            assert request('/api/applications/shell','PUT',{'definition':{'fileName':'/bin/sh'}})[0]==400
+            assert request('/api/applications/echo','PUT',{'definition':{'fileName':app}})[0]==409
+            assert request('/api/applications/screen','PUT',{'definition':{'fileName':'/usr/bin/printf','arguments':['from the screen']}})[0]==204
+            assert '/usr/bin' not in json.dumps(request('/api/resources')[1])
+            code,screen=request('/api/jobs','POST',{'type':'runner.process','payload':{'application':'screen'}});assert code==201,screen
+            assert 'from the screen' in wait_job(screen['id'],'Succeeded')['resultJson'];assert request('/api/applications/screen','DELETE')[0]==204
+            print('PASS: application setup by an administrator, no values or paths leaked, shells refused')
             settings=lambda name:{'type':'runner.process','payload':{'application':'report','settings':{name:'from-runner'}}}
             assert request('/api/jobs','POST',settings('PATH'))[0]==400
             code,report=request('/api/jobs','POST',settings('Report:Day'));assert code==201,report
