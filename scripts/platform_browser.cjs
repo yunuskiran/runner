@@ -69,7 +69,11 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#audit-refresh').click();await page.waitForFunction(()=>document.getElementById('audit-list').textContent.includes('/drain'));
   await page.locator('#audit').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(output,'audit-trail.png')});
   await page.setViewportSize({width:390,height:844});await page.locator('#nodes').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(output,'worker-servers-mobile.png')});
-  if(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1))throw Error('Mobile overflow');
+  const overflow=()=>page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1);
+  if(await overflow())throw Error('Mobile overflow');
+  // Fonts differ per machine: the layout must also hold with wider text.
+  await page.evaluate(()=>{for(const e of document.querySelectorAll('main *'))e.style.letterSpacing='.06em';});
+  if(await overflow())throw Error('Mobile overflow with wide text');
   if(errors.length)throw Error(errors.join('\n'));
   console.log('PASS: browser server drain/resume, dependency workflow creation/results, job why banner (and its failure), cron/timezone submission, audit UI and mobile layout; screenshots captured.');
  }finally{await browser.close();}
