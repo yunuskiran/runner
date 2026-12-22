@@ -41,6 +41,25 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#schedule button').click();if((await created).status()!==201)throw Error('Calendar UI submission failed');
   await page.waitForFunction(()=>document.getElementById('schedule-list').textContent.includes('Australia/Sydney'));
   await page.locator('#schedules').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(output,'calendar-schedules.png')});
+  // An ordinary .NET application: parameters from form fields, log lines while it runs, and a timetable.
+  await page.locator('#process-application').selectOption('report');
+  if(await page.locator('#process-arguments').isVisible())throw Error('Arguments offered although the application does not allow them');
+  await page.locator('[data-setting="Report:Day"]').fill('2026-12-22');await page.locator('[data-section="Mail:"]').fill('To=team=a\n\nCopy = yes');
+  await page.locator('#process-operation').screenshot({path:path.join(output,'application-parameters.png')});
+  const run=page.waitForResponse(r=>r.url().endsWith('/api/jobs')&&r.request().method()==='POST');await page.locator('#process-submit').click();
+  const queued=await run;if(queued.status()!==201)throw Error('Application run refused: '+await queued.text());
+  const sent=JSON.stringify(queued.request().postDataJSON().payload.settings);
+  if(sent!=='{"Report:Day":"2026-12-22","Mail:To":"team=a","Mail:Copy":"yes"}')throw Error('Unexpected settings '+sent);
+  const app=await queued.json();await until(async id=>(await (await fetch('/api/jobs/'+id)).json()).state==='Running',app.id);
+  await until(async()=>{await refresh();return true;});await page.locator(`[data-action="details"][data-id="${app.id}"]`).click();
+  await page.waitForFunction(()=>document.getElementById('job-log').textContent.includes('started day=2026-12-22'),null,{timeout:8000});
+  if((await page.locator('#job-log').textContent()).includes('finished'))throw Error('Log appeared only after the application ended');
+  await page.waitForFunction(()=>document.getElementById('job-log').textContent.includes('finished'),null,{timeout:20000});
+  await page.locator('#job-detail').screenshot({path:path.join(output,'application-log.png')});await page.locator('#close-detail').click();
+  await page.locator('#process-timetable summary').click();await page.locator('#process-schedule-name').fill('Daily application');
+  const timetable=page.waitForResponse(r=>r.url().endsWith('/api/schedules')&&r.request().method()==='POST');await page.locator('#process-schedule').click();
+  if((await timetable).status()!==201)throw Error('Application schedule refused');
+  await page.waitForFunction(()=>document.getElementById('schedule-list').textContent.includes('Daily application'));
   // Schedule operations: run now, history, edit, pause and resume.
   const item=page.locator('.schedule-item',{hasText:'Morning report'});
   await item.getByRole('button',{name:'Run now'}).click();

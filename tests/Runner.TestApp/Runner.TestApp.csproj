@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- An ordinary application without any reference to Runner's contracts; Runner.Engine only supplies the SqlClient package. -->
+  <PropertyGroup><OutputType>Exe</OutputType><IsPackable>false</IsPackable></PropertyGroup>
+  <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App"/><ProjectReference Include="../../src/Runner.Engine/Runner.Engine.csproj"/></ItemGroup>
+  <ItemGroup><None Update="appsettings.json;legacy.config" CopyToOutputDirectory="PreserveNewest"/></ItemGroup>
+</Project>

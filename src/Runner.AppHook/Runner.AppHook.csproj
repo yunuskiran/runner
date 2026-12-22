@@ -1,0 +1,6 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Loaded into existing applications, so it targets the oldest runtime it supports instead of Runner's own. It must not depend
+       on any package: the application's own copies of Microsoft.Extensions.* are used. -->
+  <PropertyGroup><TargetFramework>net6.0</TargetFramework><CheckEolTargetFramework>false</CheckEolTargetFramework><ImplicitUsings>disable</ImplicitUsings><GenerateDependencyFile>false</GenerateDependencyFile></PropertyGroup>
+  <ItemGroup><FrameworkReference Include="Microsoft.AspNetCore.App"/></ItemGroup>
+</Project>

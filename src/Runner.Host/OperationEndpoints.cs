@@ -12,7 +12,7 @@ public static class OperationEndpoints
         api.MapGet("/resources", (IOptions<OperationOptions> operations, IOptions<AlertOptions> alerts) => new
         {
             connections = operations.Value.Connections.Select(x => new { name = x.Key, provider = x.Value.Provider }),
-            applications = operations.Value.Applications.Select(x => new { name = x.Key, acceptsArguments = x.Value.AllowAdditionalArguments }),
+            applications = operations.Value.Applications.Select(x => new { name = x.Key, acceptsArguments = x.Value.AllowAdditionalArguments, settings = x.Value.AllowedSettings, attached = x.Value.Attach }),
             webhookConfigured = !string.IsNullOrWhiteSpace(alerts.Value.WebhookUrl)
         });
         api.MapGet("/jobs/{id:guid}/logs", async (Guid id, int? page, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>

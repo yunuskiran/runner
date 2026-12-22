@@ -14,6 +14,7 @@ This cloud task already has an isolated checkout. Use this checkout; do not crea
 - Roslyn scripting is disabled by default and runs trusted code with host privileges. Preserve immutable function versions, queued function IDs, result fencing and cooperative cancellation; never describe in-process scripting as sandboxed.
 
 - Built-in database/process operations use named Operations resources. Keep connection strings, executable paths and webhook secrets out of payloads and resource API responses. Never add shell-based execution.
+- Runner.AppHook is loaded into other people's applications: keep it on net6.0 without package references, never let it throw into the application, and keep the environment variables it uses away from programs the application starts. Job settings must match the application's AllowedSettings; SettingsFile edits only a temporary copy, never the installed folder. Application spans pass the ChildSpans allow list.
 - Completion, journal and terminal alert writes must commit atomically with valid lease ownership. Webhook deliveries are at least once; preserve delivery fencing and receiver deduplication IDs.
 - Set TEST_DATABASE_POSTGRES and TEST_DATABASE_MSSQL to exercise real provider operations; default runs explicitly skip those two checks when services are unconfigured. Run SMOKE_OPERATIONS=true for logs, reports, process and signed webhook delivery checks.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box smoke test: launch a real host with isolated state, assert behavior, clean up."""
-import uuid, http.cookiejar, json, os, pathlib, re, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.error
+import uuid, http.cookiejar, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, time, urllib.request, urllib.error
 import http.server, threading, hmac, hashlib
 root = pathlib.Path(__file__).resolve().parents[1]
 dotnet = os.environ.get('DOTNET_COMMAND', 'dotnet')
@@ -38,6 +38,7 @@ with tempfile.TemporaryDirectory() as tmp:
         env.update({f'Flows__Triggers__{trigger}__Flow':'smoke.approval',f'Flows__Triggers__{trigger}__Version':'1',f'Flows__Triggers__{trigger}__SecretEnv':variable})
     if operations:
         env.update(Operations__Applications__echo__FileName='/usr/bin/printf',Operations__Applications__echo__Arguments__0='%s',Operations__Applications__echo__AllowAdditionalArguments='true',
+                   **{f'Operations__Applications__report__{k}':v for k,v in dict(FileName=str(root/'tests/Runner.TestApp/bin/Release/net11.0/Runner.TestApp'),Arguments__0='host',Attach='true',AllowedSettings__0='Report:*',Environment__DOTNET_ROOT=str(pathlib.Path(os.path.realpath(dotnet if os.path.isabs(dotnet) else shutil.which(dotnet))).parent)).items()},
                    Operations__Applications__fail__FileName='/usr/bin/python3',Operations__Applications__fail__Arguments__0='-c',Operations__Applications__fail__Arguments__1="import sys;print('central log');sys.exit(7)",
                    Alerts__WebhookUrl=f'http://127.0.0.1:{receiver.server_port}/alerts',Alerts__SigningKey='smoke-local-only')
         for provider,variable,name in [('Postgres','TEST_DATABASE_POSTGRES','postgres'),('Mssql','TEST_DATABASE_MSSQL','mssql')]:
@@ -197,6 +198,12 @@ with tempfile.TemporaryDirectory() as tmp:
             result=wait_job(run['id'],'Succeeded'); assert 'literal; $(no-shell)' in result['resultJson']
             logs=request('/api/jobs/'+run['id']+'/logs')[1];assert any('literal; $(no-shell)' in row['message'] for row in logs)
             assert request('/api/jobs/'+run['id']+'/attempts')[1][0]['outcome']=='Succeeded'
+            settings=lambda name:{'type':'runner.process','payload':{'application':'report','settings':{name:'from-runner'}}}
+            assert request('/api/jobs','POST',settings('PATH'))[0]==400
+            code,report=request('/api/jobs','POST',settings('Report:Day'));assert code==201,report
+            wait_job(report['id'],'Succeeded');logs=request('/api/jobs/'+report['id']+'/logs')[1]
+            assert any('day=from-runner' in row['message'] and 'Program: ' in row['message'] for row in logs),logs
+            print('PASS: unmodified .NET application gets job settings and its ILogger messages reach the job log')
             code,failed_process=request('/api/jobs','POST',{'type':'runner.process','payload':{'application':'fail'},'maxAttempts':1});assert code==201
             wait_job(failed_process['id'],'DeadLetter')
             deadline=time.time()+30
