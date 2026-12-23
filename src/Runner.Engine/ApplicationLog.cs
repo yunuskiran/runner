@@ -61,7 +61,9 @@ public sealed class ApplicationLog : IAsyncDisposable
         lock (gate)
         {
             if (dropped > 0) { text.Append('[').Append(dropped).Append(" lines are missing here: the log of one run is limited]"); dropped = 0; }
-            while (pending.First is { } first && (text.Length == 0 || text.Length + first.Value.Text.Length < MaxEntry))
+            // An entry has one level. Lines of different levels get their own entries as long as entries are not scarce.
+            var split = entries < 100 && pending.Count < 50; var start = pending.First?.Value.Level;
+            while (pending.First is { } first && (!split || first.Value.Level == start) && (text.Length == 0 || text.Length + first.Value.Text.Length < MaxEntry))
             {
                 if (text.Length > 0) text.Append('\n');
                 text.Append(first.Value.Text);
@@ -83,13 +85,30 @@ public sealed class ApplicationLog : IAsyncDisposable
         await stop.CancelAsync();
         try { await pump; } catch (OperationCanceledException) { }
         if (write is null || lost) { stop.Dispose(); return; }
-        // One line for the notice about missing lines, so the newest lines always fit.
+        KeepNewest(LiveEntries + FinalEntries - entries);
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        for (var i = 0; i <= FinalEntries + 1 && !lost; i++)
+        while (entries < LiveEntries + FinalEntries + 2 && !lost)
         {
             lock (gate) if (pending.Count == 0) break;
             await WriteAsync(limit.Token);
         }
         stop.Dispose();
+    }
+
+    /// <summary>Drops the oldest lines that do not fit into the remaining entries. Long lines can leave entries partly empty.</summary>
+    private void KeepNewest(int available)
+    {
+        lock (gate)
+        {
+            var used = 1; var length = 0; var line = pending.Last;
+            for (; line is not null; line = line.Previous)
+            {
+                if (length > 0 && length + line.Value.Text.Length + 1 >= MaxEntry) { used++; length = 0; }
+                if (used > available) break;
+                length += line.Value.Text.Length + 1;
+            }
+            if (line is null) return;
+            for (var last = false; !last; dropped++) { last = pending.First == line; pendingChars -= pending.First!.Value.Text.Length + 1; pending.RemoveFirst(); }
+        }
     }
 }

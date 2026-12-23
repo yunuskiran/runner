@@ -26,6 +26,21 @@ switch (args.FirstOrDefault())
         log.LogInformation("started day={Day}", host.Services.GetRequiredService<IConfiguration>()["Report:Day"]);
         await Task.Delay(TimeSpan.FromSeconds(8)); log.LogWarning("finished"); return 0;
     }
+    case "bare": // A host whose author never thought about logging
+    {
+        using var host = new HostBuilder().Build();
+        host.Services.GetRequiredService<ILogger<Program>>().LogInformation("written without any logging setup"); return 0;
+    }
+    case "plain": // Neither a host nor a logger
+        Console.WriteLine("started"); Console.Error.WriteLine("file is missing"); return 0;
+    case "factory": // Replaces the logger factory, as Serilog's UseSerilog does; providers are then ignored
+    {
+        using var host = Host.CreateDefaultBuilder().ConfigureServices(s => s.AddSingleton<ILoggerFactory>(_ => new OwnLoggerFactory(args[1]))).Build();
+        var log = host.Services.GetRequiredService<ILogger<Program>>();
+        log.LogWarning("through the own factory"); log.LogDebug("below the own level");
+        try { throw new InvalidOperationException("boom"); } catch (Exception e) { log.LogError(e, "failed"); }
+        Console.WriteLine("plain line"); return 0;
+    }
     case "strict": // Classic host builder whose configuration has no environment variables
     {
         using var host = new HostBuilder().ConfigureAppConfiguration(c => { c.Sources.Clear(); c.AddJsonFile("appsettings.json"); })
