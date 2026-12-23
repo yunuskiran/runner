@@ -34,7 +34,7 @@ public static class ApplicationEndpoints
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return Results.BadRequest(new { error = "Runner's user cannot read this folder" }); }
         });
         group.MapGet("/inspect", (string path, ApplicationCatalog catalog) =>
-            Path.IsPathFullyQualified(path) && catalog.Permitted(path) && File.Exists(path) ? Results.Ok(Inspect(path)) : Results.BadRequest(new { error = "The program was not found on this server" }));
+            Path.IsPathFullyQualified(path) && catalog.Permitted(path) && File.Exists(path) ? Results.Ok(Inspect(path)) : Results.BadRequest(new { error = "The program was not found on this server, or Runner's account may not read it" }));
         // Reads exported Windows tasks and proposes applications and timetables; the dashboard saves the chosen ones one by one.
         group.MapPost("/import", async (HttpRequest request, ApplicationCatalog catalog, IOptions<OperationOptions> options, IOptions<RunnerOptions> runner, CancellationToken ct) =>
         {

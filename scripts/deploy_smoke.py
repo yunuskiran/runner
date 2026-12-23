@@ -94,7 +94,8 @@ def control(tmp,first,root,setup,unpacked,installed):
     if WINDOWS:assert subprocess.run(['schtasks','/query','/tn','Runner '+root.name],capture_output=True).returncode!=0
 if len(sys.argv)==3:part(sys.argv[1],pathlib.Path(sys.argv[2]))
 else:
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+    # Runner's account cannot read the profile of the user who runs this, so the folder is beside it.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True,dir=os.environ['SystemDrive']+'\\' if WINDOWS else None) as tmp:
         tmp=pathlib.Path(tmp).resolve();ps(ROOT/'deploy/package.ps1','-Version','1.0.0','-Output',str(tmp),'-NoRestore')
         parts=[subprocess.Popen([sys.executable,__file__,name,str(tmp/'runner-1.0.0.zip')]) for name in ['update','settings','control']]
         assert [p.wait() for p in parts]==[0,0,0],'a part failed, see above'

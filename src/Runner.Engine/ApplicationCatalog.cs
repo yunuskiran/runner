@@ -63,7 +63,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     {
         if (!ApplicationName().IsMatch(name)) return "Use letters, digits, '.', '-' and '_' in the name (at most 64)";
         if (x.FileName is null || x.WorkingDirectory is null || x.SettingsFile is null || x.Arguments is null || x.AllowedSettings is null || x.Environment is null) return "The definition is incomplete";
-        if (!Path.IsPathFullyQualified(x.FileName) || x.FileName.Contains('\0') || !File.Exists(x.FileName)) return "The program was not found on this server";
+        if (!Path.IsPathFullyQualified(x.FileName) || x.FileName.Contains('\0') || !File.Exists(x.FileName)) return "The program was not found on this server, or Runner's account may not read it";
         if (!Permitted(x.FileName)) return "Programs in this folder are not allowed (Operations:ApplicationFolders)";
         // Batch files are run by cmd.exe, which interprets their arguments.
         if (OperatingSystem.IsWindows() && !x.FileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "Choose an .exe file";
