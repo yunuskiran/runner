@@ -354,6 +354,44 @@ public sealed partial class StoreTests
         var other = new FlowBench(); await other.Suspended(lenient, signals: signals); other.Advance(61); Assert.True((await other.Run(lenient, signals: signals))["output"]!.GetValue<bool>());
     }
 
+    [Fact] public async Task A_wait_that_was_given_up_is_no_longer_offered_and_refuses_its_signal()
+    {
+        const string flow = """
+            {"actions":[{"name":"guard","type":"scope","actions":[{"name":"first","type":"wait","signal":"first","timeoutSeconds":60}],
+              "catch":[{"name":"second","type":"wait","signal":"second","timeoutSeconds":3600}]}]}
+            """;
+        var (bench, signals, started) = await StartApproval(flow); var at = DateTime.UtcNow.AddSeconds(1);
+        var job = (await ClaimFlow(at))!;
+        async Task Save() { foreach (var (key, value) in bench.Saved) await store.SaveCheckpointAsync(job, key, value, default); }
+        await bench.Suspended(flow, signals: signals, job: started.Id); await Save();
+        Assert.Equal("guard.body.first", Assert.Single((await signals.WaitsAsync(job.Id, default))!).Step);
+        bench.Advance(61); await bench.Suspended(flow, signals: signals, job: started.Id); await Save();
+        Assert.Equal("guard.catch.second", Assert.Single((await signals.WaitsAsync(job.Id, default))!).Step);
+        Assert.Equal(FlowSignalResult.Closed, await signals.SendAsync(job.Id, "first", "{}", "ops", default));
+        Assert.Equal(FlowSignalResult.Accepted, await signals.SendAsync(job.Id, "second", "{}", "ops", default));
+        await bench.Run(flow, signals: signals, job: started.Id);
+    }
+
+    [Fact] public async Task A_wait_that_continued_after_its_time_limit_refuses_a_late_signal()
+    {
+        const string flow = """{"actions":[{"name":"ok","type":"wait","signal":"approve","timeoutSeconds":60,"onTimeout":"continue"},{"name":"pause","type":"delay","seconds":600}]}""";
+        var (bench, signals, started) = await StartApproval(flow); var job = (await ClaimFlow(DateTime.UtcNow.AddSeconds(1)))!;
+        await bench.Suspended(flow, signals: signals, job: started.Id); bench.Advance(61); await bench.Suspended(flow, signals: signals, job: started.Id);
+        foreach (var (key, value) in bench.Saved) await store.SaveCheckpointAsync(job, key, value, default);
+        Assert.Equal(FlowSignalResult.Closed, await signals.SendAsync(job.Id, "approve", "{}", "ops", default));
+    }
+
+    [Fact] public async Task A_failed_run_still_accepts_the_signal_so_that_a_retry_can_finish()
+    {
+        const string flow = """{"actions":[{"name":"guard","type":"scope","actions":[{"name":"ok","type":"wait","signal":"approve","timeoutSeconds":60}],"finally":[{"name":"f","type":"compose","value":1}]}]}""";
+        var (bench, signals, started) = await StartApproval(flow); var job = (await ClaimFlow(DateTime.UtcNow.AddSeconds(1)))!;
+        await bench.Suspended(flow, signals: signals, job: started.Id); bench.Advance(61);
+        Assert.Equal("flow_wait_timeout", await bench.Fails(flow, signals: signals, job: started.Id));
+        foreach (var (key, value) in bench.Saved) await store.SaveCheckpointAsync(job, key, value, default);
+        Assert.Equal(FlowSignalResult.Accepted, await signals.SendAsync(job.Id, "approve", "{}", "ops", default));
+        await bench.Run(flow, signals: signals, job: started.Id);
+    }
+
     [Fact] public async Task Concurrent_signals_of_one_name_have_one_winner()
     {
         var (_, signals, job) = await StartApproval();

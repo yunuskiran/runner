@@ -131,7 +131,7 @@ public static class FlowsRegistration
         {
             http.Items["RunnerAudit"] = new { flow = name.Length <= 120 ? name : null, version };
             var key = http.Request.Headers["Idempotency-Key"].ToString();
-            if (key.Length > 160 || new[] { "schedule:", FlowLauncher.ChildPrefix, FlowLauncher.HookPrefix }.Any(x => key.StartsWith(x, StringComparison.Ordinal))) return Results.BadRequest(new { error = "Invalid idempotency key" });
+            if (key.Length > 160 || Admission.ReservedKey(key)) return Results.BadRequest(new { error = "Invalid idempotency key" });
             if (await FlowWebhooks.ReadBodyAsync(http, 65536, ct) is not { } body || !FlowWebhooks.TryParseInput(body, out var input)) return Results.BadRequest(new { error = "The body is the flow input: a JSON object of at most 64 KiB" });
             var launch = await launcher.EnqueueAsync(name, version, input, key.Length == 0 ? null : key, null, 5, ct);
             return launch.Job is { } job ? Results.Created($"/api/jobs/{job.Id}", new { id = job.Id })
@@ -150,6 +150,7 @@ public static class FlowsRegistration
                 FlowSignalResult.UnknownRun => Results.NotFound(),
                 FlowSignalResult.UnknownSignal => Results.BadRequest(new { error = "This flow does not wait for that signal" }),
                 FlowSignalResult.TooLarge => Results.BadRequest(new { error = "The signal payload must be a JSON object of at most 16 KiB" }),
+                FlowSignalResult.Closed => Results.Conflict(new { error = "The run no longer waits for this signal" }),
                 FlowSignalResult.Finished => Results.Conflict(new { error = "The run has finished" }),
                 _ => Results.Conflict(new { error = "This signal was already sent" })
             };

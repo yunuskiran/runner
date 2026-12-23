@@ -122,7 +122,7 @@ POST /api/flow-runs/{jobId}/signals/approve
 
 ![Approving a waiting flow run](images/flow-approval.png)
 
-The payload is an optional JSON object of at most 16 KiB. Signal names are unique in a flow, a name can be sent once per run (`409` afterwards), and the first signal to arrive wins. A signal sent before the run reaches its `wait` is kept. `GET /api/flow-runs/{jobId}/waits` lists what a run is waiting for. The time limit is fixed when the step is first reached; after it the step fails with `flow_wait_timeout` or, with `"onTimeout": "continue"`, returns `timedOut: true`. `wait` cannot be used inside `foreach`; start a child flow per item.
+The payload is an optional JSON object of at most 16 KiB. Signal names are unique in a flow, a name can be sent once per run (`409` afterwards, and also when the run no longer waits for it, for example after a time limit that a `catch` handled), and the first signal to arrive wins. A signal sent before the run reaches its `wait` is kept. `GET /api/flow-runs/{jobId}/waits` lists what a run is waiting for. The time limit is fixed when the step is first reached; after it the step fails with `flow_wait_timeout` or, with `"onTimeout": "continue"`, returns `timedOut: true`. `wait` cannot be used inside `foreach`; start a child flow per item.
 
 A signal does not check who may approve: every Operator can send every signal. `by` holds the sender's identity, so a flow can test it.
 

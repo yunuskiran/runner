@@ -223,7 +223,7 @@ api.MapGet("/jobs/{id:guid}/why", async (Guid id, JobExplainer explainer, Cancel
 api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
     if (!JobInput.Valid(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
-        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || JobInput.ReservedKey(input.IdempotencyKey))
+        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || Admission.ReservedKey(input.IdempotencyKey))
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
     await using var db = await factory.CreateDbContextAsync(ct);
     if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });

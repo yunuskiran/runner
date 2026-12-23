@@ -190,6 +190,8 @@ public static partial class FlowParser
                 Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
                 Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
                 Require(Text("op") == "increment" || a.Settings.ContainsKey("value"), "'value' is required");
+                Require(Text("op") != "increment" || Text("value") is not { } by || by.Contains("{{", StringComparison.Ordinal) ||
+                    decimal.TryParse(by, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _), "increment needs a number or a template");
                 break;
             case "wait":
                 Require(a.Settings["signals"] is null or JsonArray && SignalNames(a) is { Length: >= 1 and <= MaxSignals } waited && waited.All(ActionName().IsMatch), $"'signal' (or 'signals', 1–{MaxSignals}) must be identifiers");

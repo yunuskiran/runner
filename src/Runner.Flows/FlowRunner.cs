@@ -45,6 +45,7 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             return result;
         }
         catch (FlowSuspended e) { throw new JobSuspendedException(e.ResumeAt, e.Path); }
+        catch (FlowReplayFailed e) { ExceptionDispatchInfo.Throw(e.InnerException!); throw; } // the next attempt replays the same way
         catch (FlowStepFailed e)
         {
             // The next attempt starts retry counters and scopes afresh; completed steps stay completed.
@@ -65,6 +66,9 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
 
     /// <summary>A frozen replay reached a step that never completed.</summary>
     private sealed class FlowReplayEnd : Exception;
+
+    /// <summary>A frozen replay could not stage a message again. No scope may catch it: going on would lose the message.</summary>
+    private sealed class FlowReplayFailed(RunnerOperationException cause) : Exception(cause.Code, cause);
 
     private sealed class Run(Func<string, string, CancellationToken, Task>? save, IReadOnlyDictionary<string, string> saved, JobContext context, ClusterClock? clock, int depth, bool marksSends)
     {
@@ -422,7 +426,9 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 // Sends are staged again by every replay. Inside a frozen replay only a send that really ran may be staged.
                 var sends = Text("operation") == "send" && run.MarksSends;
                 if (sends && frozen && run.Load(path + "#sent") is null) throw new FlowReplayEnd();
-                var result = await QueueAsync(s, scope, path, run, ct);
+                JsonNode? result;
+                try { result = await QueueAsync(s, scope, path, run, ct); }
+                catch (RunnerOperationException e) when (frozen) { throw new FlowReplayFailed(e); }
                 if (sends && !frozen) await run.SaveAsync(path + "#sent", new JsonObject(), ct);
                 return result;
             }

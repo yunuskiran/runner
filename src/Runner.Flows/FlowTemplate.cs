@@ -32,7 +32,9 @@ public sealed class FlowScope(JsonNode? input, Guid runId, FlowScope? parentScop
         JsonNode? next;
         switch (op)
         {
-            case "increment": next = JsonValue.Create(FlowTemplate.Number(current) + FlowTemplate.Number(value ?? JsonValue.Create(1))); break;
+            case "increment": 
+                try { next = JsonValue.Create(FlowTemplate.Number(current) + FlowTemplate.Number(value ?? JsonValue.Create(1))); break; }
+                catch (OverflowException) { throw new FlowValidationException("The number is too large"); }
             case "append" when current is JsonArray list: var copy = (JsonArray)list.DeepClone(); copy.Add(value); next = copy; break;
             case "append" when current is JsonValue text && text.GetValueKind() == JsonValueKind.String: next = JsonValue.Create(text.GetValue<string>() + FlowTemplate.Format(value)); break;
             case "append": throw new FlowValidationException("append needs an array or text variable");
@@ -189,7 +191,8 @@ public static partial class FlowTemplate
 
     internal static decimal Number(JsonNode? node) => node switch
     {
-        JsonValue v when v.GetValueKind() == JsonValueKind.Number => decimal.Parse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture),
+        JsonValue v when v.GetValueKind() == JsonValueKind.Number => decimal.TryParse(v.ToJsonString(), NumberStyles.Float, CultureInfo.InvariantCulture, out var n) ? n
+            : throw new FlowValidationException("The number is too large"),
         JsonValue v when v.GetValueKind() == JsonValueKind.String && decimal.TryParse(v.GetValue<string>(), NumberStyles.Float, CultureInfo.InvariantCulture, out var d) => d,
         _ => throw new FlowValidationException("Comparison needs numeric values")
     };

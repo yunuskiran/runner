@@ -7,8 +7,6 @@ namespace Runner.Host;
 
 public static class JobInput
 {
-    /// <summary>Keys that Runner itself assigns; a submission must not imitate a schedule, child flow or webhook run.</summary>
-    public static bool ReservedKey(string? key) => key is not null && new[] { "schedule:", "runner-flow:", "runner-hook:" }.Any(x => key.StartsWith(x, StringComparison.Ordinal));
     public static bool Valid(string? type, JsonElement payload, HandlerCatalog catalog) => type is not null && catalog.Types.ContainsKey(type) &&
         payload.ValueKind == JsonValueKind.Object && Encoding.UTF8.GetByteCount(payload.GetRawText()) <= 65536;
 }
