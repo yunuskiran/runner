@@ -33,10 +33,10 @@ public sealed class HostOperationRegistry(IEnumerable<IHostOperation> operations
 /// <summary>Builds the execution context of one claimed attempt with its lease-fenced host services.</summary>
 public static class JobContexts
 {
-    public static JobContext Create(Job job, JobStore store, HostOperationRegistry? host, Action<string> reportResult) =>
+    public static JobContext Create(Job job, JobStore store, HostOperationRegistry? host, Action<string> reportResult, RunMeasures? measures = null) =>
         new(job.Id, job.Payload, job.Attempts)
         {
-            WriteLogAsync = (level, message, ct) => store.WriteLogAsync(job, level, message, ct),
+            WriteLogAsync = (level, message, ct) => { measures?.Log(job, level, message); return store.WriteLogAsync(job, level, message, ct); },
             LoadCheckpointsAsync = ct => store.LoadCheckpointsAsync(job.Id, ct),
             SaveCheckpointAsync = (key, value, ct) => store.SaveCheckpointAsync(job, key, value, ct),
             ReportResult = reportResult,

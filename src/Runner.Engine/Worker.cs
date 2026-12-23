@@ -9,7 +9,7 @@ namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
     IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
-    ScheduleService schedules, HostOperationRegistry? host = null) : BackgroundService
+    ScheduleService schedules, HostOperationRegistry? host = null, RunMeasures? measures = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -117,9 +117,10 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
     private async Task RunTracked(Job job, CancellationToken ct)
     {
         Interlocked.Increment(ref active);
+        measures?.Begin(job);
         try { await Run(job, ct); }
         catch (Exception e) { log.LogError(e, "Job finalization failed; lease recovery will retry"); }
-        finally { Interlocked.Decrement(ref active); signals.Pulse(); }
+        finally { measures?.End(job); Interlocked.Decrement(ref active); signals.Pulse(); }
     }
 
     private async Task Run(Job job, CancellationToken stopping)
@@ -146,7 +147,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                 if (System.Text.Encoding.UTF8.GetByteCount(json) > 65536) throw new InvalidOperationException("Job result exceeds 64 KiB");
                 using var parsed = System.Text.Json.JsonDocument.Parse(json);
                 resultJson = json;
-            }), execution.Token);
+            }, measures), execution.Token);
             execution.Token.ThrowIfCancellationRequested();
         }
         catch (JobSuspendedException e) { suspension = e; }

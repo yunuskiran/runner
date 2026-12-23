@@ -28,7 +28,7 @@ public static class ScheduleEndpoints
             var (plugin, payload, error) = await ResolveAsync(input.Type, input.Payload, catalog, packages, db, http, ct);
             if (error is not null) return Results.BadRequest(new { error });
             var schedule = new Schedule { PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Type = input.Type, Payload = payload, IntervalSeconds = input.IntervalSeconds,
-                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts };
+                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts, WatchUnusual = input.WatchUnusual };
             try { ScheduleService.Validate(schedule); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow); }
             catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
             db.Schedules.Add(schedule); await db.SaveChangesAsync(ct); return Results.Created($"/api/schedules/{schedule.Id}", schedule);
@@ -44,7 +44,7 @@ public static class ScheduleEndpoints
             http.Items["RunnerAudit"] = new { schedule = id, action = "edit", input.Revision };
             try
             {
-                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds, input.MaxAttempts);
+                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds, input.MaxAttempts, input.WatchUnusual);
                 return Result(await service.UpdateAsync(id, edit, input.Revision, clock.UtcNow, ct));
             }
             catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
@@ -62,6 +62,11 @@ public static class ScheduleEndpoints
                 (ScheduleChange.NotFound, _) => Results.NotFound(),
                 _ => Results.Conflict(new { error = "Outstanding job capacity reached" })
             }).RequireRateLimiting("submission");
+        schedules.MapPost("/{id:guid}/runs/{jobId:guid}/normal", async (Guid id, Guid jobId, ScheduleService service, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { schedule = id, job = jobId, action = "accept-unusual-run" };
+            return await service.AcceptRunAsync(id, jobId, ct) ? Results.NoContent() : Results.NotFound();
+        });
         schedules.MapDelete("/{id:guid}", async (Guid id, ScheduleService service, CancellationToken ct) =>
             await service.DeleteAsync(id, ct) ? Results.NoContent() : Results.NotFound());
     }
@@ -86,7 +91,7 @@ public static class ScheduleEndpoints
     }
 }
 public sealed record SubmitSchedule(string Type, JsonElement Payload, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5);
+    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5, bool WatchUnusual = false);
 public sealed record UpdateSchedule(JsonElement Payload, int Revision, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null);
+    string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null, bool? WatchUnusual = null);
 public sealed record ToggleSchedule(bool Enabled);

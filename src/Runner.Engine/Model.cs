@@ -51,6 +51,8 @@ public sealed class Schedule
     public int? DeadlineSeconds { get; set; }
     /// <summary>Attempts of each job this schedule creates. Use 1 for work that must not be repeated after a failure.</summary>
     public int MaxAttempts { get; set; } = 5;
+    /// <summary>Learn what successful runs usually do and raise an <c>unusual_run</c> alert for one that differs.</summary>
+    public bool WatchUnusual { get; set; }
     public int Revision { get; set; }
 }
 
@@ -77,6 +79,7 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<Job> Jobs => Set<Job>();
     public DbSet<Schedule> Schedules => Set<Schedule>();
     public DbSet<ScheduleRun> ScheduleRuns => Set<ScheduleRun>();
+    public DbSet<RunMeasurement> RunMeasurements => Set<RunMeasurement>();
     public DbSet<PackageChange> PackageChanges => Set<PackageChange>();
     public DbSet<PluginPackage> PluginPackages => Set<PluginPackage>();
     public DbSet<PluginChannel> PluginChannels => Set<PluginChannel>();
@@ -135,6 +138,9 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<ScheduleRun>().HasIndex(x => new { x.ScheduleId, x.DueUtc, x.Manual }).IsUnique();
         b.Entity<ScheduleRun>().HasIndex(x => x.CheckUtc);
         b.Entity<ScheduleRun>().HasIndex(x => x.DueUtc);
+        b.Entity<RunMeasurement>().HasKey(x => x.JobId);
+        b.Entity<RunMeasurement>().Property(x => x.JobId).ValueGeneratedNever();
+        b.Entity<RunMeasurement>().HasIndex(x => new { x.ScheduleId, x.FinishedUtc });
         b.Entity<ApplicationRecord>().HasKey(x => x.Name);
         b.Entity<ApplicationRecord>().Property(x => x.Name).HasMaxLength(64);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });

@@ -95,6 +95,20 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   const saved=(await (await page.request.get(base+'/api/schedules')).json()).find(x=>x.name==='Weekly application');
   if(saved.maxAttempts!==2||JSON.parse(saved.payload).settings['Report:Day']!=='2027-01-01'||JSON.parse(saved.payload).settings['Mail:To']!=='team=a')throw Error('Schedule edit lost data '+JSON.stringify(saved));
   await page.locator('#close-schedule').click();
+  // Unusual runs: ten runs print three lines, the next one succeeds without printing anything.
+  const call=async(method,url,data)=>{const r=await page.request[method](base+url,{headers:{'X-Runner-Request':'1'},data});if(!r.ok())throw Error(url+' '+r.status()+' '+await r.text());return r;};
+  const watched=await (await call('post','/api/schedules',{type:'runner.process',name:'Watched application',cron:'0 3 1 1 *',maxAttempts:1,watchUnusual:true,payload:{application:'echo',arguments:['%s\\n','one','two','three']}})).json();
+  for(let i=0;i<10;i++)await call('post',`/api/schedules/${watched.id}/run`);
+  const measuredRuns=n=>until(async([id,n])=>(await (await fetch('/api/schedules/'+id)).json()).runs.filter(r=>r.measures).length===n,[watched.id,n]);
+  await measuredRuns(10);await until(async()=>{await refresh();return true;});
+  await page.locator('.schedule-item',{hasText:'Watched application'}).getByRole('button',{name:'Open'}).click();await page.waitForSelector('#schedule-detail[open]');
+  if(!await page.locator('#edit-unusual').isChecked()||!(await page.locator('#edit-learning').textContent()).includes('last 10 usual runs'))throw Error('Learning state not shown');
+  await page.locator('#edit-fields [data-arguments]').fill('\\c');await page.locator('#schedule-edit button').first().click();await page.waitForFunction(()=>document.getElementById('schedule-edit-status').textContent==='Saved.');
+  await call('post',`/api/schedules/${watched.id}/run`);await measuredRuns(11);await page.evaluate(id=>openSchedule(id),watched.id);
+  await page.getByText('usually 3').waitFor();await page.locator('#schedule-runs').scrollIntoViewIfNeeded();await page.screenshot({path:path.join(output,'unusual-run.png')});
+  if(!(await page.evaluate(async()=>(await (await fetch('/api/alerts')).json()).some(a=>a.errorCode==='unusual_run'&&!a.acknowledged))))throw Error('No alert for the unusual run');
+  await page.getByRole('button',{name:'This was normal'}).click();await page.getByText('Accepted as normal').waitFor();await page.locator('#close-schedule').click();
+  if(!(await page.evaluate(async()=>(await (await fetch('/api/alerts')).json()).every(a=>a.errorCode!=='unusual_run'||a.acknowledged))))throw Error('Accepted run still alerts');
   // Schedule operations: run now, history, edit, pause and resume.
   const item=page.locator('.schedule-item',{hasText:'Morning report'});
   await item.getByRole('button',{name:'Run now'}).click();

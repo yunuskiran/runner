@@ -18,6 +18,7 @@ $('process-operation').innerHTML=`<div class="section-title"><h3>Run an applicat
 <label data-repeat="cron">Cron · five fields<input id="process-cron" maxlength="120" placeholder="0 9 * * 1-5"></label></div>
 <p id="process-monthnote" hidden>Months without this day are skipped.</p>
 <div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label></div>
+<label class="check"><input id="process-unusual" type="checkbox" checked> Warn about unusual runs, for example one that ends much too early</label>
 <button id="process-schedule" class="secondary" type="button">Add schedule with these parameters</button></details>
 <p>Parameters are stored with the job and visible to everyone who can open it: do not enter passwords. The output appears in the job log while the application runs.</p>`;
 $('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog"><div class="section-title"><h2>Applications</h2><button id="application-close" class="secondary" type="button">Close</button></div><p id="application-status" role="status"></p>
@@ -86,7 +87,7 @@ $('process-timezone').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'U
 $('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),payload:processPayload()}),'Application run queued.');};
 $('process-schedule').onclick=()=>act(()=>{
   if(!$('process-timeout').reportValidity()||!$('process-attempts').reportValidity())throw Error('Check the time limit and attempts.');
-  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:timetable(),timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline')});
+  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:timetable(),timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline'),watchUnusual:$('process-unusual').checked});
 },'Application schedule created.');
 
 // The schedule editor shows the same fields; its JSON box stays the value that is saved.

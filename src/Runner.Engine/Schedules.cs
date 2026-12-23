@@ -3,12 +3,14 @@ using Microsoft.Extensions.Options;
 namespace Runner.Engine;
 
 public sealed record ScheduleRunView(Guid Id, DateTime DueUtc, bool Manual, bool Missed, DateTime? DeadlineUtc, Guid? JobId, string Outcome,
-    DateTime? FinishedUtc, double? DurationMilliseconds, string? ErrorCode);
-public sealed record ScheduleDetails(Schedule Schedule, IReadOnlyList<DateTime> Upcoming, IReadOnlyList<ScheduleRunView> Runs);
+    DateTime? FinishedUtc, double? DurationMilliseconds, string? ErrorCode,
+    IReadOnlyDictionary<string, double>? Measures = null, IReadOnlyList<string>? Unusual = null, bool Accepted = false);
+/// <param name="LearnedRuns">Usual runs known so far when <see cref="Schedule.WatchUnusual"/> is on; alerts start at <see cref="UsualRuns.Needed"/>.</param>
+public sealed record ScheduleDetails(Schedule Schedule, IReadOnlyList<DateTime> Upcoming, IReadOnlyList<ScheduleRunView> Runs, int LearnedRuns = 0, int NeededRuns = UsualRuns.Needed);
 
 /// <summary>Editable part of a schedule. The job type never changes; create another schedule for another handler.</summary>
 public sealed record ScheduleEdit(string? Name, string Payload, string? PackageId, string? PackageVersion, int IntervalSeconds, string? Cron,
-    string TimeZoneId, string MisfirePolicy, int? DeadlineSeconds, int? MaxAttempts = null);
+    string TimeZoneId, string MisfirePolicy, int? DeadlineSeconds, int? MaxAttempts = null, bool? WatchUnusual = null);
 public enum ScheduleChange { Done, NotFound, Conflict }
 
 /// <summary>Operator actions on schedules and the deadline check. Everything is a conditional database write, so any node may act.</summary>
@@ -37,13 +39,17 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         var jobs = await db.Jobs.AsNoTracking().Where(x => jobIds.Contains(x.Id)).Select(x => new { x.Id, x.State, x.FinishedUtc, x.ErrorCode }).ToDictionaryAsync(x => x.Id, ct);
         var attempts = await db.Attempts.AsNoTracking().Where(x => jobIds.Contains(x.JobId)).Select(x => new { x.JobId, x.Attempt, x.StartedUtc, x.DurationMilliseconds }).ToListAsync(ct);
         var durations = attempts.GroupBy(x => x.JobId).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.StartedUtc).First().DurationMilliseconds);
+        var measured = await db.RunMeasurements.AsNoTracking().Where(x => jobIds.Contains(x.JobId)).ToDictionaryAsync(x => x.JobId, ct);
+        var learned = await db.RunMeasurements.CountAsync(x => x.ScheduleId == id && (x.UnusualJson == null || x.Accepted), ct);
         return new(schedule, Upcoming(schedule), runs.Select(r =>
         {
             var job = r.JobId is { } j ? jobs.GetValueOrDefault(j) : null;
+            var known = r.JobId is { } m ? measured.GetValueOrDefault(m) : null;
             return new ScheduleRunView(r.Id, r.DueUtc, r.Manual, r.Missed, r.CheckUtc, r.JobId,
                 r.JobId is null ? "NotStarted" : job?.State.ToString() ?? "Expired", job?.FinishedUtc,
-                r.JobId is { } key ? durations.GetValueOrDefault(key) : null, job?.ErrorCode);
-        }).ToList());
+                r.JobId is { } key ? durations.GetValueOrDefault(key) : null, job?.ErrorCode,
+                UsualRuns.Parse<Dictionary<string, double>>(known?.MeasuresJson), UsualRuns.Parse<string[]>(known?.UnusualJson), known?.Accepted ?? false);
+        }).ToList(), learned);
     }
 
     private static List<DateTime> Upcoming(Schedule schedule)
@@ -68,7 +74,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         if (current.Revision != revision) return ScheduleChange.Conflict;
         var updated = new Schedule { Id = id, Type = current.Type, Enabled = current.Enabled, Name = edit.Name, Payload = edit.Payload, PackageId = edit.PackageId,
             PackageVersion = edit.PackageVersion, IntervalSeconds = edit.IntervalSeconds, Cron = edit.Cron, TimeZoneId = edit.TimeZoneId,
-            MisfirePolicy = edit.MisfirePolicy, DeadlineSeconds = edit.DeadlineSeconds, MaxAttempts = edit.MaxAttempts ?? current.MaxAttempts };
+            MisfirePolicy = edit.MisfirePolicy, DeadlineSeconds = edit.DeadlineSeconds, MaxAttempts = edit.MaxAttempts ?? current.MaxAttempts, WatchUnusual = edit.WatchUnusual ?? current.WatchUnusual };
         Validate(updated);
         // Only a timing change moves the calendar; renaming a schedule must not postpone its next run.
         var retimed = current.Cron != updated.Cron || current.TimeZoneId != updated.TimeZoneId || (updated.Cron is null && current.IntervalSeconds != updated.IntervalSeconds);
@@ -81,10 +87,24 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
                 .SetProperty(x => x.PackageId, updated.PackageId).SetProperty(x => x.PackageVersion, updated.PackageVersion)
                 .SetProperty(x => x.IntervalSeconds, updated.IntervalSeconds).SetProperty(x => x.Cron, updated.Cron)
                 .SetProperty(x => x.TimeZoneId, updated.TimeZoneId).SetProperty(x => x.MisfirePolicy, updated.MisfirePolicy)
-                .SetProperty(x => x.DeadlineSeconds, updated.DeadlineSeconds).SetProperty(x => x.MaxAttempts, updated.MaxAttempts).SetProperty(x => x.Revision, x => x.Revision + 1);
+                .SetProperty(x => x.DeadlineSeconds, updated.DeadlineSeconds).SetProperty(x => x.MaxAttempts, updated.MaxAttempts)
+                .SetProperty(x => x.WatchUnusual, updated.WatchUnusual).SetProperty(x => x.Revision, x => x.Revision + 1);
             if (retimed) s.SetProperty(x => x.NextUtc, next);
         }, ct);
+        // Switching off forgets what was learned, so switching on again starts afresh: useful after the work itself has changed.
+        if (changed == 1 && !updated.WatchUnusual) await db.RunMeasurements.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         return changed == 1 ? ScheduleChange.Done : ScheduleChange.Conflict;
+    }
+
+    /// <summary>"This was normal": later runs may look like this one, and its alert is settled.</summary>
+    public async Task<bool> AcceptRunAsync(Guid id, Guid jobId, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        if (await db.RunMeasurements.Where(x => x.JobId == jobId && x.ScheduleId == id && x.UnusualJson != null).ExecuteUpdateAsync(s => s.SetProperty(x => x.Accepted, true), ct) == 0) return false;
+        await db.Alerts.Where(x => x.JobId == jobId && x.ErrorCode == UsualRuns.Code).ExecuteUpdateAsync(s => s.SetProperty(x => x.Acknowledged, true), ct);
+        await tx.CommitAsync(ct);
+        return true;
     }
 
     /// <summary>Pause or resume. Resuming starts at the next future occurrence; repeating the current state changes nothing.</summary>
@@ -131,6 +151,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         // The schedule row goes first: it serializes with a dispatch that is about to add a run.
         if (await db.Schedules.Where(x => x.Id == id).ExecuteDeleteAsync(ct) == 0) return false;
         await db.ScheduleRuns.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
+        await db.RunMeasurements.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await tx.CommitAsync(ct);
         return true;
     }
