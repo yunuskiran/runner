@@ -407,10 +407,41 @@ There are three ways a setting reaches the application, from least to most intru
 
 ![Live application log](docs/images/application-log.png)
 
+##### Logging in the application
+
+An application needs no reference to Runner. What Runner records depends on how the application writes:
+
+| The application uses | Recorded in Runner | Its own log file |
+|---|---|---|
+| `ILogger` with the .NET Generic Host, also without any logging setup | Yes, with levels | Unchanged |
+| A library that replaces the logger factory (`UseSerilog`), called through `ILogger` | Yes, with levels | Unchanged |
+| `Console.WriteLine` / `Console.Error.WriteLine` | Yes, as information / warning | – |
+| A library called directly (`Log.Information`) or its own file code | Only what also goes to the console | Unchanged |
+
+For a new application, this is all that is needed:
+
+```csharp
+using var host = Host.CreateDefaultBuilder(args)
+    .ConfigureServices(s => s.AddTransient<ReportService>())
+    .Build();
+try
+{
+    host.Services.GetRequiredService<ReportService>().Run(); // takes ILogger<ReportService> and IConfiguration
+    return 0;
+}
+catch (Exception e)
+{
+    host.Services.GetRequiredService<ILogger<ReportService>>().LogError(e, "The report failed");
+    return 1; // tells Runner that the run failed
+}
+```
+
+Runner keeps log entries in its database for `Runner__RetentionDays` (14). When the application runs without Runner, only its own log targets are written.
+
 Limits and points to check:
 
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
-- The console logger is replaced by Runner's while attached, so messages are not recorded twice. Loggers that replace `ILoggerFactory`, such as Serilog, are recorded through their console sink; output that goes only to a file is not visible to Runner.
+- While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
 - Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful.
 - Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
 - Span names and tags are allow-listed: SQL text, URLs and parameter values are not recorded. While tracing is on, the application's outgoing HTTP requests carry a `traceparent` header.

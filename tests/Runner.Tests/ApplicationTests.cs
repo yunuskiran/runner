@@ -40,6 +40,26 @@ public sealed class ApplicationTests
         Assert.Contains("plain line", Log);
         Assert.Equal(1, Log.Split("early=").Length - 1); // the console copy is not recorded a second time
     }
+    [Fact] public async Task Application_without_a_logger_of_its_own_uses_runner()
+    {
+        await Run(Apps(), "bare"); Assert.Contains("Information Program: written without any logging setup", Log);
+        logs.Clear(); await Run(Apps(x => x.Attach = false), "plain");
+        Assert.Contains(logs, x => x.Level == "Information" && x.Message.Contains("started")); Assert.Contains(logs, x => x.Level == "Warning" && x.Message.Contains("file is missing"));
+    }
+    [Fact] public async Task Application_with_its_own_logger_factory_writes_to_both_places()
+    {
+        var file = Path.GetTempFileName();
+        try
+        {
+            await Run(Apps(), "factory", null, 60, file);
+            Assert.Contains("Warning Program: through the own factory", Log); Assert.Contains(logs, x => x.Level == "Error" && x.Message.Contains("InvalidOperationException: boom"));
+            Assert.DoesNotContain("below the own level", Log); Assert.DoesNotContain("[own]", Log); Assert.Contains("plain line", Log);
+            Assert.Equal("through the own factory\nfailed\nclosed\n", await File.ReadAllTextAsync(file));
+            logs.Clear(); await Run(Apps(x => x.Attach = false), "factory", null, 60, file);
+            Assert.Contains("[own] through the own factory", Log);
+        }
+        finally { File.Delete(file); }
+    }
     [Fact] public async Task Attached_settings_win_when_the_host_reads_no_environment_variables()
     {
         await Run(Apps(), "strict", Set(("Report:Day", "hooked")));
@@ -128,6 +148,17 @@ public sealed class ApplicationTests
         Assert.InRange(logs.Count, 2, 199); Assert.All(logs, x => Assert.InRange(x.Message.Length, 1, 4000));
         Assert.Contains("line 0 ", logs.First().Message); Assert.EndsWith("the very last line", logs.Last().Message);
         Assert.Contains("lines are missing here", Log);
+    }
+    [Theory] [InlineData(2100)] [InlineData(3900)] [InlineData(9)]
+    public async Task Last_line_is_kept_for_every_line_length(int length)
+    {
+        var entries = new List<string>();
+        await using (var log = new ApplicationLog((_, text, _) => { lock (entries) entries.Add(text); return Task.CompletedTask; }))
+        {
+            for (var i = 0; i < 2000; i++) log.Add(i % 2 == 0 ? "Information" : "Warning", new string('x', length));
+            log.Add("Information", "the very last line");
+        }
+        Assert.EndsWith("the very last line", entries[^1]); Assert.InRange(entries.Count, 1, 199); Assert.All(entries, x => Assert.InRange(x.Length, 1, 4000));
     }
     [Fact] public async Task Failing_log_writes_do_not_fail_the_application()
     {
