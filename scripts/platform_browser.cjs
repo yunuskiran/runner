@@ -77,7 +77,7 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   if(await page.locator('[data-task="1"]').isEnabled()||!(await page.locator('#import-list').textContent()).includes('Command shells cannot'))throw Error('A shell task can be imported');
   await dialog.screenshot({path:path.join(output,'task-import.png')});
   await page.locator('#import-zone').fill('Europe/Istanbul');await page.locator('#import-run').click();await page.getByText('Imported as Gece-raporu').waitFor();
-  if(!(await page.locator('#application-status').textContent()).startsWith('1 of 1 tasks imported. Their schedules are paused'))throw Error('Import result not shown');
+  await page.locator('#application-status',{hasText:'1 of 1 tasks imported. Their schedules are paused'}).waitFor(); // Written after the lists are reloaded.
   await page.locator('#application-close').click();
   const moved=(await (await page.request.get(base+'/api/schedules')).json()).find(x=>x.name==='Gece raporu');
   if(moved.enabled||moved.cron!=='15 3 * * *'||moved.timeZoneId!=='Europe/Istanbul'||moved.maxAttempts!==1||!moved.watchUnusual||moved.payload!=='{"application":"Gece-raporu","timeoutSeconds":3600}')throw Error('Unexpected import '+JSON.stringify(moved));
