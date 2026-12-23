@@ -69,13 +69,14 @@ def control(tmp,first,root,setup,unpacked,installed):
     # An application is replaced only while it is not running, and one job in the way does not stop the others.
     source=tmp/'source';subprocess.run([DOTNET,'publish',str(ROOT/'samples/applications/DailyReport'),'-c','Release','-v','q','--nologo','-o',str(source)],check=True)
     app=tmp/'apps'/'DailyReport';shutil.copytree(source,app);(app/'appsettings.json').write_text('{"Report":{"Customers":2000}}');(source/'new.txt').write_text('new')
-    code,row=api.api('/api/applications/DailyReport','PUT',{'revision':0,'definition':{'fileName':str(app/('DailyReport.exe' if WINDOWS else 'DailyReport'))}});assert code<300,(code,row)
+    if WINDOWS:subprocess.run(['icacls',str(app),'/grant','*S-1-5-20:(OI)(CI)RX'],check=True,stdout=subprocess.DEVNULL) # Runner's account may start it; the update must keep that.
+    code,row=api.api('/api/applications/DailyReport','PUT',{'revision':0,'definition':{'fileName':str(app/('DailyReport.exe' if WINDOWS else 'DailyReport')),'allowedSettings':['Report:Customers']}});assert code<300,(code,row)
     change=['UpdateApplication','-Name','DailyReport','-Package',str(source),'-Folder',str(app),'-Keep','appsettings.json']
     other=api.submit({'delayMs':60000});job=api.submit({'application':'DailyReport','timeoutSeconds':60},type='runner.process',maxAttempts=1);running(job);time.sleep(1)
     assert 'nothing was changed' in installed(*change,'-DrainMinutes','0',ok=False) and not (app/'new.txt').exists() and not (tmp/'apps/DailyReport.new').exists()
     installed(*change);assert (app/'new.txt').exists() and '2000' in (app/'appsettings.json').read_text() and (tmp/'apps/DailyReport.previous').exists()
     assert api.api('/api/jobs/'+job)[1]['state']=='Succeeded' and api.api('/api/jobs/'+other)[1]['state']=='Running'
-    api.wait(lambda:node()['state']=='Online')
+    api.wait(lambda:node()['state']=='Online');api.job(api.submit({'application':'DailyReport','timeoutSeconds':60,'settings':{'Report:Customers':'3'}},type='runner.process',maxAttempts=1))
     # Force cancels what is still running.
     installed('Stop','-DrainMinutes','0','-Force');assert 'stopped' in installed('Status')
     time.sleep(12);assert 'stopped' in installed('Status'),'the launcher restarted a stopped host'
@@ -94,8 +95,7 @@ def control(tmp,first,root,setup,unpacked,installed):
     if WINDOWS:assert subprocess.run(['schtasks','/query','/tn','Runner '+root.name],capture_output=True).returncode!=0
 if len(sys.argv)==3:part(sys.argv[1],pathlib.Path(sys.argv[2]))
 else:
-    # Runner's account cannot read the profile of the user who runs this, so the folder is beside it.
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True,dir=os.environ['SystemDrive']+'\\' if WINDOWS else None) as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         tmp=pathlib.Path(tmp).resolve();ps(ROOT/'deploy/package.ps1','-Version','1.0.0','-Output',str(tmp),'-NoRestore')
         parts=[subprocess.Popen([sys.executable,__file__,name,str(tmp/'runner-1.0.0.zip')]) for name in ['update','settings','control']]
         assert [p.wait() for p in parts]==[0,0,0],'a part failed, see above'
