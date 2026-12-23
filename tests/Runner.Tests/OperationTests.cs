@@ -87,9 +87,9 @@ public sealed class OperationTests
         var e = await Assert.ThrowsAsync<JobExecutionException>(() => handler.ExecuteAsync(context, default));
         Assert.Equal("process_exit_7", e.Code); Assert.Contains(log, x => x.Contains("business output", StringComparison.Ordinal));
     }
-    [Fact] public void Unconfigured_paths_and_unapproved_arguments_are_rejected()
+    [Fact] public async Task Unconfigured_paths_and_unapproved_arguments_are_rejected()
     {
-        var apps = Apps("/usr/bin/printf"); Assert.False(apps.IsValid(new("/bin/sh"))); Assert.False(apps.IsValid(new("test", ["unapproved"])));
+        var apps = Apps("/usr/bin/printf"); Assert.False(await apps.IsValidAsync(new("/bin/sh"), default)); Assert.False(await apps.IsValidAsync(new("test", ["unapproved"]), default));
     }
     [Fact] public async Task Alert_signature_covers_the_exact_payload()
     {

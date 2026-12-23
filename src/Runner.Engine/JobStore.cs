@@ -292,7 +292,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 Job? job = null;
                 if (emit)
                 {
-                    job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion,
+                    job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
                         IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now };
                     db.Jobs.Add(job); count++;
                 }

@@ -20,7 +20,7 @@ Runner is a small core plus optional modules.
 
 | Module | Assembly | Job type | Schema | Enabled by default |
 |---|---|---|---|---|
-| `operations`: ready-to-run DB commands and applications | `Runner.Operations` | `runner.database`, `runner.process` | — | yes |
+| `operations`: ready-to-run DB commands and applications | `Runner.Operations` | `runner.database`, `runner.process` | — (applications set up in the dashboard: core version 14) | yes |
 | `scripting`: C# function registry (Roslyn) | `Runner.Scripting` | `runner.script` | v10 (`Functions`) | yes; C# runs only when `Scripting:Enabled=true` |
 | `flows`: Logic Apps-style automation | `Runner.Flows` | `runner.flow` | v8 | yes |
 | `integration`: ODI-style data loads | `Runner.Integration` | `runner.integration` | v9 | yes |

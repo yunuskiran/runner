@@ -1,0 +1,95 @@
+using System.Text;
+namespace Runner.Engine;
+
+/// <summary>
+/// Writes an application's output to the job log while it runs. The journal keeps a bounded number of entries per attempt, so
+/// lines are combined: a new entry is written after a second at first and less often later in a long run. When the entries
+/// are used up, the newest lines are kept in memory and written at the end, because the last lines usually hold the error.
+/// </summary>
+public sealed class ApplicationLog : IAsyncDisposable
+{
+    public const int MaxEntry = 3900;
+    /// <summary>Entries written while running, and entries kept for the end. Together below the journal's limit per attempt.</summary>
+    public const int LiveEntries = 175, FinalEntries = 15;
+    private readonly Func<string, string, CancellationToken, Task>? write;
+    private readonly Lock gate = new();
+    private readonly LinkedList<(string Level, string Text)> pending = new();
+    private readonly CancellationTokenSource stop = new();
+    private readonly Task pump;
+    private TaskCompletionSource full = New();
+    private int pendingChars, entries; private long dropped; private bool lost;
+
+    public ApplicationLog(Func<string, string, CancellationToken, Task>? write)
+    { this.write = write; pump = write is null ? Task.CompletedTask : Task.Run(PumpAsync); }
+
+    private static TaskCompletionSource New() => new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    public void Add(string level, string text)
+    {
+        if (write is null) return;
+        lock (gate)
+        {
+            for (var i = 0; i < text.Length; i += MaxEntry)
+            {
+                var part = text.Substring(i, Math.Min(MaxEntry, text.Length - i));
+                pending.AddLast((level, part)); pendingChars += part.Length + 1;
+            }
+            // Memory stays bounded while the database is slower than the application.
+            var limit = entries < LiveEntries ? (LiveEntries - entries + FinalEntries) * MaxEntry : FinalEntries * MaxEntry;
+            while (pendingChars > limit) { pendingChars -= pending.First!.Value.Text.Length + 1; pending.RemoveFirst(); dropped++; }
+            if (pendingChars >= MaxEntry) full.TrySetResult();
+        }
+    }
+
+    /// <summary>One second for the first entries, then growing so that the live entries last for several hours.</summary>
+    public static TimeSpan Interval(int entry) => TimeSpan.FromSeconds(Math.Pow(1.06, Math.Max(0, entry - 55)));
+
+    private async Task PumpAsync()
+    {
+        while (!stop.IsCancellationRequested && entries < LiveEntries)
+        {
+            Task signal; lock (gate) signal = full.Task;
+            // The first line should appear at once; afterwards wait for more lines or a full entry.
+            await Task.WhenAny(signal, Task.Delay(Interval(entries), stop.Token));
+            if (!stop.IsCancellationRequested && !await WriteAsync(default)) return;
+        }
+    }
+
+    private async Task<bool> WriteAsync(CancellationToken ct)
+    {
+        var text = new StringBuilder(); var level = "Information";
+        lock (gate)
+        {
+            if (dropped > 0) { text.Append('[').Append(dropped).Append(" lines are missing here: the log of one run is limited]"); dropped = 0; }
+            while (pending.First is { } first && (text.Length == 0 || text.Length + first.Value.Text.Length < MaxEntry))
+            {
+                if (text.Length > 0) text.Append('\n');
+                text.Append(first.Value.Text);
+                if (first.Value.Level == "Error" || (first.Value.Level == "Warning" && level != "Error")) level = first.Value.Level;
+                pendingChars -= first.Value.Text.Length + 1; pending.RemoveFirst();
+            }
+            if (pendingChars < MaxEntry && full.Task.IsCompleted) full = New();
+        }
+        if (text.Length == 0) return true;
+        entries++;
+        // A lost lease ends the log. Another failure loses this entry only: it must not fail an application that is running well.
+        try { await write!(level, text.ToString(), ct); return true; }
+        catch (OperationCanceledException) { return !(lost = true); }
+        catch (Exception) { return true; }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await stop.CancelAsync();
+        try { await pump; } catch (OperationCanceledException) { }
+        if (write is null || lost) { stop.Dispose(); return; }
+        // One line for the notice about missing lines, so the newest lines always fit.
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        for (var i = 0; i <= FinalEntries + 1 && !lost; i++)
+        {
+            lock (gate) if (pending.Count == 0) break;
+            await WriteAsync(limit.Token);
+        }
+        stop.Dispose();
+    }
+}

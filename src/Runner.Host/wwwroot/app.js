@@ -21,7 +21,7 @@ async function refresh() {
     $('overview').innerHTML=['Pending','Running','Succeeded','DeadLetter','Cancelled'].map(s=>`<article><span>${s==='DeadLetter'?'Dead letter':s}</span><strong>${stats.find(x=>x.state===s)?.count??0}</strong><small>${s==='Running'?'Leased to a worker':s==='DeadLetter'?'Needs attention':'In retained history'}</small></article>`).join('');
     $('rows').innerHTML=jobs.length?jobs.map(j=>`<tr><td><strong>${esc(j.type)}</strong><small>${esc(j.id)}</small></td><td><span class="badge ${esc(j.state.toLowerCase())}">${esc(j.state)}</span>${j.cancellationRequested?'<small>Cancellation requested</small>':''}${j.errorCode?`<small>${esc(j.errorCode)}</small>`:''}</td><td>${j.attempts} <span class="muted">/ ${j.maxAttempts}</span></td><td>${esc(new Date(j.createdUtc).toLocaleString())}</td><td>${['Pending','Running','Blocked'].includes(j.state)?`<button class="text" data-action="cancel" data-id="${j.id}">Cancel</button>`:['DeadLetter','Cancelled'].includes(j.state)?`<button class="text" data-action="retry" data-id="${j.id}">Retry</button>`:'—'}<button class="text" data-action="details" data-id="${j.id}">Details</button></td></tr>`).join(''):`<tr><td colspan="5" class="empty">${Object.keys(jobFilter()).length?'No jobs match these filters.':'No jobs here yet. Dispatch one to get started.'}</td></tr>`;
     $('page').textContent=`Page ${page+1}`; $('prev').disabled=page===0; $('next').disabled=jobs.length<50;$('jobs-retry').disabled=!['DeadLetter','Cancelled'].includes($('filter').value);
-    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.name||s.type)}${s.name?`<small>${esc(s.type)}</small>`:''}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · ${s.enabled?'next '+esc(new Date(s.nextUtc).toLocaleString()):'paused'}${s.deadlineSeconds?' · alert after '+s.deadlineSeconds/60+' min':''}</span><div><button class="text" data-schedule="${s.id}" data-schedule-action="open">Open</button><button class="text" data-schedule="${s.id}" data-schedule-action="run">Run now</button><button class="text" data-schedule="${s.id}" data-schedule-action="${s.enabled?'pause':'resume'}">${s.enabled?'Pause':'Resume'}</button><button class="text" data-schedule="${s.id}" data-schedule-action="delete">Delete</button></div></div>`).join(''):'<p>No recurring schedules.</p>';
+    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.name||s.type)}${s.name?`<small>${esc(s.type)}</small>`:''}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · ${s.enabled?'next '+esc(new Date(s.nextUtc).toLocaleString()):'paused'}${s.deadlineSeconds?' · alert after '+s.deadlineSeconds/60+' min':''} · ${s.maxAttempts===1?'no retry':s.maxAttempts+' attempts'}</span><div><button class="text" data-schedule="${s.id}" data-schedule-action="open">Open</button><button class="text" data-schedule="${s.id}" data-schedule-action="run">Run now</button><button class="text" data-schedule="${s.id}" data-schedule-action="${s.enabled?'pause':'resume'}">${s.enabled?'Pause':'Resume'}</button><button class="text" data-schedule="${s.id}" data-schedule-action="delete">Delete</button></div></div>`).join(''):'<p>No recurring schedules.</p>';
     for(const hook of moduleRefreshHooks) await hook();
     await refreshOperations();
     if(packagesEnabled) await refreshPackages();
@@ -34,9 +34,9 @@ async function refresh() {
 }
 async function act(fn, message) {try{await fn();status(message);await refresh();}catch(e){status(e.message,true);}}
 $('dispatch').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),maxAttempts:Number($('attempts').value),delaySeconds:Number($('delay').value),idempotencyKey:$('key').value||null,queue:$('job-queue').value,priority:Number($('job-priority').value)}),'Job accepted.');};
-$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value,name:$('schedule-name').value||null,deadlineSeconds:minutes('schedule-deadline')}),'Schedule created.');};
+$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value,name:$('schedule-name').value||null,deadlineSeconds:minutes('schedule-deadline'),maxAttempts:Number($('schedule-attempts').value)}),'Schedule created.');};
 $('rows').onclick=e=>{const b=e.target.closest('[data-action]');if(!b)return;
-  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,logs,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/logs`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts,logs},null,2);$('job-detail').showModal();document.dispatchEvent(new CustomEvent('runner:job-detail',{detail:job}));},'Job details loaded.');
+  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts},null,2);$('job-detail').showModal();followLog(job);document.dispatchEvent(new CustomEvent('runner:job-detail',{detail:job}));},'Job details loaded.');
   else act(()=>api(`/jobs/${b.dataset.id}/${b.dataset.action}`,'POST'),'Operation accepted.');
 };
 $('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(!b)return;const id=b.dataset.schedule,action=b.dataset.scheduleAction;
@@ -58,14 +58,17 @@ async function openSchedule(id) {
   openedSchedule={id};runPage=0;const s=openedSchedule=await loadRuns();
   $('schedule-detail-title').textContent=s.name||s.type;$('schedule-edit-status').textContent='';
   $('edit-name').value=s.name??'';$('edit-deadline').value=s.deadlineSeconds?s.deadlineSeconds/60:'';$('edit-cron').value=s.cron??'';$('edit-interval').value=s.intervalSeconds;
-  $('edit-timezone').value=s.timeZoneId;$('edit-misfire').value=s.misfirePolicy;$('edit-payload').value=JSON.stringify(JSON.parse(s.payload),null,2);
+  $('edit-timezone').value=s.timeZoneId;$('edit-misfire').value=s.misfirePolicy;$('edit-attempts').value=s.maxAttempts;$('edit-payload').value=JSON.stringify(JSON.parse(s.payload),null,2);
+  // A module may draw fields for its job type in #edit-fields and keep the JSON box up to date.
+  $('edit-fields').hidden=true;$('edit-fields').replaceChildren();$('edit-fields').oninput=null;$('edit-payload').closest('label').hidden=false;
+  document.dispatchEvent(new CustomEvent('runner:schedule-detail',{detail:{schedule:s,box:$('edit-fields'),json:$('edit-payload')}}));
   if(!$('schedule-detail').open)$('schedule-detail').showModal();
 }
 $('schedule-edit').onsubmit=async e=>{e.preventDefault();const box=$('schedule-edit-status');
   try {
     const s=openedSchedule;
     await api(`/schedules/${s.id}`,'PUT',{revision:s.revision,name:$('edit-name').value||null,payload:JSON.parse($('edit-payload').value),cron:$('edit-cron').value||null,
-      intervalSeconds:Number($('edit-interval').value),timeZoneId:$('edit-timezone').value,misfirePolicy:$('edit-misfire').value,deadlineSeconds:minutes('edit-deadline')});
+      intervalSeconds:Number($('edit-interval').value),timeZoneId:$('edit-timezone').value,misfirePolicy:$('edit-misfire').value,deadlineSeconds:minutes('edit-deadline'),maxAttempts:Number($('edit-attempts').value)});
     await openSchedule(s.id);box.textContent='Saved.';box.className='';await refresh();
   } catch(error){box.textContent=error.message;box.className='missed';}
 };
@@ -92,8 +95,26 @@ api('/handlers').then(h=>{$('handler').innerHTML=h.map(x=>`<option>${esc(x)}</op
 setInterval(()=>{if(!document.hidden)refresh();},15000);
 
 $('close-detail').onclick=()=>$('job-detail').close();
+// The job log as readable lines. While the job runs, new entries are read every two seconds until the dialog closes.
+let logRun=0;
+async function followLog(job) {
+  const run=++logRun,box=$('job-log'),current=()=>run===logRun&&$('job-detail').open;let page=0,done='';
+  $('job-log-box').hidden=false;box.textContent='Loading…';
+  try {
+    for(let state=job.state;;) {
+      const rows=await api(`/jobs/${job.id}/logs?page=${page}`);if(!current())return;
+      const text=rows.map(x=>`${new Date(x.timestampUtc).toLocaleTimeString()} ${x.level==='Information'?'':x.level.toUpperCase()+' '}${x.message}\n`).join('');
+      const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-30;
+      box.textContent=done+text||'No log entries.';if(atEnd)box.scrollTop=box.scrollHeight;
+      if(rows.length===100){done+=text;page++;continue;}
+      if(state!=='Running'&&state!=='Pending')return;
+      await new Promise(next=>setTimeout(next,2000));if(!current())return;
+      state=(await api(`/jobs/${job.id}`)).state;if(!current())return;
+    }
+  } catch(e) { if(current())box.textContent+=`\nThe log could not be read: ${e.message}`; }
+}
 // Modules add job-specific controls to #job-extra on 'runner:job-detail'; the box is emptied when the dialog closes.
-$('job-detail').addEventListener('close',()=>{$('job-why').hidden=true;$('job-extra').hidden=true;$('job-extra').replaceChildren();});
+$('job-detail').addEventListener('close',()=>{logRun++;$('job-log-box').hidden=true;$('job-why').hidden=true;$('job-extra').hidden=true;$('job-extra').replaceChildren();});
 // "Why isn't it running?" banner: text only (never innerHTML); extra blockers listed under the first.
 function showWhy(why){if(!why){$('job-why').hidden=true;return;}const box=$('job-why'),category={finished:'finished',running:'running',lease_expired:'running',ready:'waiting',not_due:'waiting',waiting_for_dependency:'waiting'}[why.code]||'blocked';
   box.className='why why-'+category;$('job-why-message').textContent=why.message;const list=$('job-why-blockers');list.replaceChildren();

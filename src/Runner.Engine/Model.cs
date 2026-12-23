@@ -49,6 +49,8 @@ public sealed class Schedule
     public string? Name { get; set; }
     /// <summary>An occurrence must have succeeded this many seconds after its due time, or a <c>schedule_missed</c> alert is raised.</summary>
     public int? DeadlineSeconds { get; set; }
+    /// <summary>Attempts of each job this schedule creates. Use 1 for work that must not be repeated after a failure.</summary>
+    public int MaxAttempts { get; set; } = 5;
     public int Revision { get; set; }
 }
 
@@ -81,6 +83,7 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<ExecutionAttempt> Attempts => Set<ExecutionAttempt>();
     public DbSet<JobLog> JobLogs => Set<JobLog>();
     public DbSet<JobAlert> Alerts => Set<JobAlert>();
+    public DbSet<ApplicationRecord> Applications => Set<ApplicationRecord>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
@@ -132,6 +135,8 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<ScheduleRun>().HasIndex(x => new { x.ScheduleId, x.DueUtc, x.Manual }).IsUnique();
         b.Entity<ScheduleRun>().HasIndex(x => x.CheckUtc);
         b.Entity<ScheduleRun>().HasIndex(x => x.DueUtc);
+        b.Entity<ApplicationRecord>().HasKey(x => x.Name);
+        b.Entity<ApplicationRecord>().Property(x => x.Name).HasMaxLength(64);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });
         b.Entity<JobCheckpoint>().Property(x => x.Key).HasMaxLength(400);
         // Module entities are added before provider conventions so they get the same collation/UTC handling.

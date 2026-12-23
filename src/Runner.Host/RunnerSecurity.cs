@@ -103,7 +103,7 @@ public sealed class RunnerSecurity
     internal static string RequiredRole(PathString path, bool write, bool logout)
     {
         bool Under(string prefix) => path.StartsWithSegments(prefix, StringComparison.OrdinalIgnoreCase);
-        if (Under("/api/audit") || (write && AdminWritePrefixes.Any(Under))) return "Admin";
+        if (Under("/api/audit") || RunnerModules.All.SelectMany(x => x.AdminPrefixes).Any(Under) || (write && AdminWritePrefixes.Any(Under))) return "Admin";
         return write && !logout ? "Operator" : "Viewer";
     }
 

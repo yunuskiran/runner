@@ -15,7 +15,7 @@ public static class JobInput
 
 public static class ScheduleEndpoints
 {
-    private const string InvalidTiming = "Invalid name, cron, time zone, interval, missed-run policy or deadline";
+    private const string InvalidTiming = "Invalid name, cron, time zone, interval, missed-run policy, deadline or attempt limit";
 
     public static void MapSchedules(this RouteGroupBuilder api)
     {
@@ -30,7 +30,7 @@ public static class ScheduleEndpoints
             var (plugin, payload, error) = await ResolveAsync(input.Type, input.Payload, catalog, packages, db, http, ct);
             if (error is not null) return Results.BadRequest(new { error });
             var schedule = new Schedule { PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Type = input.Type, Payload = payload, IntervalSeconds = input.IntervalSeconds,
-                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds };
+                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts };
             try { ScheduleService.Validate(schedule); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow); }
             catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
             db.Schedules.Add(schedule); await db.SaveChangesAsync(ct); return Results.Created($"/api/schedules/{schedule.Id}", schedule);
@@ -46,7 +46,7 @@ public static class ScheduleEndpoints
             http.Items["RunnerAudit"] = new { schedule = id, action = "edit", input.Revision };
             try
             {
-                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds);
+                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds, input.MaxAttempts);
                 return Result(await service.UpdateAsync(id, edit, input.Revision, clock.UtcNow, ct));
             }
             catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
@@ -88,7 +88,7 @@ public static class ScheduleEndpoints
     }
 }
 public sealed record SubmitSchedule(string Type, JsonElement Payload, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null);
+    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5);
 public sealed record UpdateSchedule(JsonElement Payload, int Revision, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null);
+    string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null);
 public sealed record ToggleSchedule(bool Enabled);

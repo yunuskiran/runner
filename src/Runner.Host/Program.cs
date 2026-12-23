@@ -24,7 +24,7 @@ TelemetrySetup.Configure(builder);
 builder.Services.AddOptions<OperationOptions>().BindConfiguration("Operations").Validate(o =>
     o.Connections.All(c => c.Value.Provider is "Mssql" or "Postgres" && !string.IsNullOrWhiteSpace(c.Value.ConnectionString)),
     "Configured connections must specify Mssql or Postgres and a connection string").ValidateOnStart();
-builder.Services.AddSingleton<DatabaseCommands>(); builder.Services.AddSingleton<ApplicationCommands>();
+builder.Services.AddSingleton<ApplicationCatalog>(); builder.Services.AddSingleton<DatabaseCommands>(); builder.Services.AddSingleton<ApplicationCommands>();
 builder.Services.AddOptions<AlertOptions>().BindConfiguration("Alerts").Validate(o => string.IsNullOrEmpty(o.WebhookUrl) ||
     (Uri.TryCreate(o.WebhookUrl, UriKind.Absolute, out var url) && (url.Scheme == "https" ||
         (builder.Environment.IsDevelopment() && url.Scheme == "http" && url.IsLoopback))), "Webhook must be HTTPS (loopback HTTP allowed only in Development)").ValidateOnStart();
@@ -101,7 +101,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7, 13 and 14 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {

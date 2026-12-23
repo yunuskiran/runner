@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7, 13 and 14 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -361,7 +361,60 @@ Configure a fixed application alias on each execution host. This example uses a 
 
 Executables must be installed on the worker's OS; a Windows `.exe` does not run natively on a Linux container. Execution uses `ProcessStartInfo.ArgumentList` with `UseShellExecute=false`. It rejects arbitrary job-supplied executable paths and additional arguments unless the alias explicitly allows them. Do not allowlist a general shell/interpreter with unrestricted arguments unless that is an intentional trusted-operator capability.
 
-Child processes do not inherit the worker's environment credentials. Supply only required environment entries explicitly; Windows system/temp variables are preserved for OS operation. Both streams are drained with a limit of 8192 retained characters per stream; process output is persisted on normal process exit through the bounded job log sink, and successful runs also return exit code/output. Nonzero exit codes become `process_exit_N` failures. Cancellation, job timeout, or process timeout attempts to terminate the process tree. Partial output from a process interrupted by timeout/cancellation is not persisted. This is process management, not a security sandbox or a CPU/memory quota; detached descendants and OS permissions need deployment-level controls.
+Child processes do not inherit the worker's environment credentials. Supply only required environment entries explicitly; Windows system/temp variables are preserved for OS operation. Both streams are written to the job log while the application runs, including runs that end in a timeout. Lines are combined because one attempt keeps at most 200 log entries (about 700,000 characters); when an application writes more, lines in the middle are dropped with a note and the last lines are kept. Successful runs also return the exit code and the first 8192 characters of each stream as the job result. Nonzero exit codes become `process_exit_N` failures. Cancellation, job timeout, or process timeout attempts to terminate the process tree. This is process management, not a security sandbox or a CPU/memory quota; detached descendants and OS permissions need deployment-level controls.
+
+#### Existing .NET applications without code changes
+
+Console applications that run from Windows Task Scheduler and read `appsettings.json` can move to Runner as they are. Runner supplies the parameters and keeps the timetable, log, trace, retry and alerts. No configuration file is needed:
+
+1. In **Ready to run**, an administrator opens **Set up applications → Add an application** and chooses the program on the server.
+2. Runner reads the names (never the values) in its `appsettings.json` or `.config` file. Tick the ones that may be set for each run and save.
+3. **Run an application** now shows a field for each of them. **Run it on a schedule** offers daily, weekday, weekly, monthly, hourly and cron timetables. **Attempts if it fails** is 1 by default, so a failed run is not started again.
+
+![Choosing the settings of an application](docs/images/application-setup.png)
+
+![Application parameters and timetable](docs/images/application-parameters.png)
+
+The definition is stored in Runner's database and used by every server, so the program must be at the same place on each of them. Only administrators can open the setup, because it shows folders and program paths. Command shells and batch files are refused. To limit the choice, set `Operations__ApplicationFolders__0=C:\Apps` and restart; the limit also applies to applications that were set up earlier. Runner's user needs read access to the folder.
+
+The same can be done in configuration. An application defined there cannot be changed in the dashboard and wins over one with the same name, and only these count as `application:` resources for plugin placement:
+
+```json
+{
+  "Operations": {
+    "Applications": {
+      "DailyReport": {
+        "FileName": "C:\\Apps\\DailyReport\\DailyReport.exe",
+        "Attach": true,
+        "AllowedSettings": ["Report:Day", "Mail:*"]
+      }
+    }
+  }
+}
+```
+
+```json
+{ "type": "runner.process", "payload": { "application": "DailyReport", "settings": { "Report:Day": "2026-12-22" } }, "maxAttempts": 1 }
+```
+
+`AllowedSettings` lists the configuration keys a job may set: exact names, or a section with `:*`. Everything else is refused. Settings are stored in the job payload, so do not use them for secrets.
+
+There are three ways a setting reaches the application, from least to most intrusive:
+
+1. **Environment variables** (always): `Report:Day` is passed as `Report__Day`, which `Host.CreateApplicationBuilder`, `Host.CreateDefaultBuilder` and `WebApplication.CreateBuilder` read after `appsettings.json`.
+2. **`Attach: true`**: Runner loads a small [.NET startup hook](https://github.com/dotnet/runtime/blob/main/docs/design/features/host-startup-hook.md) into the application. When the application uses the .NET Generic Host, settings are added as the last configuration source, and `ILogger` messages reach the job log with their level and exception. HTTP and SQL Server commands (SqlClient) appear under the job's trace. Without a host, only the tracing part applies and the console output is recorded.
+3. **`SettingsFile`** (for example `appsettings.json` or `DailyReport.dll.config`): for applications that read only their file. Each run with settings uses a temporary copy of the application's folder in which that file is edited; the installed files never change. In a `.config` file a name is an `appSettings` key, or `ConnectionStrings:Name`. Files the application writes into its own folder are deleted with the copy.
+
+![Live application log](docs/images/application-log.png)
+
+Limits and points to check:
+
+- Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
+- The console logger is replaced by Runner's while attached, so messages are not recorded twice. Loggers that replace `ILoggerFactory`, such as Serilog, are recorded through their console sink; output that goes only to a file is not visible to Runner.
+- Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful.
+- Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
+- Span names and tags are allow-listed: SQL text, URLs and parameter values are not recorded. While tracing is on, the application's outgoing HTTP requests carry a `traceparent` header.
+- The application runs as the user of the Runner service and does not inherit its environment. Set variables it needs under `Environment`, and disable the old Task Scheduler entry after moving it.
 
 ### Business-only Roslyn helpers
 
@@ -565,6 +618,10 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Operations__Connections__<name>__Provider` | `Postgres` or `Mssql` for business commands; independent of Runner storage |
 | `Operations__Connections__<name>__ConnectionString` | Secret DSN, never stored in a job payload |
 | `Operations__Applications__<name>__FileName` | Allowlisted absolute executable path |
+| `Operations__ApplicationFolders__0` | Folder in which administrators may choose programs in the dashboard; empty allows all |
+| `Operations__Applications__<name>__AllowedSettings__0` | Configuration key a job may set (`Report:Day`, or `Report:*` for a section) |
+| `Operations__Applications__<name>__Attach` | Load the startup hook into a .NET 6+ application (`false`) |
+| `Operations__Applications__<name>__SettingsFile` | File edited in a temporary copy, for applications that read only a file |
 | `Alerts__WebhookUrl` | Optional HTTPS alert receiver |
 | `Alerts__SigningKey` | Optional HMAC signing secret |
 | `Alerts__DeliveryEnabled` | true; disable outbound delivery while retaining the inbox |
