@@ -375,6 +375,14 @@ Console applications that run from Windows Task Scheduler and read `appsettings.
 
 ![Application parameters and timetable](docs/images/application-parameters.png)
 
+**Many tasks at once.** **Set up applications → Import from Windows Task Scheduler** reads the XML that Task Scheduler exports (one task with **Export…**, or all of them with `schtasks /query /xml ONE | Out-File tasks.xml`). Runner shows each task's program and timetable, and says what it cannot take over. The ticked tasks become applications with schedules, which are created paused so that no program runs twice. For each one: disable the task in Task Scheduler, then press **Resume** under **Schedules**.
+
+- Taken over: program, arguments, working folder, daily, weekly and monthly timetables, repetitions, time limit, "run as soon as possible after a missed start" and the number of restarts.
+- Not taken over, and shown on the screen: shells and scripts, tasks with several actions, triggers such as log on or startup, "every 2 days" and "every 2 weeks". The task's user is not used either: programs run as Runner's own user.
+- The file is only read. Nothing is started, and the tasks in Task Scheduler are not changed.
+
+![Tasks found in the exported file](docs/images/task-import.png)
+
 The definition is stored in Runner's database and used by every server, so the program must be at the same place on each of them. Only administrators can open the setup, because it shows folders and program paths. Command shells and batch files are refused. To limit the choice, set `Operations__ApplicationFolders__0=C:\Apps` and restart; the limit also applies to applications that were set up earlier. Runner's user needs read access to the folder.
 
 The same can be done in configuration. An application defined there cannot be changed in the dashboard and wins over one with the same name, and only these count as `application:` resources for plugin placement:

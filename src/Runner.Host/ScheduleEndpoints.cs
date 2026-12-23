@@ -28,7 +28,7 @@ public static class ScheduleEndpoints
             var (plugin, payload, error) = await ResolveAsync(input.Type, input.Payload, catalog, packages, db, http, ct);
             if (error is not null) return Results.BadRequest(new { error });
             var schedule = new Schedule { PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Type = input.Type, Payload = payload, IntervalSeconds = input.IntervalSeconds,
-                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts, WatchUnusual = input.WatchUnusual };
+                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts, WatchUnusual = input.WatchUnusual, Enabled = input.Enabled };
             try { ScheduleService.Validate(schedule); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow); }
             catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
             db.Schedules.Add(schedule); await db.SaveChangesAsync(ct); return Results.Created($"/api/schedules/{schedule.Id}", schedule);
@@ -91,7 +91,7 @@ public static class ScheduleEndpoints
     }
 }
 public sealed record SubmitSchedule(string Type, JsonElement Payload, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5, bool WatchUnusual = false);
+    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5, bool WatchUnusual = false, bool Enabled = true);
 public sealed record UpdateSchedule(JsonElement Payload, int Revision, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
     string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null, bool? WatchUnusual = null);
 public sealed record ToggleSchedule(bool Enabled);
