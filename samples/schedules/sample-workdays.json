@@ -1,0 +1,1 @@
+{"name": "Sample: workdays 08:30", "type": "sample.echo", "payload": {"from": "schedule"}, "cron": "30 8 * * 1-5", "timeZoneId": "Europe/Istanbul", "misfirePolicy": "Skip", "maxAttempts": 1, "deadlineSeconds": 3600, "watchUnusual": true, "enabled": false}

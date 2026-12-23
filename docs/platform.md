@@ -159,7 +159,7 @@ A program can end with "succeeded" although it did nothing: the input was empty,
 | Duration, without the waiting time of flows | every job |
 | Log lines, warnings, and a warning text never seen before (numbers, dates and IDs are ignored) | every job |
 | SQL commands (SqlClient, Npgsql, any Entity Framework provider) and HTTP requests | applications with **Collect its log messages and trace** |
-| Your own numbers, for example rows imported | plugins, functions and handlers that report them |
+| Your own numbers, for example rows imported | plugins and handlers that report them |
 
 - The reason is a sentence: *Ran 2 SQL commands; usually 331 to 340*. It appears in the run history and in the job log. The job stays **Succeeded** and is not repeated.
 - **This was normal** in the run history closes the alert and lets later runs look like this one. A new warning is reported once.

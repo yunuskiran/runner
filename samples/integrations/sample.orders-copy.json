@@ -1,0 +1,12 @@
+{
+  "source": {"type": "database", "connection": "erp", "query": "SELECT id, name, total, updated_at FROM orders WHERE updated_at > @watermark ORDER BY updated_at"},
+  "target": {"type": "database", "connection": "reporting", "table": "order_copy", "mode": "upsert", "keys": ["id"]},
+  "mappings": [
+    {"target": "id", "source": "id", "type": "Int64"},
+    {"target": "name", "source": "name", "transform": "trim"},
+    {"target": "total", "source": "total", "type": "Decimal"},
+    {"target": "source_system", "value": "erp"}
+  ],
+  "batchSize": 500,
+  "watermark": {"column": "updated_at", "type": "DateTime", "initial": "2020-01-01T00:00:00Z"}
+}

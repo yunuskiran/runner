@@ -1,0 +1,1 @@
+{"name": "Sample: order messages every 5 minutes", "type": "runner.flow", "payload": {"flow": "sample.order-messages", "version": 1, "input": {}}, "intervalSeconds": 300, "misfirePolicy": "Coalesce", "maxAttempts": 3, "enabled": false}

@@ -1,0 +1,10 @@
+{
+  "actions": [
+    {"name": "next", "type": "dbqueue", "operation": "receive", "queue": "sample-orders", "maxMessages": 20},
+    {"name": "each", "type": "foreach", "items": "{{actions.next.messages}}", "actions": [
+      {"name": "empty", "type": "condition", "if": {"left": "{{item.body}}", "op": "contains", "right": "\"lines\":0"},
+       "actions": [{"name": "park", "type": "dbqueue", "operation": "deadletter", "queue": "sample-orders", "lockToken": "{{item.lockToken}}", "reason": "order without lines"}]}
+    ]}
+  ],
+  "output": {"received": "{{actions.each.count}}"}
+}

@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "minimumHostVersion": "1.0.0",
+  "minimumSdkVersion": "0.1.0",
+  "operatingSystems": [],
+  "architectures": [],
+  "requiredResources": [],
+  "requiredTags": [],
+  "payloadSchema": {
+    "type": "object",
+    "properties": {
+      "rows": { "type": "integer", "title": "Rows to import", "minimum": 0, "maximum": 100000 }
+    }
+  }
+}

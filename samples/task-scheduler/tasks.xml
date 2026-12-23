@@ -1,0 +1,25 @@
+<?xml version="1.0"?>
+<!-- Shaped like the output of: schtasks /query /xml ONE -->
+<Tasks>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Samples\Daily report</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals>
+  <Triggers><CalendarTrigger><StartBoundary>2026-01-05T06:30:00</StartBoundary><Enabled>true</Enabled><ScheduleByWeek><DaysOfWeek><Monday /><Tuesday /><Wednesday /><Thursday /><Friday /></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek></CalendarTrigger></Triggers>
+  <Settings><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>C:\Apps\DailyReport\DailyReport.exe</Command><Arguments>--Report:Customers 40</Arguments></Exec></Actions>
+</Task>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Samples\Stock check</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals>
+  <Triggers><TimeTrigger><Repetition><Interval>PT15M</Interval></Repetition><StartBoundary>2026-01-05T00:00:00</StartBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+  <Settings><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>C:\Apps\StockCheck\StockCheck.exe</Command></Exec></Actions>
+</Task>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><URI>\Samples\Clean temp files</URI></RegistrationInfo>
+  <Principals><Principal id="Author"><UserId>S-1-5-18</UserId></Principal></Principals>
+  <Triggers><CalendarTrigger><StartBoundary>2026-01-05T03:00:00</StartBoundary><Enabled>true</Enabled><ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay></CalendarTrigger></Triggers>
+  <Settings><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT5M</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>C:\Windows\System32\cmd.exe</Command><Arguments>/c del C:\Temp\*.tmp</Arguments></Exec></Actions>
+</Task>
+</Tasks>

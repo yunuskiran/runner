@@ -1,0 +1,8 @@
+{
+  "name": "Sample: nightly steps",
+  "steps": [
+    {"key": "orders", "job": {"type": "sample.echo", "payload": {"step": "load orders"}}},
+    {"key": "customers", "job": {"type": "sample.echo", "payload": {"step": "load customers"}}},
+    {"key": "report", "job": {"type": "sample.echo", "payload": {"step": "report"}}, "dependsOn": ["orders", "customers"]}
+  ]
+}

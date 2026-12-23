@@ -1,0 +1,11 @@
+{
+  "actions": [
+    {"name": "list", "type": "http", "connection": "shop", "method": "GET", "path": "/orders", "query": {"status": "open"},
+     "retry": {"count": 5, "interval": 10, "type": "exponential", "maxInterval": 600}},
+    {"name": "each", "type": "foreach", "items": "{{actions.list.body.items}}", "concurrency": 5, "actions": [
+      {"name": "save", "type": "database", "connection": "reporting", "mode": "execute",
+       "commandText": "INSERT INTO orders (id, total) VALUES (@id, @total)", "parameters": {"id": "{{item.id}}", "total": "{{item.total}}"}}
+    ]},
+    {"name": "tell", "type": "mail", "connection": "smtp", "to": ["sales@example.com"], "subject": "{{actions.each.count}} open orders", "body": "Saved to the reporting database."}
+  ]
+}

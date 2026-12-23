@@ -520,6 +520,10 @@ A Service Bus–style queue stored in the Runner database, for messaging between
 
 ODI-style database → database and endpoint → database loads with incremental watermarks, batched insert/upsert and cron schedules, defined from the dashboard **Integrations** screen. See [docs/integration.md](docs/integration.md).
 
+## Samples
+
+[samples/](samples/README.md) has ready-to-run examples: applications with `ILogger`, a Task Scheduler export, a plugin, flows with an approval, queues, functions, workflows, schedules, webhooks and integrations. `samples/load.ps1` registers them on your server.
+
 ## Database-registered C# functions (Roslyn)
 
 Enable scripting explicitly on **all** participating API and worker instances:
