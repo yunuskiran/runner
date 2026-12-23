@@ -1,6 +1,6 @@
 let sessionRoles = null;
 const $ = id => document.getElementById(id);
-let page = 0, refreshing = false, alertPage = 0, packagesEnabled = false, packagePage = 0, versionPage = 0, selectedPackage = null, selectedPackageVersion = null, packageFiles = [], packageChannels = [], renderedPolicyKey = null;
+let page = 0, refreshing = false, refreshAgain = false, alertPage = 0, packagesEnabled = false, packagePage = 0, versionPage = 0, selectedPackage = null, selectedPackageVersion = null, packageFiles = [], packageChannels = [], renderedPolicyKey = null;
 const esc = v => String(v ?? '').replace(/[&<>"']/g, x => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[x]));
 async function api(path, method='GET', body) {
   const r = await fetch('/api'+path, {method, headers:{'Content-Type':'application/json','X-Runner-Request':'1'}, body:body === undefined ? undefined : JSON.stringify(body)});
@@ -14,13 +14,14 @@ async function api(path, method='GET', body) {
 }
 function status(message, error=false) { $('status').textContent=message; $('status').className='notice'+(error?' error':''); }
 async function refresh() {
-  if(refreshing) return; refreshing=true;
+  // A change made while a refresh is running (a new filter) must not be lost: refresh once more afterwards.
+  if(refreshing) {refreshAgain=true;return;} refreshing=true;
   try {
-    const [stats,jobs,schedules] = await Promise.all([api('/stats'),api(`/jobs?page=${page}&${$('filter').value ? 'state='+$('filter').value : ''}`),api('/schedules')]);
+    const [stats,jobs,schedules] = await Promise.all([api('/stats'),api(`/jobs?${new URLSearchParams({page,...jobFilter()})}`),api('/schedules')]);
     $('overview').innerHTML=['Pending','Running','Succeeded','DeadLetter','Cancelled'].map(s=>`<article><span>${s==='DeadLetter'?'Dead letter':s}</span><strong>${stats.find(x=>x.state===s)?.count??0}</strong><small>${s==='Running'?'Leased to a worker':s==='DeadLetter'?'Needs attention':'In retained history'}</small></article>`).join('');
-    $('rows').innerHTML=jobs.length?jobs.map(j=>`<tr><td><strong>${esc(j.type)}</strong><small>${esc(j.id)}</small></td><td><span class="badge ${esc(j.state.toLowerCase())}">${esc(j.state)}</span>${j.cancellationRequested?'<small>Cancellation requested</small>':''}${j.errorCode?`<small>${esc(j.errorCode)}</small>`:''}</td><td>${j.attempts} <span class="muted">/ ${j.maxAttempts}</span></td><td>${esc(new Date(j.createdUtc).toLocaleString())}</td><td>${['Pending','Running','Blocked'].includes(j.state)?`<button class="text" data-action="cancel" data-id="${j.id}">Cancel</button>`:['DeadLetter','Cancelled'].includes(j.state)?`<button class="text" data-action="retry" data-id="${j.id}">Retry</button>`:'—'}<button class="text" data-action="details" data-id="${j.id}">Details</button></td></tr>`).join(''):'<tr><td colspan="5" class="empty">No jobs here yet. Dispatch one to get started.</td></tr>';
-    $('page').textContent=`Page ${page+1}`; $('prev').disabled=page===0; $('next').disabled=jobs.length<50;
-    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.type)}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · next ${esc(new Date(s.nextUtc).toLocaleString())}</span><button class="text" data-schedule="${s.id}">Delete</button></div>`).join(''):'<p>No recurring schedules.</p>';
+    $('rows').innerHTML=jobs.length?jobs.map(j=>`<tr><td><strong>${esc(j.type)}</strong><small>${esc(j.id)}</small></td><td><span class="badge ${esc(j.state.toLowerCase())}">${esc(j.state)}</span>${j.cancellationRequested?'<small>Cancellation requested</small>':''}${j.errorCode?`<small>${esc(j.errorCode)}</small>`:''}</td><td>${j.attempts} <span class="muted">/ ${j.maxAttempts}</span></td><td>${esc(new Date(j.createdUtc).toLocaleString())}</td><td>${['Pending','Running','Blocked'].includes(j.state)?`<button class="text" data-action="cancel" data-id="${j.id}">Cancel</button>`:['DeadLetter','Cancelled'].includes(j.state)?`<button class="text" data-action="retry" data-id="${j.id}">Retry</button>`:'—'}<button class="text" data-action="details" data-id="${j.id}">Details</button></td></tr>`).join(''):`<tr><td colspan="5" class="empty">${Object.keys(jobFilter()).length?'No jobs match these filters.':'No jobs here yet. Dispatch one to get started.'}</td></tr>`;
+    $('page').textContent=`Page ${page+1}`; $('prev').disabled=page===0; $('next').disabled=jobs.length<50;$('jobs-retry').disabled=!['DeadLetter','Cancelled'].includes($('filter').value);
+    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.name||s.type)}${s.name?`<small>${esc(s.type)}</small>`:''}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · ${s.enabled?'next '+esc(new Date(s.nextUtc).toLocaleString()):'paused'}${s.deadlineSeconds?' · alert after '+s.deadlineSeconds/60+' min':''} · ${s.maxAttempts===1?'no retry':s.maxAttempts+' attempts'}</span><div><button class="text" data-schedule="${s.id}" data-schedule-action="open">Open</button><button class="text" data-schedule="${s.id}" data-schedule-action="run">Run now</button><button class="text" data-schedule="${s.id}" data-schedule-action="${s.enabled?'pause':'resume'}">${s.enabled?'Pause':'Resume'}</button><button class="text" data-schedule="${s.id}" data-schedule-action="delete">Delete</button></div></div>`).join(''):'<p>No recurring schedules.</p>';
     for(const hook of moduleRefreshHooks) await hook();
     await refreshOperations();
     if(packagesEnabled) await refreshPackages();
@@ -29,35 +30,96 @@ async function refresh() {
     $('updated').textContent='Updated '+new Date().toLocaleTimeString();
     if($('status').textContent.startsWith('Connecting'))status('Control plane connected · persistent job storage');
   } catch(e) {status(e.message,true);} finally {refreshing=false;}
+  if(refreshAgain) {refreshAgain=false;await refresh();}
 }
 async function act(fn, message) {try{await fn();status(message);await refresh();}catch(e){status(e.message,true);}}
 $('dispatch').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),maxAttempts:Number($('attempts').value),delaySeconds:Number($('delay').value),idempotencyKey:$('key').value||null,queue:$('job-queue').value,priority:Number($('job-priority').value)}),'Job accepted.');};
-$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value}),'Schedule created.');};
+$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value,name:$('schedule-name').value||null,deadlineSeconds:minutes('schedule-deadline'),maxAttempts:Number($('schedule-attempts').value)}),'Schedule created.');};
 $('rows').onclick=e=>{const b=e.target.closest('[data-action]');if(!b)return;
-  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,logs,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/logs`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);showWaits(b.dataset.id,job.type==='runner.flow'?await api(`/flow-runs/${b.dataset.id}/waits`).catch(()=>[]):[]);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts,logs},null,2);$('job-detail').showModal();},'Job details loaded.');
+  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts},null,2);$('job-detail').showModal();followLog(job);document.dispatchEvent(new CustomEvent('runner:job-detail',{detail:job}));},'Job details loaded.');
   else act(()=>api(`/jobs/${b.dataset.id}/${b.dataset.action}`,'POST'),'Operation accepted.');
 };
-$('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(b&&confirm('Delete this schedule?'))act(()=>api(`/schedules/${b.dataset.schedule}`,'DELETE'),'Schedule deleted.');};
+$('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(!b)return;const id=b.dataset.schedule,action=b.dataset.scheduleAction;
+  if(action==='open')act(()=>openSchedule(id),'Schedule loaded.');
+  else if(action==='run')act(()=>api(`/schedules/${id}/run`,'POST'),'Job queued. The regular timetable is unchanged.');
+  else if(action==='delete'){if(confirm('Delete this schedule and its run history?'))act(()=>api(`/schedules/${id}`,'DELETE'),'Schedule deleted.');}
+  else act(()=>api(`/schedules/${id}/enabled`,'POST',{enabled:action==='resume'}),action==='resume'?'Schedule resumed.':'Schedule paused.');};
+const minutes=id=>$(id).value===''?null:Math.round(Number($(id).value)*60);
+// ---- Schedule details: edit form, next occurrences and run history ----
+let openedSchedule=null,runPage=0;
+async function loadRuns() {
+  const {schedule,upcoming,runs}=await api(`/schedules/${openedSchedule.id}?page=${runPage}`);
+  $('schedule-upcoming').textContent=schedule.enabled?'Next: '+upcoming.map(x=>new Date(x).toLocaleString()).join(' · '):'Paused. No upcoming runs.';
+  $('schedule-runs').innerHTML=runs.map(r=>`<tr><td>${esc(new Date(r.dueUtc).toLocaleString())}${r.manual?'<small>Run now</small>':''}</td><td><span class="badge ${esc(r.outcome.toLowerCase())}">${esc({NotStarted:'Not started',Expired:'Job removed by retention'}[r.outcome]||r.outcome)}</span>${r.missed?'<small class="missed">Missed its deadline</small>':''}${r.errorCode?`<small>${esc(r.errorCode)}</small>`:''}</td><td>${r.finishedUtc?esc(new Date(r.finishedUtc).toLocaleString()):'—'}</td><td>${r.durationMilliseconds==null?'—':Math.round(r.durationMilliseconds)+' ms'}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">No runs recorded yet.</td></tr>';
+  $('runs-page').textContent=`Page ${runPage+1}`;$('runs-prev').disabled=runPage===0;$('runs-next').disabled=runs.length<20;
+  return schedule;
+}
+async function openSchedule(id) {
+  openedSchedule={id};runPage=0;const s=openedSchedule=await loadRuns();
+  $('schedule-detail-title').textContent=s.name||s.type;$('schedule-edit-status').textContent='';
+  $('edit-name').value=s.name??'';$('edit-deadline').value=s.deadlineSeconds?s.deadlineSeconds/60:'';$('edit-cron').value=s.cron??'';$('edit-interval').value=s.intervalSeconds;
+  $('edit-timezone').value=s.timeZoneId;$('edit-misfire').value=s.misfirePolicy;$('edit-attempts').value=s.maxAttempts;$('edit-payload').value=JSON.stringify(JSON.parse(s.payload),null,2);
+  // A module may draw fields for its job type in #edit-fields and keep the JSON box up to date.
+  $('edit-fields').hidden=true;$('edit-fields').replaceChildren();$('edit-fields').oninput=null;$('edit-payload').closest('label').hidden=false;
+  document.dispatchEvent(new CustomEvent('runner:schedule-detail',{detail:{schedule:s,box:$('edit-fields'),json:$('edit-payload')}}));
+  if(!$('schedule-detail').open)$('schedule-detail').showModal();
+}
+$('schedule-edit').onsubmit=async e=>{e.preventDefault();const box=$('schedule-edit-status');
+  try {
+    const s=openedSchedule;
+    await api(`/schedules/${s.id}`,'PUT',{revision:s.revision,name:$('edit-name').value||null,payload:JSON.parse($('edit-payload').value),cron:$('edit-cron').value||null,
+      intervalSeconds:Number($('edit-interval').value),timeZoneId:$('edit-timezone').value,misfirePolicy:$('edit-misfire').value,deadlineSeconds:minutes('edit-deadline'),maxAttempts:Number($('edit-attempts').value)});
+    await openSchedule(s.id);box.textContent='Saved.';box.className='';await refresh();
+  } catch(error){box.textContent=error.message;box.className='missed';}
+};
+$('close-schedule').onclick=()=>$('schedule-detail').close();
+$('runs-prev').onclick=()=>{runPage=Math.max(0,runPage-1);act(loadRuns,'Run history loaded.');};
+$('runs-next').onclick=()=>{runPage++;act(loadRuns,'Run history loaded.');};
+// ---- Job filters and bulk retry: both use the same filter ----
+function jobFilter() {
+  const f={state:$('filter').value,type:$('filter-type').value.trim(),queue:$('filter-queue').value.trim(),errorCode:$('filter-error').value.trim()};
+  for(const [key,id] of [['from','filter-from'],['to','filter-to']])if($(id).value)f[key]=new Date($(id).value).toISOString();
+  return Object.fromEntries(Object.entries(f).filter(([,v])=>v));
+}
+$('job-filters').onchange=()=>{page=0;refresh();};
+$('filter-clear').onclick=()=>{$('filter').value='';for(const input of $('job-filters').querySelectorAll('input'))input.value='';page=0;refresh();};
+$('jobs-retry').onclick=async()=>{const filter=jobFilter();
+  const described=Object.entries(filter).map(([k,v])=>`${k}: ${v}`).join('\n');
+  if(!confirm(`Retry every job that matches this filter, on all pages (up to 1000 at a time)?\n\n${described}`))return;
+  try{const r=await api('/jobs/bulk-retry','POST',filter);await refresh();
+    status(`${r.processed} jobs queued again.${r.remaining?` ${r.remaining} still match; retry again when there is capacity.`:''}${r.queueDeliveries?` ${r.queueDeliveries} queue deliveries were left out; requeue them on the Queues screen.`:''}`);
+  }catch(e){status(e.message,true);}};
 $('filter').onchange=()=>{page=0;refresh();}; $('prev').onclick=()=>{page=Math.max(0,page-1);refresh();}; $('next').onclick=()=>{page++;refresh();};
 $('logout').onclick=()=>act(async()=>{await api('/logout','POST');location.href='/login';},'Signed out.');
 api('/handlers').then(h=>{$('handler').innerHTML=h.map(x=>`<option>${esc(x)}</option>`).join('');if(h.includes('sample.echo'))$('handler').value='sample.echo';return refresh();}).catch(e=>status(e.message,true));
 setInterval(()=>{if(!document.hidden)refresh();},15000);
 
 $('close-detail').onclick=()=>$('job-detail').close();
-$('job-detail').addEventListener('close',()=>{$('job-why').hidden=true;$('job-waits').hidden=true;});
+// The job log as readable lines. While the job runs, new entries are read every two seconds until the dialog closes.
+let logRun=0;
+async function followLog(job) {
+  const run=++logRun,box=$('job-log'),current=()=>run===logRun&&$('job-detail').open;let page=0,done='';
+  $('job-log-box').hidden=false;box.textContent='Loading…';
+  try {
+    for(let state=job.state;;) {
+      const rows=await api(`/jobs/${job.id}/logs?page=${page}`);if(!current())return;
+      const text=rows.map(x=>`${new Date(x.timestampUtc).toLocaleTimeString()} ${x.level==='Information'?'':x.level.toUpperCase()+' '}${x.message}\n`).join('');
+      const atEnd=box.scrollTop+box.clientHeight>=box.scrollHeight-30;
+      box.textContent=done+text||'No log entries.';if(atEnd)box.scrollTop=box.scrollHeight;
+      if(rows.length===100){done+=text;page++;continue;}
+      if(state!=='Running'&&state!=='Pending')return;
+      await new Promise(next=>setTimeout(next,2000));if(!current())return;
+      state=(await api(`/jobs/${job.id}`)).state;if(!current())return;
+    }
+  } catch(e) { if(current())box.textContent+=`\nThe log could not be read: ${e.message}`; }
+}
+// Modules add job-specific controls to #job-extra on 'runner:job-detail'; the box is emptied when the dialog closes.
+$('job-detail').addEventListener('close',()=>{logRun++;$('job-log-box').hidden=true;$('job-why').hidden=true;$('job-extra').hidden=true;$('job-extra').replaceChildren();});
 // "Why isn't it running?" banner: text only (never innerHTML); extra blockers listed under the first.
 function showWhy(why){if(!why){$('job-why').hidden=true;return;}const box=$('job-why'),category={finished:'finished',running:'running',lease_expired:'running',ready:'waiting',not_due:'waiting',waiting_for_dependency:'waiting'}[why.code]||'blocked';
   box.className='why why-'+category;$('job-why-message').textContent=why.message;const list=$('job-why-blockers');list.replaceChildren();
   if(why.blockers.length>1)for(const blocker of why.blockers.slice(1)){const li=document.createElement('li');li.textContent=blocker.message;list.append(li);}
   box.hidden=false;}
-
-// Open approvals of a flow run: Operators answer the waiting step; the decision travels as the signal payload.
-function showWaits(jobId,waits){const box=$('job-waits');box.replaceChildren();
-  for(const wait of waits){const row=document.createElement('div'),text=document.createElement('strong');text.textContent=`Step "${wait.path}" waits for a decision until ${new Date(wait.timeoutUtc).toLocaleString()}`;row.append(text,' ');
-    if(sessionRoles?.includes('Operator'))for(const [label,decision] of [['Approve','approve'],['Reject','reject']]){const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=label;
-      button.onclick=()=>act(async()=>{await api(`/flow-runs/${jobId}/signals/${encodeURIComponent(wait.signal)}`,'POST',{decision});$('job-detail').close();},`Decision sent: ${label.toLowerCase()}.`);row.append(button,' ');}
-    box.append(row);}
-  box.hidden=!waits.length;}
 
 async function refreshOperations() {
   const [report,alerts]=await Promise.all([api('/reports/summary?hours=24'),api(`/alerts?page=${alertPage}`)]);
@@ -95,7 +157,7 @@ $('package-install').onsubmit=e=>{e.preventDefault();act(async()=>{
     const form=new FormData();form.append('packageId',$('package-id').value);form.append('version',$('package-version').value);
     form.append('entryAssembly',$('package-entry').value);form.append('entryType',$('package-entry-type').value);
     for(const entry of packageFiles)form.append('files',entry.file,entry.path);
-    const installed=await uploadPackage(form);selectedPackage=installed.packageId;selectedPackageVersion=null;$('package-selected').value='';versionPage=0;
+    const installed=await uploadPackage(form);selectedPackage=installed.packageId;selectedPackageVersion=null;$('package-selected').value='';await loadPayloadForm();versionPage=0;
     $('package-feedback').textContent=`Installed ${installed.packageId} v${installed.version}. Activate a version below to enable execution.`;
   } catch(error){$('package-feedback').textContent=error.message;throw error;}
   finally{$('package-install-button').disabled=false;}
@@ -121,14 +183,52 @@ async function refreshPackageVersions() {
   $('package-run').disabled=!channel.enabled||!selectedPackageVersion;$('package-schedule').disabled=$('package-run').disabled;
 }
 $('package-list').onclick=e=>{const b=e.target.closest('[data-package]');if(!b)return;act(async()=>{
-  if(selectedPackage!==b.dataset.package){selectedPackageVersion=null;$('package-selected').value='';}
+  if(selectedPackage!==b.dataset.package){selectedPackageVersion=null;$('package-selected').value='';await loadPayloadForm();}
   selectedPackage=b.dataset.package;versionPage=0;
   if(b.dataset.packageAction==='disable') {const channel=await currentChannel();await api(`/packages/${encodeURIComponent(selectedPackage)}/activation`,'POST',{version:channel.activeVersion,enabled:false,revision:channel.revision});}
 },'Package registry updated.');};
 $('package-version-rows').onclick=e=>{const b=e.target.closest('[data-version]');if(!b)return;act(async()=>{
   if(b.dataset.versionAction==='select'){selectedPackageVersion=b.dataset.version;$('package-selected').value=`${selectedPackage} · v${selectedPackageVersion}`;$('package-feedback').textContent=`Active: ${selectedPackage} v${selectedPackageVersion}. New jobs can run immediately.`;}
   else{const channel=await currentChannel();await api(`/packages/${encodeURIComponent(selectedPackage)}/activation`,'POST',{version:b.dataset.version,enabled:true,revision:channel.revision});selectedPackageVersion=b.dataset.version;$('package-selected').value=`${selectedPackage} · v${selectedPackageVersion}`;$('package-feedback').textContent=`Active: ${selectedPackage} v${selectedPackageVersion}. New jobs can run immediately.`;}
+  await loadPayloadForm();
 },'Package selection updated.');};
+// ---- Payload form drawn from the version's payloadSchema; the JSON box stays the value that is sent ----
+let payloadFields=[];
+const toLocalInput=iso=>{const d=new Date(iso);return isNaN(d)?'':new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,16);};
+async function loadPayloadForm() {
+  const box=$('package-fields');box.replaceChildren();box.hidden=true;payloadFields=[];
+  if(!selectedPackage||!selectedPackageVersion)return;
+  const {payloadSchema:schema}=await api(`/packages/${encodeURIComponent(selectedPackage)}/versions/${encodeURIComponent(selectedPackageVersion)}/schema`);
+  if(!schema?.properties)return;
+  const required=new Set(schema.required||[]),start={};
+  for(const [name,rule] of Object.entries(schema.properties)) {
+    const label=document.createElement('label');label.append((rule.title||name)+(required.has(name)?' · required':''));
+    const choices=rule.enum||(rule.type==='boolean'?[true,false]:null),input=document.createElement(choices?'select':'input');
+    if(choices){input.append(new Option('—',''));for(const c of choices)input.append(new Option(String(c),JSON.stringify(c)));}
+    else {
+      input.type=rule.type==='string'?({date:'date','date-time':'datetime-local'}[rule.format]||'text'):'number';
+      if(input.type==='number'){input.step=rule.type==='integer'?'1':'any';if(rule.minimum!==undefined)input.min=rule.minimum;if(rule.maximum!==undefined)input.max=rule.maximum;}
+      if(rule.maxLength!==undefined&&input.type==='text')input.maxLength=rule.maxLength;
+    }
+    input.dataset.field=name;label.append(input);
+    if(rule.description){const hint=document.createElement('small');hint.textContent=rule.description;label.append(hint);}
+    box.append(label);payloadFields.push({name,rule,input,choices});
+    if(rule.default!==undefined)start[name]=rule.default;
+  }
+  box.hidden=false;$('package-payload').value=JSON.stringify(start,null,2);fillPayloadForm();
+}
+function fillPayloadForm() {
+  let payload;try{payload=JSON.parse($('package-payload').value);}catch{return;}
+  for(const {name,rule,input,choices} of payloadFields){const v=payload?.[name];
+    input.value=v===undefined||v===null?'':choices?JSON.stringify(v):rule.format==='date-time'?toLocalInput(v):v;}
+}
+$('package-payload').oninput=fillPayloadForm;
+$('package-fields').oninput=e=>{const f=payloadFields.find(x=>x.input===e.target);if(!f)return;
+  let payload;try{payload=JSON.parse($('package-payload').value)||{};}catch{payload={};}
+  const v=f.input.value;
+  if(v==='')delete payload[f.name];
+  else payload[f.name]=f.choices?JSON.parse(v):f.rule.type!=='string'?Number(v):f.rule.format==='date-time'?new Date(v).toISOString():v;
+  $('package-payload').value=JSON.stringify(payload,null,2);};
 function packageJobPayload() {
   if(!selectedPackage||!selectedPackageVersion)throw Error('Select an installed version first.');
   return {packageId:selectedPackage,version:selectedPackageVersion,payload:JSON.parse($('package-payload').value)};
@@ -160,7 +260,7 @@ function applyPermissions() {
     const needed=['package-install','register-function','flow-form','integration-form'].includes(form.id)?admin:operator;
     if(!needed)for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;
   }
-  for(const selector of ['[data-action="cancel"]','[data-action="retry"]','[data-alert]','#package-run','#package-schedule','#run-function'])
+  for(const selector of ['[data-action="cancel"]','[data-action="retry"]','[data-schedule]:not([data-schedule-action="open"])','#jobs-retry','[data-alert]','#package-run','#package-schedule','#run-function'])
     if(!operator)for(const button of document.querySelectorAll(selector))button.disabled=true;
   for(const selector of ['[data-node-drain]','[data-package-action="disable"]','[data-version-action="activate"]','[data-function-action="enable"]','[data-function-action="disable"]','#package-mode-save','#package-mode','#package-limit','#audit-refresh'])
     if(!admin)for(const button of document.querySelectorAll(selector))button.disabled=true;

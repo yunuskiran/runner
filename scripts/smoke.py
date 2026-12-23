@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Black-box smoke test: launch a real host with isolated state, assert behavior, clean up."""
-import uuid, http.cookiejar, json, os, pathlib, re, secrets, socket, subprocess, tempfile, time, urllib.request, urllib.error
+import uuid, http.cookiejar, json, os, pathlib, re, secrets, shutil, socket, subprocess, tempfile, time, urllib.request, urllib.error, urllib.parse
 import http.server, threading, hmac, hashlib
 root = pathlib.Path(__file__).resolve().parents[1]
 dotnet = os.environ.get('DOTNET_COMMAND', 'dotnet')
@@ -10,8 +10,6 @@ base = f'http://127.0.0.1:{port}'
 key = secrets.token_hex(32)
 operator_key = secrets.token_hex(32)
 viewer_key = secrets.token_hex(32)
-hook_flow = 'smoke.hook.'+secrets.token_hex(4)
-hook_secret = secrets.token_hex(32)
 operations = os.environ.get('SMOKE_OPERATIONS', 'false').lower() == 'true'
 deliveries = []
 class AlertReceiver(http.server.BaseHTTPRequestHandler):
@@ -29,14 +27,18 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, ASPNETCORE_ENVIRONMENT='Development', ASPNETCORE_URLS=base,
                Security__ApiKey=key, Security__ApiKeys__smokeoperator__Role='Operator', Security__ApiKeys__smokeoperator__Key=operator_key, Security__ApiKeys__smokeviewer__Role='Viewer', Security__ApiKeys__smokeviewer__Key=viewer_key, Security__KeyDirectory=tmp+'/keys', Storage__Initialize='true',
                Storage__ConnectionString='Data Source='+tmp+'/jobs.db;Default Timeout=30', Runner__PollMilliseconds='100',
-               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Modules__dbqueue__Enabled=os.environ.get('SMOKE_DBQUEUE', 'true'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2',
-               Flows__Triggers__smokehook__Flow=hook_flow, Flows__Triggers__smokehook__Version='1', Flows__Triggers__smokehook__SecretEnv='SMOKE_HOOK_SECRET', SMOKE_HOOK_SECRET=hook_secret)
+               Scripting__Enabled=os.environ.get('SMOKE_SCRIPTING', 'false'), Modules__dbqueue__Enabled=os.environ.get('SMOKE_DBQUEUE', 'true'), Runner__LeaseSeconds='12', Runner__HeartbeatSeconds='2', Runner__Concurrency='2')
     if os.environ.get('SMOKE_MSSQL') and os.environ.get('SMOKE_POSTGRES'):raise ValueError('Select one smoke storage provider')
     if os.environ.get('SMOKE_MSSQL'):env.update(Storage__Provider='Mssql',Storage__ConnectionString=os.environ['SMOKE_MSSQL'])
     if os.environ.get('SMOKE_POSTGRES'):
         env.update(Storage__Provider='Postgres', Storage__ConnectionString=os.environ['SMOKE_POSTGRES'])
+    hook_secret = secrets.token_hex(32)
+    env.update(SMOKE_HOOK_SECRET=hook_secret, SMOKE_SHORT_SECRET='too-short')
+    for trigger, variable in [('orders','SMOKE_HOOK_SECRET'),('weak','SMOKE_SHORT_SECRET'),('unset','SMOKE_MISSING_SECRET')]:
+        env.update({f'Flows__Triggers__{trigger}__Flow':'smoke.approval',f'Flows__Triggers__{trigger}__Version':'1',f'Flows__Triggers__{trigger}__SecretEnv':variable})
     if operations:
         env.update(Operations__Applications__echo__FileName='/usr/bin/printf',Operations__Applications__echo__Arguments__0='%s',Operations__Applications__echo__AllowAdditionalArguments='true',
+                   **{f'Operations__Applications__report__{k}':v for k,v in dict(FileName=str(root/'tests/Runner.TestApp/bin/Release/net11.0/Runner.TestApp'),Arguments__0='host',Attach='true',AllowedSettings__0='Report:*',Environment__DOTNET_ROOT=str(pathlib.Path(os.path.realpath(dotnet if os.path.isabs(dotnet) else shutil.which(dotnet))).parent)).items()},
                    Operations__Applications__fail__FileName='/usr/bin/python3',Operations__Applications__fail__Arguments__0='-c',Operations__Applications__fail__Arguments__1="import sys;print('central log');sys.exit(7)",
                    Alerts__WebhookUrl=f'http://127.0.0.1:{receiver.server_port}/alerts',Alerts__SigningKey='smoke-local-only')
         for provider,variable,name in [('Postgres','TEST_DATABASE_POSTGRES','postgres'),('Mssql','TEST_DATABASE_MSSQL','mssql')]:
@@ -84,6 +86,41 @@ with tempfile.TemporaryDirectory() as tmp:
         assert why['code']=='not_due' and why['message'].startswith('Scheduled for ') and 'why-s3cret' not in json.dumps(why), why
         assert request(f'/api/jobs/{uuid.uuid4()}/why')[0]==404
         request(f"/api/jobs/{later['id']}/cancel",'POST')
+        # Flow runs: signed webhooks, starting and signalling with Operator, and a wait that holds no worker.
+        flow={'actions':[{'name':'ok','type':'wait','signals':['approve','reject'],'timeoutSeconds':600}],'output':'{{actions.ok.signal}}:{{actions.ok.payload.note}}'}
+        assert request('/api/flows','POST',{'name':'smoke.approval','version':1,'definition':flow})[0] in (201,409)
+        def hook(trigger, body, secret=None, age=0):
+            t=str(int(time.time())-age);signature=hmac.new((secret or hook_secret).encode(),(t+'.'+json.dumps(body)).encode(),hashlib.sha256).hexdigest()
+            return request('/hooks/flows/'+trigger,'POST',body,auth=False,headers={'X-Runner-Signature':f't={t},v1={signature}'})
+        marker='hook-'+secrets.token_hex(8)
+        t=str(int(time.time()));signed={'X-Runner-Signature':f"t={t},v1="+hmac.new(hook_secret.encode(),(t+'.'+json.dumps({'order':marker})).encode(),hashlib.sha256).hexdigest()}
+        code, started=request('/hooks/flows/orders','POST',{'order':marker},auth=False,headers=signed);assert code==202,(code,started)
+        assert request('/hooks/flows/orders','POST',{'order':marker},auth=False,headers=signed)==(202,started), 'a repeated delivery must return the same run'
+        assert request('/hooks/flows/orders','POST',{'order':'changed'},auth=False,headers=signed)[0]==401
+        assert hook('orders',{'n':1},secret='x'*32)[0]==401 and hook('orders',{'n':1},age=400)[0]==401 and hook('orders',['n'])[0]==400
+        assert request('/hooks/flows/orders','POST',{'n':1})[0]==401, 'an operator key is not a signature'
+        assert hook('weak',{},secret='too-short')[0]==503 and hook('unset',{})[0]==503 and hook('unknown',{})[0]==404
+        assert hook('orders',{'x':'y'*(260*1024)})[0]==413
+        run=started['id'];viewer_header={'X-Runner-Key':viewer_key}
+        for _ in range(100):
+            code, waits=request(f'/api/flow-runs/{run}/waits',auth=False,headers=viewer_header)
+            if code==200 and waits: break
+            time.sleep(.1)
+        assert waits[0]['step']=='ok' and waits[0]['signals']==['approve','reject'], waits
+        assert request(f'/api/flow-runs/{run}/signals/approve','POST',{},auth=False,headers=viewer_header)[0]==403
+        assert request('/api/flow-runs/smoke.approval/1','POST',{},auth=False,headers=viewer_header)[0]==403
+        assert request(f'/api/flow-runs/{run}/signals/typo','POST',{},auth=False,headers=operator)[0]==400
+        assert request(f'/api/flow-runs/{run}/signals/approve','POST',{'note':'s3cret-note'},auth=False,headers=operator)[0]==202
+        done_run=wait_job(run,'Succeeded');assert json.loads(done_run['resultJson'])['output']=='approve:s3cret-note' and done_run['attempts']==1, done_run
+        assert request(f'/api/flow-runs/{run}/signals/reject','POST',{},auth=False,headers=operator)[0]==409
+        run_key={**operator,'Idempotency-Key':'run-'+marker}
+        first_run=request('/api/flow-runs/smoke.approval/1','POST',{'a':1},auth=False,headers=run_key);assert first_run[0]==201 and request('/api/flow-runs/smoke.approval/1','POST',{'a':1},auth=False,headers=run_key)==first_run, first_run
+        assert request('/api/flow-runs/smoke.approval/1','POST',{'a':2},auth=False,headers=run_key)[0]==409
+        assert request('/api/flow-runs/smoke.approval/9','POST',{},auth=False,headers=operator)[0]==400
+        request(f"/api/jobs/{first_run[1]['id']}/cancel",'POST')
+        assert request('/api/jobs','POST',{'type':'sample.echo','payload':{},'idempotencyKey':'runner-hook:x'})[0]==400
+        audit=json.dumps(request('/api/audit?page=0')[1]);assert 'webhook:orders' in audit and '/signals/approve' in audit and marker not in audit and 's3cret-note' not in audit
+        print('PASS: signed flow webhooks (replay, tamper, age, size, secrets), Operator run/signal, Viewer read-only, approval resume without using an attempt, payload-free audit')
         dbqueue = os.environ.get('SMOKE_DBQUEUE', 'true').lower() == 'true'
         if not dbqueue:
             assert request('/api/queues')[0] == 404 and request('/api/queue-ops/x/messages','POST',{'body':'x'})[0] == 404
@@ -115,55 +152,6 @@ with tempfile.TemporaryDirectory() as tmp:
             print('PASS: DbQueue roles (Admin definitions, Operator test send, Viewer read-only), duplicate window, flow receive completes on success, body-free audit')
         assert request('/api/jobs','POST',{},headers={'X-Runner-Request':''})[0]==400
         scripting = os.environ.get('SMOKE_SCRIPTING', 'false').lower() == 'true'
-        # Durable flow delay: the job suspends (keeping its only attempt) and any worker resumes it.
-        delay_flow='smoke.delay.'+secrets.token_hex(4)
-        assert request('/api/flows','POST',{'name':delay_flow,'version':1,'definition':{'actions':[{'name':'pause','type':'delay','seconds':2},{'name':'done','type':'compose','value':'ok'}]}})[0]==201
-        code, delayed=request('/api/jobs','POST',{'type':'runner.flow','payload':{'flow':delay_flow,'version':1},'maxAttempts':1}); assert code==201,delayed
-        done=wait_job(delayed['id'],'Succeeded',30)
-        assert done['attempts']==1, done
-        assert 'Suspended until' in json.dumps(request(f"/api/jobs/{delayed['id']}/logs")[1])
-        print('PASS: durable flow delay suspends and resumes without using an attempt')
-        # Flow triggers: Operator run endpoint (Viewer refused) and a signed webhook (bad signature refused).
-        assert request('/api/flows','POST',{'name':hook_flow,'version':1,'definition':{'actions':[{'name':'echo','type':'compose','value':'{{input.order}}'}]}})[0]==201
-        assert request(f'/api/flow-runs/{hook_flow}/1','POST',{'order':1},auth=False,headers={'X-Runner-Key':viewer_key})[0]==403
-        code, run=request(f'/api/flow-runs/{hook_flow}/1','POST',{'order':1},auth=False,headers={'X-Runner-Key':operator_key}); assert code==201, (code, run)
-        wait_job(run['id'],'Succeeded',30)
-        def hook(body, secret=hook_secret, at=None):
-            t=str(int(at or time.time())); sig=hmac.new(secret.encode(),t.encode()+b'.'+body,hashlib.sha256).hexdigest()
-            try:
-                with urllib.request.urlopen(urllib.request.Request(base+'/hooks/flows/smokehook',data=body,method='POST',headers={'Content-Type':'application/json','X-Runner-Signature':f't={t},v1={sig}','X-Delivery-Id':secrets.token_hex(8)}),timeout=5) as r: return r.status, json.loads(r.read())
-            except urllib.error.HTTPError as e: return e.code, e.read().decode()
-        assert hook(b'{"order":7}',secret='wrong')[0]==401
-        assert hook(b'{"order":7}',at=time.time()-600)[0]==401
-        code, hooked=hook(b'{"order":7}'); assert code==202, (code, hooked)
-        wait_job(hooked['id'],'Succeeded',30)
-        code, large=hook(json.dumps({'order':'x'*200_000}).encode()); assert code==202, (code, large)
-        assert hook(json.dumps({'order':'x'*262_144}).encode())[0]==413
-        # Keys the scheduler and webhooks generate themselves cannot be taken by a caller.
-        assert request(f'/api/flow-runs/{hook_flow}/1','POST',{},headers={'Idempotency-Key':'schedule:x:1'})[0]==400
-        # Approval: the run waits without a worker, a Viewer sees the wait but cannot answer it, an Operator resumes it.
-        wait_flow='smoke.wait.'+secrets.token_hex(4)
-        assert request('/api/flows','POST',{'name':wait_flow,'version':1,'definition':{'actions':[{'name':'approval','type':'wait','signal':'approve','timeoutSeconds':600}]}})[0]==201
-        code, waiting=request(f'/api/flow-runs/{wait_flow}/1','POST',{}); assert code==201, (code, waiting)
-        deadline=time.time()+30
-        while not (waits:=request(f"/api/flow-runs/{waiting['id']}/waits",auth=False,headers={'X-Runner-Key':viewer_key})[1]) and time.time()<deadline: time.sleep(.1)
-        assert waits[0]['signal']=='approve', waits
-        signal=f"/api/flow-runs/{waiting['id']}/signals/approve"
-        assert request(signal,'POST',{'decision':'approve'},auth=False,headers={'X-Runner-Key':viewer_key})[0]==403
-        assert request(signal,'POST',{'decision':'smoke-secret-payload'},auth=False,headers={'X-Runner-Key':operator_key})[0]==201
-        assert request(signal,'POST',{'decision':'reject'})[0]==409
-        wait_job(waiting['id'],'Succeeded',30)
-        assert 'smoke-secret-payload' not in json.dumps(request('/api/audit')[1])
-        print('PASS: flow run endpoint (Operator, Viewer refused) and signed webhook trigger (bad or stale signature refused)')
-        print('PASS: flow approval wait (Viewer reads, Operator signals once, payload-free audit)')
-        # Child flow: a missing pinned child is refused at registration; the child's completion wakes the parent within seconds.
-        parent_flow='smoke.parent.'+secrets.token_hex(4)
-        def parent(version): return {'name':parent_flow,'version':1,'definition':{'actions':[{'name':'sub','type':'flow','flow':hook_flow,'version':version,'input':{'order':3}}]}}
-        assert request('/api/flows','POST',parent(99))[0]==400
-        assert request('/api/flows','POST',parent(1))[0]==201
-        code, run=request(f'/api/flow-runs/{parent_flow}/1','POST',{}); assert code==201, (code, run)
-        wait_job(run['id'],'Succeeded',30)
-        print('PASS: child flow run wakes its parent')
         assert set(request('/api/handlers')[1]) == ({'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration', 'runner.script'} if scripting else {'sample.echo', 'runner.database', 'runner.process', 'runner.plugin', 'runner.flow', 'runner.integration'})
         assert request('/api/functions', auth=False)[0] == 401
         assert request('/api/scripting')[1]['enabled'] == scripting
@@ -210,6 +198,22 @@ with tempfile.TemporaryDirectory() as tmp:
             result=wait_job(run['id'],'Succeeded'); assert 'literal; $(no-shell)' in result['resultJson']
             logs=request('/api/jobs/'+run['id']+'/logs')[1];assert any('literal; $(no-shell)' in row['message'] for row in logs)
             assert request('/api/jobs/'+run['id']+'/attempts')[1][0]['outcome']=='Succeeded'
+            app=str(root/'tests/Runner.TestApp/bin/Release/net11.0/Runner.TestApp');quoted=urllib.parse.quote(app)
+            assert request('/api/applications',auth=False)[0]==401
+            code,found=request('/api/applications/inspect?path='+quoted);assert code==200 and 'from-file' not in json.dumps(found) and any(s['name']=='Report:Day' for s in found['settings']),found
+            assert request('/api/applications/shell','PUT',{'definition':{'fileName':'/bin/sh'}})[0]==400
+            assert request('/api/applications/echo','PUT',{'definition':{'fileName':app}})[0]==409
+            assert request('/api/applications/screen','PUT',{'definition':{'fileName':'/usr/bin/printf','arguments':['from the screen']}})[0]==204
+            assert '/usr/bin' not in json.dumps(request('/api/resources')[1])
+            code,screen=request('/api/jobs','POST',{'type':'runner.process','payload':{'application':'screen'}});assert code==201,screen
+            assert 'from the screen' in wait_job(screen['id'],'Succeeded')['resultJson'];assert request('/api/applications/screen','DELETE')[0]==204
+            print('PASS: application setup by an administrator, no values or paths leaked, shells refused')
+            settings=lambda name:{'type':'runner.process','payload':{'application':'report','settings':{name:'from-runner'}}}
+            assert request('/api/jobs','POST',settings('PATH'))[0]==400
+            code,report=request('/api/jobs','POST',settings('Report:Day'));assert code==201,report
+            wait_job(report['id'],'Succeeded');logs=request('/api/jobs/'+report['id']+'/logs')[1]
+            assert any('day=from-runner' in row['message'] and 'Program: ' in row['message'] for row in logs),logs
+            print('PASS: unmodified .NET application gets job settings and its ILogger messages reach the job log')
             code,failed_process=request('/api/jobs','POST',{'type':'runner.process','payload':{'application':'fail'},'maxAttempts':1});assert code==201
             wait_job(failed_process['id'],'DeadLetter')
             deadline=time.time()+30

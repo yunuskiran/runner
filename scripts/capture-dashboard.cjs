@@ -54,7 +54,7 @@ const path=require('node:path');
     }
     if(resources.applications.some(a=>a.name==='echo')) {
       await page.locator('#process-application').selectOption('echo');
-      await page.locator('#process-arguments').fill('["Report generated successfully"]');
+      await page.locator('#process-parameters [data-arguments]').fill('Report generated successfully');
       await page.locator('#process-submit').click();
       await page.waitForFunction(()=>document.getElementById('status').textContent==='Application run queued.');
     }

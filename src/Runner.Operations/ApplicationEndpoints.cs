@@ -1,0 +1,133 @@
+using System.Text.Json;
+using System.Xml;
+using System.Xml.Linq;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Routing;
+using Microsoft.Extensions.Options;
+using Runner.Engine;
+namespace Runner.Operations;
+
+public sealed record SaveApplication(ApplicationDefinition Definition, int Revision = 0);
+
+/// <summary>Admin-only setup: choose a program on the server, see the names of its settings and store the definition.</summary>
+public static class ApplicationEndpoints
+{
+    private const int MaxEntries = 1000, MaxSettings = 300;
+
+    public static void MapApplications(this RouteGroupBuilder api)
+    {
+        var group = api.MapGroup("/applications");
+        group.MapGet("/", async (ApplicationCatalog catalog, IOptions<OperationOptions> options, CancellationToken ct) => new
+        {
+            configured = options.Value.Applications.Keys.Order(StringComparer.Ordinal),
+            applications = (await catalog.ListAsync(ct)).Select(x => new { x.Name, x.Revision, definition = JsonSerializer.Deserialize<JsonElement>(x.DefinitionJson), installed = Installed(x.DefinitionJson) })
+        });
+        group.MapGet("/browse", (string? path, ApplicationCatalog catalog, IOptions<OperationOptions> options) =>
+        {
+            try { return Browse(path, catalog, options.Value) is { } listing ? Results.Ok(listing) : Results.BadRequest(new { error = "This folder is not available" }); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return Results.BadRequest(new { error = "Runner's user cannot read this folder" }); }
+        });
+        group.MapGet("/inspect", (string path, ApplicationCatalog catalog) =>
+            Path.IsPathFullyQualified(path) && catalog.Permitted(path) && File.Exists(path) ? Results.Ok(Inspect(path)) : Results.BadRequest(new { error = "The program was not found on this server" }));
+        group.MapPut("/{name}", async (string name, SaveApplication input, ApplicationCatalog catalog, ClusterClock clock, HttpContext http, CancellationToken ct) =>
+        {
+            if (input.Definition is null) return Results.BadRequest(new { error = "The definition is incomplete" });
+            if (catalog.Problem(name, input.Definition) is { } error) return Results.BadRequest(new { error });
+            http.Items["RunnerAudit"] = new { application = name, action = input.Revision == 0 ? "create" : "edit", input.Revision };
+            return Result(await catalog.SaveAsync(name, input.Definition, input.Revision, clock.UtcNow, ct));
+        });
+        group.MapDelete("/{name}", async (string name, ApplicationCatalog catalog, CancellationToken ct) => Result(await catalog.DeleteAsync(name, ProcessJobHandler.JobType, ct)));
+    }
+
+    private static IResult Result(ApplicationChange change) => change switch
+    {
+        ApplicationChange.Done => Results.NoContent(),
+        ApplicationChange.NotFound => Results.NotFound(),
+        ApplicationChange.InUse => Results.Conflict(new { error = "A schedule still runs this application. Delete the schedule first." }),
+        ApplicationChange.Configured => Results.Conflict(new { error = "This name is defined in Runner's configuration and cannot be changed here." }),
+        ApplicationChange.Full => Results.Conflict(new { error = $"At most {ApplicationCatalog.MaxApplications} applications can be set up here." }),
+        _ => Results.Conflict(new { error = "The name is already used, or the application changed. Refresh and retry." })
+    };
+
+    private static bool Installed(string json) => File.Exists(JsonSerializer.Deserialize<ApplicationDefinition>(json, JsonSerializerOptions.Web)!.FileName);
+
+    private static object? Browse(string? path, ApplicationCatalog catalog, OperationOptions options)
+    {
+        var server = Environment.MachineName;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            var roots = options.ApplicationFolders.Length > 0 ? options.ApplicationFolders
+                : OperatingSystem.IsWindows() ? DriveInfo.GetDrives().Where(x => x.IsReady).Select(x => x.Name).ToArray() : ["/"];
+            if (roots.Length != 1) return new { server, path = "", parent = (string?)null, folders = roots.Select(x => new { name = x, path = x }), programs = Array.Empty<object>(), truncated = false };
+            path = roots[0];
+        }
+        if (!Path.IsPathFullyQualified(path)) return null;
+        var folder = new DirectoryInfo(Path.GetFullPath(path));
+        if (!catalog.Permitted(folder.FullName) || !folder.Exists) return null;
+        var visible = new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Hidden | FileAttributes.System };
+        var folders = folder.EnumerateDirectories("*", visible).Take(MaxEntries + 1).ToList();
+        var programs = folder.EnumerateFiles("*", visible).Where(IsProgram).Take(MaxEntries + 1).ToList();
+        return new
+        {
+            server, path = folder.FullName,
+            // An empty path is the list of drives or allowed folders.
+            parent = folder.Parent is { } parent && catalog.Permitted(parent.FullName) ? parent.FullName : OperatingSystem.IsWindows() || options.ApplicationFolders.Length > 1 ? "" : null,
+            folders = folders.Take(MaxEntries).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Select(x => new { name = x.Name, path = x.FullName }),
+            programs = programs.Take(MaxEntries).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Select(x => new { name = x.Name, path = x.FullName }),
+            truncated = folders.Count > MaxEntries || programs.Count > MaxEntries
+        };
+    }
+
+    private static bool IsProgram(FileInfo file) => OperatingSystem.IsWindows() ? file.Extension.Equals(".exe", StringComparison.OrdinalIgnoreCase)
+        : file.Extension is not (".dll" or ".so" or ".json" or ".pdb" or ".sh") && (file.UnixFileMode & (UnixFileMode.UserExecute | UnixFileMode.GroupExecute | UnixFileMode.OtherExecute)) != 0;
+
+    /// <summary>Setting names only. Values can be secrets and never leave the server.</summary>
+    private static object Inspect(string path)
+    {
+        var folder = Path.GetDirectoryName(path)!; var stem = path.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? path[..^4] : path;
+        var runtime = ApplicationCommands.TargetMajor(path);
+        var names = new List<string>(); string? file = null, problem = null;
+        foreach (var candidate in new[] { Path.Combine(folder, "appsettings.json"), stem + ".dll.config", stem + ".exe.config" })
+        {
+            if (!File.Exists(candidate)) continue;
+            try
+            {
+                if (new FileInfo(candidate).Length > 1024 * 1024) { problem = Path.GetFileName(candidate) + " is too large to read"; continue; }
+                var found = candidate.EndsWith(".json", StringComparison.Ordinal) ? JsonNames(candidate) : XmlNames(candidate);
+                names = found.Where(x => x.Length <= 200 && ApplicationCommands.SettingName().IsMatch(x)).Distinct(StringComparer.OrdinalIgnoreCase).Take(MaxSettings).ToList();
+                if (names.Count == 0) continue;
+                file = Path.GetFileName(candidate); problem = null; break;
+            }
+            catch (Exception e) when (e is JsonException or XmlException or IOException or UnauthorizedAccessException) { problem = Path.GetFileName(candidate) + " could not be read"; }
+        }
+        return new
+        {
+            name = Path.GetFileName(stem), runtime, canAttach = runtime >= 6, settingsFile = file, problem,
+            settings = names.Select(x => new { name = x, secret = LooksSecret(x) })
+        };
+    }
+
+    private static bool LooksSecret(string name) => new[] { "password", "pwd", "secret", "token", "apikey", "api_key", "api-key", "privatekey", "connectionstring", "credential" }
+        .Any(x => name.Contains(x, StringComparison.OrdinalIgnoreCase));
+
+    private static List<string> JsonNames(string file)
+    {
+        using var json = JsonDocument.Parse(File.ReadAllText(file), new() { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true });
+        var names = new List<string>(); Add(json.RootElement, ""); return names;
+        void Add(JsonElement element, string prefix)
+        {
+            if (element.ValueKind == JsonValueKind.Object) foreach (var item in element.EnumerateObject()) Add(item.Value, prefix.Length == 0 ? item.Name : prefix + ":" + item.Name);
+            else if (element.ValueKind == JsonValueKind.Array) { var i = 0; foreach (var item in element.EnumerateArray()) Add(item, prefix + ":" + i++); }
+            else if (prefix.Length > 0) names.Add(prefix);
+        }
+    }
+
+    private static List<string> XmlNames(string file)
+    {
+        using var reader = XmlReader.Create(file, new() { DtdProcessing = DtdProcessing.Prohibit, XmlResolver = null });
+        var root = XDocument.Load(reader).Root;
+        return [.. (root?.Element("appSettings")?.Elements("add") ?? []).Select(x => (string?)x.Attribute("key")).OfType<string>(),
+            .. (root?.Element("connectionStrings")?.Elements("add") ?? []).Select(x => (string?)x.Attribute("name")).OfType<string>().Select(x => "ConnectionStrings:" + x)];
+    }
+}

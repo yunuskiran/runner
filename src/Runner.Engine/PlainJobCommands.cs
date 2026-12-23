@@ -133,9 +133,9 @@ public static class PlainJobCommands
         return Convert.ToInt32(await command.ExecuteScalarAsync(ct)) == 1;
     }
 
-    private const string JobColumns = "\"Id\",\"WorkflowId\",\"StepKey\",\"Queue\",\"Priority\",\"PriorityUtc\",\"PackageId\",\"PackageVersion\",\"Type\",\"Payload\",\"IdempotencyKey\",\"State\",\"Attempts\",\"MaxAttempts\",\"CreatedUtc\",\"AvailableUtc\",\"FinishedUtc\",\"LeaseUntilUtc\",\"LeaseToken\",\"Worker\",\"CancellationRequested\",\"ErrorCode\",\"ResultJson\"";
-    private const string SqlServerJobColumns = "[Id],[WorkflowId],[StepKey],[Queue],[Priority],[PriorityUtc],[PackageId],[PackageVersion],[Type],[Payload],[IdempotencyKey],[State],[Attempts],[MaxAttempts],[CreatedUtc],[AvailableUtc],[FinishedUtc],[LeaseUntilUtc],[LeaseToken],[Worker],[CancellationRequested],[ErrorCode],[ResultJson]";
-    private const string JobValues = "@id,@workflowId,@stepKey,@queue,@priority,@priorityUtc,@packageId,@packageVersion,@type,@payload,@key,@state,@attempts,@maxAttempts,@created,@available,NULL,NULL,NULL,NULL,@cancel,NULL,NULL";
+    private const string JobColumns = "\"Id\",\"WorkflowId\",\"StepKey\",\"Queue\",\"Priority\",\"PriorityUtc\",\"PackageId\",\"PackageVersion\",\"Type\",\"Payload\",\"IdempotencyKey\",\"State\",\"Attempts\",\"MaxAttempts\",\"CreatedUtc\",\"AvailableUtc\",\"FinishedUtc\",\"LeaseUntilUtc\",\"LeaseToken\",\"Worker\",\"CancellationRequested\",\"ErrorCode\",\"ResultJson\",\"WakeRequested\"";
+    private const string SqlServerJobColumns = "[Id],[WorkflowId],[StepKey],[Queue],[Priority],[PriorityUtc],[PackageId],[PackageVersion],[Type],[Payload],[IdempotencyKey],[State],[Attempts],[MaxAttempts],[CreatedUtc],[AvailableUtc],[FinishedUtc],[LeaseUntilUtc],[LeaseToken],[Worker],[CancellationRequested],[ErrorCode],[ResultJson],[WakeRequested]";
+    private const string JobValues = "@id,@workflowId,@stepKey,@queue,@priority,@priorityUtc,@packageId,@packageVersion,@type,@payload,@key,@state,@attempts,@maxAttempts,@created,@available,NULL,NULL,NULL,NULL,@cancel,NULL,NULL,@wake";
 
     private static readonly string SqlServerEnqueue = $"""
         SET NOCOUNT ON; SET XACT_ABORT ON;
@@ -190,7 +190,7 @@ public static class PlainJobCommands
         Add(command, "packageId", job.PackageId, DbType.String); Add(command, "packageVersion", job.PackageVersion, DbType.String);
         Add(command, "type", job.Type); Add(command, "payload", job.Payload); Add(command, "key", job.IdempotencyKey, DbType.String);
         Add(command, "state", (int)job.State); Add(command, "attempts", job.Attempts); Add(command, "maxAttempts", job.MaxAttempts);
-        Add(command, "created", job.CreatedUtc); Add(command, "available", job.AvailableUtc); Add(command, "cancel", job.CancellationRequested);
+        Add(command, "created", job.CreatedUtc); Add(command, "available", job.AvailableUtc); Add(command, "cancel", job.CancellationRequested); Add(command, "wake", job.WakeRequested);
         Add(command, "limit", limit - 1);
     }
 

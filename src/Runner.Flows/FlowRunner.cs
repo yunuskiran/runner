@@ -1,40 +1,76 @@
+using System.Globalization;
+using System.Runtime.ExceptionServices;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using System.Text.Json.Serialization;
 using Microsoft.EntityFrameworkCore;
 using Runner.Contracts;
 using Runner.Engine;
 namespace Runner.Flows;
 
 /// <summary>
-/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail), waits and child flows are checkpointed
+/// Interprets a flow inside one job attempt. Side-effecting leaf actions (http, database, mail) are checkpointed
 /// with lease-fenced writes, so a retried attempt replays their recorded outputs instead of repeating them. Containers
-/// (condition, foreach) and compose are recomputed deterministically from those outputs. Delivery to external systems
-/// remains at least once: a crash between a side effect and its checkpoint repeats that one action.
+/// (condition, foreach, scope, switch, parallel), variables and compose are recomputed deterministically from those outputs.
+/// Delivery to external systems remains at least once: a crash between a side effect and its checkpoint repeats that one action.
+/// <para>
+/// A step that waits (delay, long retry back-off, wait, child flow) records what it waits for and suspends the job; the run
+/// later starts over and replays up to that step. A failure caught by a scope is recorded too: replaying such a list is
+/// "frozen", meaning it only rebuilds recorded outputs and stops at the first step that never completed.
+/// </para>
 /// </summary>
-public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database, ClusterClock? clusterClock = null, FlowRunStore? store = null)
+public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands database, FlowSignals? signals = null, FlowLauncher? launcher = null, ClusterClock? clock = null)
 {
-    /// <summary>Current UTC time for suspend points; the sampled cluster clock in the host.</summary>
-    public Func<DateTime> Clock { get; init; } = () => clusterClock?.UtcNow ?? DateTime.UtcNow;
-    /// <summary>In-process wait for short retry back-offs (at most <see cref="FlowParser.MaxInProcessBackoffSeconds"/>).</summary>
-    public Func<TimeSpan, CancellationToken, Task> Sleep { get; init; } = Task.Delay;
+    public const int MaxChildDepth = 5;
+    private static readonly TimeSpan ChildPoll = TimeSpan.FromMinutes(5);
     public const int MaxForeachItems = 10000, MaxCheckpointBytes = 256 * 1024;
     private static readonly string[] Checkpointed = ["http", "database", "mail", "wait", "flow"];
-    public const int MaxChildDepth = 5;
-    /// <summary>How often a waiting parent looks at its child when no completion woke it.</summary>
-    public static readonly TimeSpan ChildCheckInterval = TimeSpan.FromMinutes(5);
 
     public async Task<JsonObject> RunAsync(FlowDocument flow, JsonNode? input, JobContext context, CancellationToken ct, int depth = 0)
     {
         IReadOnlyDictionary<string, string> saved = flow.Checkpoints && context.LoadCheckpointsAsync is { } load
             ? await load(ct) : new Dictionary<string, string>();
-        var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context) { Depth = depth };
-        try { await RunListAsync(flow.Actions, new FlowScope(input, context.JobId), "", run, ct); }
-        catch (FlowSuspended suspended) { throw new JobSuspendedException(suspended.ResumeAt, suspended.Path); }
+        var run = new Run(flow.Checkpoints ? context.SaveCheckpointAsync : null, saved, context, clock, depth,
+            flow.All().Any(x => x.Type == "scope"));
+        var scope = new FlowScope(input, context.JobId);
+        try
+        {
+            await RunListAsync(flow.Actions, scope, "", run, false, ct);
+            var result = new JsonObject { ["status"] = "Succeeded", ["executedActions"] = run.Executed, ["replayedActions"] = run.Replayed };
+            if (flow.Output is not null)
+                try { result["output"] = FlowTemplate.Evaluate(flow.Output, scope); }
+                catch (FlowValidationException) { throw new JobExecutionException("flow_output_invalid"); }
+            return result;
+        }
+        catch (FlowSuspended e) { throw new JobSuspendedException(e.ResumeAt, e.Path); }
+        catch (FlowReplayFailed e) { ExceptionDispatchInfo.Throw(e.InnerException!); throw; } // the next attempt replays the same way
+        catch (FlowStepFailed e)
+        {
+            // The next attempt starts retry counters and scopes afresh; completed steps stay completed.
+            if (flow.All().Any(x => x.Type == "scope" || FlowRetry.Of(x) is not null)) await run.SaveAsync($"#epoch{run.Epoch + 1}", new JsonObject(), ct);
+            ExceptionDispatchInfo.Throw(e.InnerException!);
+            throw;
+        }
         finally { await run.StopRenewalsAsync(); }
-        return new JsonObject { ["status"] = "Succeeded", ["executedActions"] = run.Executed, ["replayedActions"] = run.Replayed };
     }
 
-    private sealed class Run(Func<string, string, CancellationToken, Task>? save, IReadOnlyDictionary<string, string> saved, JobContext context)
+    /// <summary>A step gave its slot back until <paramref name="resumeAt"/>. Never caught by a flow's own scopes.</summary>
+    private sealed class FlowSuspended(DateTime resumeAt, string path) : Exception("suspended")
+    { public DateTime ResumeAt => resumeAt; public string Path => path; }
+
+    /// <summary>A step failed with a stable code. The only exception a scope catches; cancellation and storage errors pass through.</summary>
+    private sealed class FlowStepFailed(RunnerOperationException cause, string action) : Exception(cause.Code, cause)
+    { public JsonObject Describe() => new() { ["code"] = cause.Code, ["action"] = action }; }
+
+    /// <summary>A frozen replay reached a step that never completed.</summary>
+    private sealed class FlowReplayEnd : Exception;
+
+    /// <summary>A frozen replay could not stage a message again. No scope may catch it: going on would lose the message.</summary>
+    private sealed class FlowReplayFailed(RunnerOperationException cause) : Exception(cause.Code, cause);
+
+    private sealed class Run(Func<string, string, CancellationToken, Task>? save, IReadOnlyDictionary<string, string> saved, JobContext context, ClusterClock? clock, int depth, bool marksSends)
     {
         private int executed, replayed;
         // A retry may receive different messages, so once a receive ran, checkpoints recorded by an earlier attempt no
@@ -42,8 +78,15 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         private volatile bool live;
         public void GoLive() => live = true;
         public JobContext Context => context;
-        /// <summary>0 for a run started directly, 1 for its child and so on.</summary>
-        public int Depth { get; init; }
+        public int Depth => depth;
+        public bool MarksSends => marksSends && !live;
+        public DateTime Now => clock?.UtcNow ?? DateTime.UtcNow;
+        /// <summary>Counts failed attempts, so that a resumed run continues its retries and scopes while a new attempt starts them again.</summary>
+        public int Epoch { get; } = Enumerable.Range(1, int.MaxValue - 1).First(n => !saved.ContainsKey($"#epoch{n}")) - 1;
+        public JsonObject? Load(string key) => !live && saved.TryGetValue(key, out var json) ? JsonNode.Parse(json) as JsonObject : null;
+        public Task SaveAsync(string key, JsonObject value, CancellationToken ct) => save is null || live ? Task.CompletedTask : save(key, value.ToJsonString(), ct);
+        public DateTime? LoadTime(string key) => Load(key)?["resumeAt"]?.GetValue<string>() is { } text
+            ? DateTime.Parse(text, CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal | DateTimeStyles.AssumeUniversal) : null;
         public int Executed => Volatile.Read(ref executed);
         public int Replayed => Volatile.Read(ref replayed);
         public bool TryReplay(string path, out JsonNode? output)
@@ -57,40 +100,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
             Interlocked.Increment(ref executed);
             if (save is null || live) return;
             var json = new JsonObject { ["output"] = output?.DeepClone() }.ToJsonString();
-            if (System.Text.Encoding.UTF8.GetByteCount(json) > MaxCheckpointBytes) throw new JobExecutionException("flow_output_too_large");
+            if (Encoding.UTF8.GetByteCount(json) > MaxCheckpointBytes) throw new JobExecutionException("flow_output_too_large");
             await save(path, json, ct);
-        }
-        public bool CanRecord => save is not null && !live;
-        /// <summary>The raw checkpoint a suspend point recorded in an earlier attempt, if any.</summary>
-        public JsonNode? Pending(string path) => saved.TryGetValue(path, out var json) ? JsonNode.Parse(json) : null;
-        public async Task SavePendingAsync(string path, JsonNode value, CancellationToken ct)
-        {
-            if (save is null) throw new JobExecutionException("flow_checkpoints_required");
-            await save(path, value.ToJsonString(), ct);
-        }
-
-        // Step lists whose failure an earlier turn recorded (key without "#failed"), with the dbqueue steps that had run by then;
-        // null when that list was too long to store.
-        private readonly Dictionary<string, HashSet<string>?> failed = saved.Where(x => x.Key.EndsWith(FlowRunStore.FailedSuffix, StringComparison.Ordinal))
-            .ToDictionary(x => x.Key[..^FlowRunStore.FailedSuffix.Length],
-                x => JsonNode.Parse(x.Value)?["staged"] is JsonArray list ? list.Select(p => p!.GetValue<string>()).ToHashSet(StringComparer.Ordinal) : null, StringComparer.Ordinal);
-        private readonly System.Collections.Concurrent.ConcurrentDictionary<string, bool> staged = new(StringComparer.Ordinal);
-        /// <summary>True inside a list with a recorded failure: recorded steps are replayed there, but no new side effect may start.</summary>
-        public bool ReplayOnly(string path) => FailedLists(path).Any();
-        public bool WasStaged(string path) => FailedLists(path).All(x => x is null || x.Contains(path));
-        public void Staged(string path) => staged[path] = true;
-        private IEnumerable<HashSet<string>?> FailedLists(string path)
-        {
-            if (failed.Count == 0) yield break;
-            for (var i = path.Length; i > 0; i = path.LastIndexOf('.', i - 1))
-                if (failed.TryGetValue(path[..i], out var list)) yield return list;
-        }
-        public Task SaveFailureAsync(string list, string code, string action, CancellationToken ct)
-        {
-            var record = new JsonObject { ["code"] = code, ["action"] = action,
-                ["staged"] = new JsonArray(staged.Keys.Where(x => x.StartsWith(list + ".", StringComparison.Ordinal)).Select(x => (JsonNode?)x).ToArray()) };
-            if (System.Text.Encoding.UTF8.GetByteCount(record.ToJsonString()) > MaxCheckpointBytes) record.Remove("staged");
-            return SavePendingAsync(list + FlowRunStore.FailedSuffix, record, ct);
         }
         public Task LogAsync(string level, string message, CancellationToken ct) => context.WriteLogAsync?.Invoke(level, message, ct) ?? Task.CompletedTask;
 
@@ -141,41 +152,196 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         }
     }
 
-    private async Task RunListAsync(IReadOnlyList<FlowAction> actions, FlowScope scope, string prefix, Run run, CancellationToken ct)
+    private static JsonObject Time(DateTime utc) => new() { ["resumeAt"] = utc.ToString("O", CultureInfo.InvariantCulture) };
+
+    private async Task RunListAsync(IReadOnlyList<FlowAction> actions, FlowScope scope, string prefix, Run run, bool frozen, CancellationToken ct)
     {
         foreach (var action in actions)
         {
             ct.ThrowIfCancellationRequested();
             var path = prefix + action.Name;
-            if (Checkpointed.Contains(action.Type) && run.TryReplay(path, out var replayed)) { scope.Set(action.Name, replayed); continue; }
-            var replayOnly = run.ReplayOnly(path);
-            if (replayOnly && (Checkpointed.Contains(action.Type) || (action.Type == "dbqueue" && !run.WasStaged(path)))) throw new FlowReplayStopped();
-            try
-            {
-                var output = action.Settings["retry"] is JsonObject retry ? await RetryAsync(action, retry, scope, path, run, ct) : await ExecuteAsync(action, scope, path, run, ct);
-                scope.Set(action.Name, output);
-                if (Checkpointed.Contains(action.Type)) await run.RecordAsync(path, output, ct);
-                else if (action.Type == "dbqueue") run.Staged(path);
-            }
-            catch (RunnerOperationException e) when (replayOnly && action.Type == "dbqueue") { throw new FlowReplayFailure(e.Code); }
+            var checkpointed = Checkpointed.Contains(action.Type);
+            if (checkpointed && run.TryReplay(path, out var replayed)) { scope.Set(action.Name, replayed); continue; }
+            if (checkpointed && frozen) throw new FlowReplayEnd();
+            JsonNode? output;
+            try { output = await ExecuteWithRetryAsync(action, scope, path, run, frozen, ct); }
             catch (FlowValidationException e)
             {
-                await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Message}", ct);
-                var invalid = new JobExecutionException("flow_expression_invalid");
-                invalid.Data[FailedPath] = path;
-                throw invalid;
+                if (!frozen) await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Message}", ct);
+                throw new FlowStepFailed(new JobExecutionException("flow_expression_invalid"), action.Name);
             }
-            catch (JobExecutionException e) when (!e.Code.StartsWith("flow_", StringComparison.Ordinal))
+            catch (RunnerOperationException e)
             {
-                e.Data[FailedPath] ??= path;
-                await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Code}", ct);
-                throw;
+                if (!frozen && !e.Code.StartsWith("flow_fail_", StringComparison.Ordinal)) await run.LogAsync("Error", $"Flow action '{path}' failed: {e.Code}", ct);
+                throw new FlowStepFailed(e, action.Name);
             }
-            catch (RunnerOperationException e) { e.Data[FailedPath] ??= path; throw; }
+            scope.Set(action.Name, output);
+            if (checkpointed) await run.RecordAsync(path, output, ct);
         }
     }
 
-    private async Task<JsonNode?> ExecuteAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
+    private async Task<JsonNode?> ExecuteWithRetryAsync(FlowAction action, FlowScope scope, string path, Run run, bool frozen, CancellationToken ct)
+    {
+        if (frozen || FlowRetry.Of(action) is not { } retry) return await ExecuteAsync(action, scope, path, run, frozen, ct);
+        string Key(int n) => $"{path}#retry{run.Epoch}.{n}";
+        var used = 0;
+        while (used < retry.Count && run.LoadTime(Key(used + 1)) is not null) used++;
+        if (used > 0) await PauseAsync(run.LoadTime(Key(used))!.Value);
+        while (true)
+        {
+            try { return await ExecuteAsync(action, scope, path, run, frozen, ct); }
+            catch (RunnerOperationException e) when (used < retry.Count)
+            {
+                var resumeAt = run.Now.AddSeconds(retry.Seconds(++used) * (0.9 + Random.Shared.NextDouble() * 0.2));
+                await run.SaveAsync(Key(used), Time(resumeAt), ct);
+                await run.LogAsync("Warning", $"Flow action '{path}' failed: {e.Code}. Retry {used} of {retry.Count} at {resumeAt:HH:mm:ss} UTC", ct);
+                await PauseAsync(resumeAt);
+            }
+        }
+
+        async Task PauseAsync(DateTime resumeAt)
+        {
+            var remaining = resumeAt - run.Now;
+            if (remaining <= TimeSpan.Zero) return;
+            if (retry.Seconds(used) > FlowRetry.InProcessSeconds) throw new FlowSuspended(resumeAt, path);
+            await Task.Delay(remaining, ct);
+        }
+    }
+
+    /// <summary>Runs a list that may fail and returns the failure. A recorded failure is not run again: the list replays frozen.</summary>
+    private async Task<FlowStepFailed?> RunGuardedAsync(IReadOnlyList<FlowAction> actions, FlowScope scope, string prefix, string key, JsonObject? recorded, Run run, bool frozen, CancellationToken ct)
+    {
+        recorded ??= run.Load(key);
+        try { await RunListAsync(actions, scope, prefix, run, frozen || recorded is not null, ct); }
+        catch (FlowStepFailed e)
+        {
+            if (recorded is null && !frozen) await run.SaveAsync(key, e.Describe(), ct);
+            if (recorded is null) return e;
+        }
+        catch (FlowReplayEnd) when (recorded is not null) { }
+        return recorded is null ? null : new FlowStepFailed(new JobExecutionException(recorded["code"]!.GetValue<string>()), recorded["action"]!.GetValue<string>());
+    }
+
+    private async Task<JsonNode?> ScopeAsync(FlowAction action, FlowScope scope, string path, Run run, bool frozen, CancellationToken ct)
+    {
+        // "Handled" outlives the attempt: once catch has completed, a later attempt must not run the body again.
+        var handled = run.Load(path + "#handled");
+        var failure = await RunGuardedAsync(action.Actions, scope, path + ".body.", $"{path}#error{run.Epoch}", handled, run, frozen, ct);
+        var error = failure?.Describe();
+        if (failure is not null && action.Branch("catch") is { Count: > 0 } handler)
+        {
+            failure = await RunGuardedAsync(handler, scope.WithError(error!), path + ".catch.", $"{path}#catch{run.Epoch}", null, run, frozen, ct);
+            if (failure is null && handled is null && !frozen) await run.SaveAsync(path + "#handled", (JsonObject)error!.DeepClone(), ct);
+        }
+        await RunListAsync(action.Branch("finally"), scope, path + ".finally.", run, frozen, ct);
+        if (failure is not null) throw failure;
+        return new JsonObject { ["status"] = error is null ? "Succeeded" : "Failed", ["error"] = error };
+    }
+
+    private async Task<JsonNode?> ParallelAsync(FlowAction action, FlowScope scope, string path, Run run, bool frozen, CancellationToken ct)
+    {
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var outcome = new BranchOutcome();
+        await Task.WhenAll(action.Branches.Select(async branch =>
+        {
+            try { await RunListAsync(branch.Actions, scope, $"{path}.{branch.Key}.", run, frozen, stop.Token); }
+            catch (Exception e) when (outcome.Pause(e)) { }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { } // stopped by a sibling's failure, or by ct below
+            catch (Exception e) { outcome.Fail(e); await stop.CancelAsync(); }
+        }));
+        ct.ThrowIfCancellationRequested();
+        outcome.ThrowIfAny();
+        return new JsonObject { ["branches"] = action.Branches.Count };
+    }
+
+    /// <summary>What concurrent branches ended with: a failure wins, then the end of a frozen replay, then the earliest resume time.</summary>
+    private sealed class BranchOutcome
+    {
+        private readonly Lock gate = new();
+        private Exception? failure;
+        private FlowReplayEnd? end;
+        private FlowSuspended? suspended;
+        public bool Pause(Exception e)
+        {
+            lock (gate)
+            {
+                if (e is FlowReplayEnd x) { end = x; return true; }
+                if (e is not FlowSuspended s) return false;
+                if (suspended is null || s.ResumeAt < suspended.ResumeAt) suspended = s;
+                return true;
+            }
+        }
+        public void Fail(Exception e) { lock (gate) failure ??= e; }
+        public void ThrowIfAny() { if ((failure ?? end ?? (Exception?)suspended) is { } e) ExceptionDispatchInfo.Throw(e); }
+    }
+
+    private async Task<JsonNode?> WaitAsync(FlowAction action, string path, Run run, CancellationToken ct)
+    {
+        if (signals is null) throw new JobExecutionException("flow_signals_unavailable");
+        var names = FlowParser.SignalNames(action);
+        var key = path + FlowSignals.WaitSuffix;
+        if (run.LoadTime(key) is not { } deadline)
+        {
+            deadline = run.Now.AddSeconds(action.Settings["timeoutSeconds"]?.GetValue<int>() ?? 7 * 86400);
+            var record = Time(deadline); record["signals"] = new JsonArray([.. names.Select(x => (JsonNode?)x)]);
+            await run.SaveAsync(key, record, ct);
+        }
+        // Read after the wait is recorded: a signal sent from now on finds it (or the running job) and wakes the run.
+        if (await signals.FindAsync(run.Context.JobId, names, ct) is { } signal)
+            return new JsonObject { ["signal"] = signal.Name, ["payload"] = JsonNode.Parse(signal.PayloadJson), ["by"] = signal.By, ["timedOut"] = false };
+        if (run.Now < deadline) throw new FlowSuspended(deadline, path);
+        if (action.Settings["onTimeout"]?.GetValue<string>() != "continue") throw new JobExecutionException("flow_wait_timeout");
+        return new JsonObject { ["signal"] = null, ["payload"] = null, ["by"] = null, ["timedOut"] = true };
+    }
+
+    private async Task<JsonNode?> ChildAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
+    {
+        if (launcher is null) throw new JobExecutionException("flow_child_unavailable");
+        var key = path + "#child";
+        if (!Guid.TryParse(run.Load(key)?["jobId"]?.GetValue<string>(), out var childId))
+        {
+            if (run.Depth + 1 > MaxChildDepth) throw new JobExecutionException("flow_child_depth");
+            var settings = action.Settings;
+            var launched = await launcher.EnqueueAsync(settings["flow"]!.GetValue<string>(), settings["version"]!.GetValue<int>(), FlowTemplate.Evaluate(settings["input"], scope) as JsonObject,
+                FlowLauncher.ChildKey(run.Context.JobId, path), new FlowParent(run.Context.JobId, path, run.Depth + 1), settings["maxAttempts"]?.GetValue<int>() ?? 3, ct);
+            if (launched.Job is null) { await run.LogAsync("Error", $"Child flow of '{path}' was not started: {launched.Error}", ct); throw new JobExecutionException("flow_child_rejected"); }
+            childId = launched.Job.Id;
+            await run.SaveAsync(key, new JsonObject { ["jobId"] = childId.ToString() }, ct);
+            await run.LogAsync("Information", $"Flow action '{path}' started child job {childId}", ct);
+        }
+        var child = await launcher.FindAsync(childId, ct) ?? throw new JobExecutionException("flow_child_missing");
+        switch (child.State)
+        {
+            case JobState.Succeeded:
+                var output = (child.ResultJson is null ? null : JsonNode.Parse(child.ResultJson) as JsonObject) ?? [];
+                output["jobId"] = childId.ToString();
+                return output;
+            case JobState.DeadLetter or JobState.Cancelled:
+                await run.LogAsync("Error", $"Child job {childId} of '{path}' ended as {child.State}", ct);
+                throw new JobExecutionException("flow_child_failed");
+            // The child's completion wakes this job. The poll covers endings that skip completion, such as cancellation.
+            default: throw new FlowSuspended(run.Now + ChildPoll, path);
+        }
+    }
+
+    private static async Task<JsonNode?> DelayAsync(JsonObject s, FlowScope scope, string path, Run run, bool frozen, CancellationToken ct)
+    {
+        if (run.LoadTime(path) is not { } resumeAt)
+        {
+            if (frozen) throw new FlowReplayEnd();
+            var now = run.Now;
+            if (s["seconds"] is { } seconds) resumeAt = now.AddSeconds(seconds.GetValue<int>());
+            else if (DateTimeOffset.TryParse(FlowTemplate.Render(s["until"]!.GetValue<string>(), scope), CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal, out var until)) resumeAt = until.UtcDateTime;
+            else throw new JobExecutionException("flow_delay_invalid");
+            if (resumeAt > now.AddSeconds(FlowParser.MaxDelaySeconds)) throw new JobExecutionException("flow_delay_too_long");
+            resumeAt = new DateTime(resumeAt.Ticks / TimeSpan.TicksPerMillisecond * TimeSpan.TicksPerMillisecond, DateTimeKind.Utc);
+            await run.SaveAsync(path, Time(resumeAt), ct);
+        }
+        if (run.Now < resumeAt) throw frozen ? new FlowReplayEnd() : new FlowSuspended(resumeAt, path);
+        return new JsonObject { ["resumedAt"] = resumeAt.ToString("O", CultureInfo.InvariantCulture) };
+    }
+
+    private async Task<JsonNode?> ExecuteAsync(FlowAction action, FlowScope scope, string path, Run run, bool frozen, CancellationToken ct)
     {
         var s = action.Settings;
         string Text(string key, string fallback = "") => s[key]?.GetValue<string>() ?? fallback;
@@ -183,14 +349,30 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
         {
             case "compose":
                 return FlowTemplate.Evaluate(s["value"], scope);
+            case "delay": return await DelayAsync(s, scope, path, run, frozen, ct);
+            case "scope": return await ScopeAsync(action, scope, path, run, frozen, ct);
+            case "parallel": return await ParallelAsync(action, scope, path, run, frozen, ct);
+            case "wait": return await WaitAsync(action, path, run, ct);
+            case "flow": return await ChildAsync(action, scope, path, run, ct);
+            case "variable":
+                return scope.WriteVariable(Text("op"), Text("variable"), s.ContainsKey("value") ? FlowTemplate.Evaluate(s["value"], scope) : null);
+            case "switch":
+            {
+                var on = FlowTemplate.Evaluate(s["on"], scope);
+                var cases = s["cases"]!.AsArray();
+                var match = Enumerable.Range(0, cases.Count).Cast<int?>().FirstOrDefault(i => FlowTemplate.Compare("equals", on, FlowTemplate.Evaluate(cases[i!.Value]!["value"], scope)));
+                var key = match is { } index ? $"case{index}" : "default";
+                await RunListAsync(action.Branch(key), scope, $"{path}.{key}.", run, frozen, ct);
+                return new JsonObject { ["matched"] = match is null ? null : cases[match.Value]!["value"]?.DeepClone(), ["default"] = match is null };
+            }
             case "fail":
-                await run.LogAsync("Error", $"Flow failed at '{path}' with code {Text("code")}", ct);
+                if (!frozen) await run.LogAsync("Error", $"Flow failed at '{path}' with code {Text("code")}", ct);
                 throw new JobExecutionException("flow_fail_" + Text("code"));
             case "condition":
             {
                 var test = (JsonObject)s["if"]!;
                 var result = FlowTemplate.Compare(test["op"]!.GetValue<string>(), FlowTemplate.Evaluate(test["left"], scope), FlowTemplate.Evaluate(test["right"], scope));
-                await RunListAsync(result ? action.Actions : action.Else, scope, path + (result ? ".then." : ".else."), run, ct);
+                await RunListAsync(result ? action.Actions : action.Else, scope, path + (result ? ".then." : ".else."), run, frozen, ct);
                 return new JsonObject { ["result"] = result };
             }
             case "foreach":
@@ -199,10 +381,14 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 if (items.Count > MaxForeachItems) throw new JobExecutionException("flow_foreach_too_many_items");
                 var concurrency = s["concurrency"]?.GetValue<int>() ?? 1;
                 var snapshot = items.Select(x => x?.DeepClone()).ToArray();
-                Task Item(int index, CancellationToken token) => RunListAsync(action.Actions, scope.Child(snapshot[index], index), $"{path}[{index}].", run, token);
-                // One at a time: an item that suspends holds back the next one. Concurrent items all run until they finish or suspend.
-                if (concurrency == 1) for (var i = 0; i < snapshot.Length; i++) await Item(i, ct);
-                else await RunConcurrentlyAsync(snapshot.Length, concurrency, path, run, Item, ct);
+                // With concurrency, an item that waits frees its place and the others go on; the run then resumes at the earliest time.
+                var outcome = new BranchOutcome();
+                await Parallel.ForEachAsync(Enumerable.Range(0, snapshot.Length), new ParallelOptions { MaxDegreeOfParallelism = concurrency, CancellationToken = ct }, async (index, token) =>
+                {
+                    try { await RunListAsync(action.Actions, scope.Child(snapshot[index], index), $"{path}[{index}].", run, frozen, token); }
+                    catch (Exception e) when (concurrency > 1 && outcome.Pause(e)) { }
+                });
+                outcome.ThrowIfAny();
                 return new JsonObject { ["count"] = snapshot.Length };
             }
             case "http":
@@ -236,238 +422,25 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 return new JsonObject { ["sent"] = true, ["recipients"] = request.To.Count + request.Cc.Count };
             }
             case "dbqueue":
-                return await QueueAsync(s, scope, run, ct);
-            case "delay":
-                return await DelayAsync(s, scope, path, run, ct);
-            case "wait":
-                return await WaitAsync(s, path, run, ct);
-            case "flow":
-                return await ChildAsync(s, scope, path, run, ct);
-            case "variable":
-                return new JsonObject { ["value"] = scope.Variables.Apply(Text("op"), Text("variable"), s.ContainsKey("value") ? FlowTemplate.Evaluate(s["value"], scope) : null) };
-            case "scope":
-                return await ScopeAsync(action, scope, path, run, ct);
-            case "switch":
             {
-                var on = FlowTemplate.EvaluateString(Text("on"), scope);
-                var match = action.Branches.FirstOrDefault(b => FlowTemplate.Compare("equals", on, b.Value));
-                await RunListAsync(match?.Actions ?? action.Else, scope, $"{path}.{match?.Key ?? "default"}.", run, ct);
-                return new JsonObject { ["case"] = match is null ? "default" : action.Branches.ToList().IndexOf(match).ToString(System.Globalization.CultureInfo.InvariantCulture) };
+                // Sends are staged again by every replay. Inside a frozen replay only a send that really ran may be staged.
+                var sends = Text("operation") == "send" && run.MarksSends;
+                if (sends && frozen && run.Load(path + "#sent") is null) throw new FlowReplayEnd();
+                JsonNode? result;
+                try { result = await QueueAsync(s, scope, path, run, ct); }
+                catch (RunnerOperationException e) when (frozen) { throw new FlowReplayFailed(e); }
+                if (sends && !frozen) await run.SaveAsync(path + "#sent", new JsonObject(), ct);
+                return result;
             }
-            case "parallel":
-                return await ParallelAsync(action, scope, path, run, ct);
             default: throw new JobExecutionException("flow_unknown_action");
         }
-    }
-
-    /// <summary>
-    /// Retries a failed leaf step. Short back-offs wait in process; longer ones record <c>path#retryN</c> and suspend, so the
-    /// resumed run knows how many retries were used. Only step failures are retried, never cancellation or flow errors.
-    /// </summary>
-    private async Task<JsonNode?> RetryAsync(FlowAction action, JsonObject retry, FlowScope scope, string path, Run run, CancellationToken ct)
-    {
-        var count = retry["count"]!.GetValue<int>();
-        var failures = count;
-        // The highest recorded retry counts: shorter back-offs before it waited in process and left no record.
-        while (failures > 0 && run.Pending($"{path}#retry{failures}") is null) failures--;
-        if (failures > 0)
-        {
-            var resumeAt = DateTime.SpecifyKind(run.Pending($"{path}#retry{failures}")!["resumeAt"]!.GetValue<DateTime>(), DateTimeKind.Utc);
-            if (resumeAt > Clock()) throw new FlowSuspended(resumeAt, path);
-        }
-        while (true)
-        {
-            try { return await ExecuteAsync(action, scope, path, run, ct); }
-            catch (RunnerOperationException e) when (failures < count && !e.Code.StartsWith("flow_", StringComparison.Ordinal))
-            {
-                failures++;
-                var backoff = FlowParser.Backoff(retry, failures, Random.Shared.NextDouble());
-                await run.LogAsync("Warning", $"Flow action '{path}' failed with {e.Code}; retry {failures} of {count} in {backoff.TotalSeconds:0.#} s", ct);
-                if (backoff.TotalSeconds <= FlowParser.MaxInProcessBackoffSeconds) { await Sleep(backoff, ct); continue; }
-                var resumeAt = Clock() + backoff;
-                await run.SavePendingAsync($"{path}#retry{failures}", new JsonObject { ["count"] = failures, ["resumeAt"] = resumeAt }, ct);
-                throw new FlowSuspended(resumeAt, path);
-            }
-        }
-    }
-
-    private const string FailedPath = "flow.failedPath";
-
-    /// <summary>
-    /// try/catch/finally. The catch sees <c>actions.&lt;scope&gt;.error</c> ({code, action}). A failed try (or catch, when a finally
-    /// follows) is recorded, so a replay repeats neither the failed step nor its decision. Suspends and cancellation are never
-    /// caught, and finally does not run for them (the resumed run will).
-    /// </summary>
-    private async Task<JsonNode?> ScopeAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
-    {
-        var failure = await GuardAsync(action.Actions, scope, path, "try", action.Else.Count > 0 || action.Finally.Count > 0, run, ct);
-        var error = failure is null ? null : new JsonObject { ["code"] = failure.Code, ["action"] = failure.Data[FailedPath] as string ?? path };
-        var output = new JsonObject { ["status"] = error is null ? "Succeeded" : "Failed", ["error"] = error };
-        scope.Set(action.Name, output);
-        if (failure is not null && action.Else.Count > 0) failure = await GuardAsync(action.Else, scope, path, "catch", action.Finally.Count > 0, run, ct);
-        if (action.Finally.Count > 0) await RunListAsync(action.Finally, scope, path + ".finally.", run, ct);
-        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
-        return output;
-    }
-
-    /// <summary>
-    /// Runs a step list and returns its failure. With <paramref name="record"/> the failure is stored as <c>path.part#failed</c>.
-    /// When an earlier turn stored one, the list is replayed only as far as that turn got, which restores its variables, outputs
-    /// and staged messages, and ends with the stored failure.
-    /// </summary>
-    private async Task<RunnerOperationException?> GuardAsync(IReadOnlyList<FlowAction> actions, FlowScope scope, string path, string part, bool record,
-        Run run, CancellationToken ct)
-    {
-        var list = $"{path}.{part}";
-        var stored = run.Pending(list + FlowRunStore.FailedSuffix);
-        RunnerOperationException? failure = null;
-        try { await RunListAsync(actions, scope, list + ".", run, ct); }
-        catch (FlowReplayStopped) when (stored is not null) { }
-        catch (RunnerOperationException e) when (e is not FlowReplayFailure && !ct.IsCancellationRequested) { failure = e; }
-        if (stored is not null)
-        {
-            failure = new JobExecutionException(stored["code"]!.GetValue<string>());
-            failure.Data[FailedPath] = stored["action"]!.GetValue<string>();
-        }
-        else if (failure is not null && record && run.CanRecord && !run.ReplayOnly(list))
-            await run.SaveFailureAsync(list, failure.Code, failure.Data[FailedPath] as string ?? path, ct);
-        return failure;
-    }
-
-    /// <summary>
-    /// Runs every branch at once. The first failure cancels the other branches and fails the step; otherwise, if a branch
-    /// suspended, the step suspends until the earliest resume time once every branch finished or suspended.
-    /// </summary>
-    private async Task<JsonNode?> ParallelAsync(FlowAction action, FlowScope scope, string path, Run run, CancellationToken ct)
-    {
-        await RunConcurrentlyAsync(action.Branches.Count, action.Branches.Count, path, run,
-            (i, token) => RunListAsync(action.Branches[i].Actions, scope, $"{path}.{action.Branches[i].Key}.", run, token), ct);
-        return new JsonObject { ["branches"] = action.Branches.Count };
-    }
-
-    /// <summary>
-    /// Shared by parallel and concurrent foreach. While a recorded failure is replayed no body cancels another one: each goes as
-    /// far as its recorded steps, so everything that finished before the failure is restored whatever the timing.
-    /// </summary>
-    private static async Task RunConcurrentlyAsync(int count, int degree, string path, Run run, Func<int, CancellationToken, Task> body, CancellationToken ct)
-    {
-        var replayOnly = run.ReplayOnly(path);
-        using var siblings = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        var suspends = new System.Collections.Concurrent.ConcurrentBag<FlowSuspended>();
-        Exception? failure = null, stopped = null, replayFailure = null;
-        try
-        {
-            await Parallel.ForEachAsync(Enumerable.Range(0, count), new ParallelOptions { MaxDegreeOfParallelism = degree, CancellationToken = siblings.Token }, async (i, _) =>
-            {
-                try { await body(i, siblings.Token); }
-                catch (FlowSuspended e) { suspends.Add(e); }
-                catch (OperationCanceledException) when (siblings.IsCancellationRequested) { }
-                catch (FlowReplayStopped e) when (replayOnly) { Interlocked.CompareExchange(ref stopped, e, null); }
-                catch (FlowReplayFailure e) when (replayOnly) { Interlocked.CompareExchange(ref replayFailure, e, null); }
-                catch (Exception e)
-                {
-                    if (Interlocked.CompareExchange(ref failure, e, null) is null && !replayOnly) await siblings.CancelAsync();
-                }
-            });
-        }
-        catch (OperationCanceledException) when (siblings.IsCancellationRequested && !ct.IsCancellationRequested) { }
-        ct.ThrowIfCancellationRequested();
-        var suspend = FlowSuspended.Earliest(suspends);
-        // While replaying, a message that still has to be staged again (failure or retry back-off) comes before the recorded failure.
-        if ((replayOnly ? replayFailure ?? suspend ?? failure ?? stopped : failure ?? suspend) is { } outcome)
-            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(outcome);
-    }
-
-    /// <summary>
-    /// A durable delay. The first time it is reached the resume time is recorded as a checkpoint and the run suspends;
-    /// on every later replay the recorded time decides, so an early wake suspends again until the same time.
-    /// </summary>
-    private async Task<JsonNode?> DelayAsync(JsonObject s, FlowScope scope, string path, Run run, CancellationToken ct)
-    {
-        var now = Clock();
-        DateTime resumeAt;
-        if (run.Pending(path)?["resumeAt"]?.GetValue<DateTime>() is { } recorded) resumeAt = DateTime.SpecifyKind(recorded, DateTimeKind.Utc);
-        else
-        {
-            if (s["seconds"] is JsonValue seconds) resumeAt = now.AddSeconds(seconds.GetValue<int>());
-            else
-            {
-                var value = FlowTemplate.EvaluateString(s["until"]!.GetValue<string>(), scope);
-                if (value is not JsonValue text || text.GetValueKind() != JsonValueKind.String ||
-                    !DateTime.TryParse(text.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture,
-                        System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var until))
-                    throw new JobExecutionException("flow_delay_invalid_time");
-                if (until > now.AddSeconds(FlowParser.MaxDelaySeconds)) throw new JobExecutionException("flow_delay_too_long");
-                resumeAt = DateTime.SpecifyKind(until, DateTimeKind.Utc);
-            }
-            if (resumeAt > now && !run.ReplayOnly(path)) await run.SavePendingAsync(path, new JsonObject { ["resumeAt"] = resumeAt }, ct);
-        }
-        if (resumeAt > now) throw run.ReplayOnly(path) ? new FlowReplayStopped() : new FlowSuspended(resumeAt, path);
-        return new JsonObject { ["resumedAt"] = resumeAt };
-    }
-
-    /// <summary>
-    /// Waits for a signal. The deadline is recorded as <c>path#wait</c>, then the run suspends until it; the signal wakes the job.
-    /// The outcome (signal or timeout) is recorded as the step output, so a late signal cannot change a replay.
-    /// </summary>
-    private async Task<JsonNode?> WaitAsync(JsonObject s, string path, Run run, CancellationToken ct)
-    {
-        var signals = store ?? throw new JobExecutionException("flow_wait_unavailable");
-        var name = s["signal"]!.GetValue<string>();
-        if (await signals.FindSignalAsync(run.Context.JobId, name, ct) is { } received) return received;
-        var now = Clock();
-        DateTime deadline;
-        if (run.Pending(path + FlowRunStore.WaitSuffix)?["resumeAt"]?.GetValue<DateTime>() is { } recorded) deadline = DateTime.SpecifyKind(recorded, DateTimeKind.Utc);
-        else
-        {
-            deadline = now.AddSeconds(s["timeoutSeconds"]!.GetValue<int>());
-            await run.SavePendingAsync(path + FlowRunStore.WaitSuffix, new JsonObject { ["signal"] = name, ["resumeAt"] = deadline }, ct);
-        }
-        if (deadline > now) throw new FlowSuspended(deadline, path);
-        if (s["onTimeout"]?.GetValue<string>() == "continue") return new JsonObject { ["timedOut"] = true };
-        throw new JobExecutionException("flow_wait_timeout");
-    }
-
-    /// <summary>
-    /// Runs a pinned child flow as its own job and suspends until it ends. The child is found again by its idempotency key,
-    /// so a crash between enqueue and checkpoint does not start a second one.
-    /// </summary>
-    private async Task<JsonNode?> ChildAsync(JsonObject s, FlowScope scope, string path, Run run, CancellationToken ct)
-    {
-        var children = store ?? throw new JobExecutionException("flow_child_unavailable");
-        if (run.Depth >= MaxChildDepth) throw new JobExecutionException("flow_child_depth");
-        Guid childId;
-        if (run.Pending(path + FlowRunStore.WaitSuffix)?["childId"]?.GetValue<Guid>() is { } recorded) childId = recorded;
-        else
-        {
-            var input = s["input"] is null ? null : FlowTemplate.Evaluate(s["input"], scope);
-            var launch = await children.StartChildAsync(s["flow"]!.GetValue<string>(), s["version"]!.GetValue<int>(), input,
-                new FlowParent(run.Context.JobId, path, run.Depth + 1), Clock(), ct);
-            if (launch.Job is null)
-            {
-                await run.LogAsync("Error", $"Flow action '{path}' could not start its child flow: {launch.Error}", ct);
-                throw new JobExecutionException("flow_child_rejected");
-            }
-            childId = launch.Job.Id;
-            await run.SavePendingAsync(path + FlowRunStore.WaitSuffix, new JsonObject
-                { ["signal"] = FlowRunStore.ChildSignal(childId), ["resumeAt"] = Clock() + ChildCheckInterval, ["childId"] = childId }, ct);
-            await run.LogAsync("Information", $"Flow action '{path}' started child run {childId}", ct);
-        }
-        var child = await children.ReadChildAsync(run.Context.JobId, childId, ct);
-        if (child is { State: JobState.Succeeded }) return child.Value.ResultJson is { } json ? JsonNode.Parse(json) : new JsonObject();
-        if (child is null or { State: JobState.DeadLetter or JobState.Cancelled })
-        {
-            await run.LogAsync("Error", $"Flow action '{path}': child run {childId} did not succeed", ct);
-            throw new JobExecutionException("flow_child_failed");
-        }
-        throw new FlowSuspended(Clock() + ChildCheckInterval, path);
     }
 
     /// <summary>
     /// DbQueue through the generic host call (Flows does not reference the module). Sends are an outbox and dead-letters
     /// apply on success; a retried attempt receives again because a failed attempt's locks are released.
     /// </summary>
-    private static async Task<JsonNode?> QueueAsync(JsonObject s, FlowScope scope, Run run, CancellationToken ct)
+    private static async Task<JsonNode?> QueueAsync(JsonObject s, FlowScope scope, string path, Run run, CancellationToken ct)
     {
         var queue = s["queue"]!.GetValue<string>();
         string? Templated(string key) => s[key] is null ? null : FlowTemplate.Render(s[key]!.GetValue<string>(), scope);
@@ -480,7 +453,8 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
                 {
                     ["queue"] = queue,
                     ["body"] = body is JsonValue text && text.GetValueKind() == JsonValueKind.String ? text.GetValue<string>() : body?.ToJsonString() ?? "null",
-                    ["messageId"] = Templated("messageId"), ["correlationId"] = Templated("correlationId"), ["sessionId"] = Templated("sessionId"),
+                    // Stable across replays, so a value read from this step before a suspend stays true after it.
+                    ["messageId"] = Templated("messageId") is { Length: > 0 } id ? id : Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{scope.RunId}:{path}")))[..32], ["correlationId"] = Templated("correlationId"), ["sessionId"] = Templated("sessionId"),
                     ["properties"] = s["properties"] is JsonObject p ? new JsonObject(p.Select(x => KeyValuePair.Create(x.Key, (JsonNode?)FlowTemplate.Format(FlowTemplate.Evaluate(x.Value, scope))))) : null,
                     ["delaySeconds"] = s["delaySeconds"]?.GetValue<int>()
                 };
@@ -546,7 +520,10 @@ public sealed class FlowRunner(FlowConnectors connectors, DatabaseCommands datab
     }
 }
 
-public sealed record FlowRunRequest(string Flow, int Version, JsonElement Input = default, FlowParent? Parent = null);
+/// <param name="Parent">Set by Runner for a child flow; submissions that carry it are refused.</param>
+public sealed record FlowRunRequest(string Flow, int Version, JsonElement Input = default,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] FlowParent? Parent = null);
+public sealed record FlowParent(Guid JobId, string Path, int Depth);
 
 public sealed class FlowJobHandler(IDbContextFactory<RunnerDb> factory, FlowRunner runner) : IJobHandler
 {
@@ -563,20 +540,8 @@ public sealed class FlowJobHandler(IDbContextFactory<RunnerDb> factory, FlowRunn
         var document = FlowParser.Parse(record.DefinitionJson);
         var input = request.Input.ValueKind is JsonValueKind.Undefined or JsonValueKind.Null ? null : JsonNode.Parse(request.Input.GetRawText());
         var result = await runner.RunAsync(document, input, context, ct, request.Parent?.Depth ?? 0);
-        context.ReportResult?.Invoke(result.ToJsonString());
+        var json = result.ToJsonString();
+        if (Encoding.UTF8.GetByteCount(json) > 65536) throw new JobExecutionException("flow_output_too_large");
+        context.ReportResult?.Invoke(json);
     }
-}
-
-/// <summary>Ends the replay of a step list at the point where its recorded failure had stopped it; only the scope that owns the record handles it.</summary>
-internal sealed class FlowReplayStopped() : Exception("Replay reached the recorded failure");
-
-/// <summary>A message staged before a recorded failure could not be staged again: the attempt fails, so the message is not lost.</summary>
-internal sealed class FlowReplayFailure(string code) : RunnerOperationException(code);
-
-/// <summary>Unwinds a run to its suspend point; never caught by scope, catch or retry.</summary>
-internal sealed class FlowSuspended(DateTime resumeAt, string path) : Exception($"Suspended at {path}")
-{
-    public DateTime ResumeAt { get; } = resumeAt;
-    public string Path { get; } = path;
-    public static FlowSuspended? Earliest(IEnumerable<FlowSuspended> suspends) => suspends.OrderBy(x => x.ResumeAt).ThenBy(x => x.Path, StringComparer.Ordinal).FirstOrDefault();
 }

@@ -16,11 +16,11 @@ namespace Runner.Flows;
 /// <summary>Logic Apps-style flows as an optional Runner module: its own table, schema version, handler, validator and API.</summary>
 public sealed class FlowsModule : IRunnerModule
 {
-    public const int SchemaVersion = 8, SignalsSchemaVersion = 12;
+    public const int SchemaVersion = 8;
     public string Name => "flows";
     public string Title => "Flows";
     public void ConfigureServices(IServiceCollection services, IConfiguration configuration) => services.AddRunnerFlows(configuration);
-    public void MapEndpoints(RouteGroupBuilder api) => api.MapFlows();
+    public void MapEndpoints(RouteGroupBuilder api) { api.MapFlows(); api.MapFlowRuns(); }
     public void MapPublicEndpoints(IEndpointRouteBuilder app) => app.MapFlowWebhooks();
     public IReadOnlyList<string> AdminWritePrefixes => ["/api/flows"];
     public ModuleDashboard Dashboard => new(typeof(FlowsModule).Assembly, "Runner.Flows.flows.js");
@@ -42,7 +42,7 @@ public sealed class FlowsModule : IRunnerModule
     [
         new(SchemaVersion, "Flows", typeof(FlowsModule).Assembly, "Runner.Flows.Migrations.008-flows",
             async (db, ct) => await db.Set<FlowRecord>().AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct)),
-        new(SignalsSchemaVersion, "FlowSignals", typeof(FlowsModule).Assembly, "Runner.Flows.Migrations.012-flow-signals",
+        new(12, "FlowSignals", typeof(FlowsModule).Assembly, "Runner.Flows.Migrations.012-flow-signals",
             async (db, ct) => await db.Set<FlowSignal>().AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct))
     ];
 }
@@ -56,9 +56,15 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
         FlowRunRequest? request;
         try { request = payload.Deserialize<FlowRunRequest>(JsonSerializerOptions.Web); }
         catch (JsonException) { return "Flow payload must be {\"flow\":name,\"version\":n,\"input\":{...}}"; }
-        if (request?.Flow is null || !FlowParser.FlowName().IsMatch(request.Flow) || request.Version < 1) return "Flow payload needs a flow name and a pinned version";
+        if (request?.Parent is not null) return "'parent' is set by Runner for child flows only";
+        return request is null ? "Flow payload needs a flow name and a pinned version" : await CheckAsync(request, db, ct);
+    }
+
+    /// <summary>Shared by every way to start a run: the pinned version must exist, be enabled and have its resources here.</summary>
+    public async Task<string?> CheckAsync(FlowRunRequest request, RunnerDb db, CancellationToken ct)
+    {
+        if (request.Flow is null || !FlowParser.FlowName().IsMatch(request.Flow) || request.Version < 1) return "Flow payload needs a flow name and a pinned version";
         if (request.Input.ValueKind is not (JsonValueKind.Undefined or JsonValueKind.Null or JsonValueKind.Object)) return "Flow input must be a JSON object";
-        if (request.Parent is { Depth: < 1 or > FlowRunner.MaxChildDepth }) return $"Child flows nest at most {FlowRunner.MaxChildDepth} levels";
         var record = await db.Set<FlowRecord>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Flow && x.Version == request.Version, ct);
         if (record is null || !record.Enabled) return "Unknown or disabled flow version";
         return MissingResources(FlowParser.Parse(record.DefinitionJson).Actions, connectors, operations.Value, host).FirstOrDefault();
@@ -83,7 +89,7 @@ public sealed class FlowPayloadValidator(FlowConnectors connectors, IOptions<Ope
                 _ => true
             };
             if (!ok) yield return $"Action '{action.Name}' uses unknown {action.Type} connection '{name}'";
-            foreach (var nested in MissingResources(action.Children, connectors, operations, host)) yield return nested;
+            foreach (var nested in MissingResources(action.Nested, connectors, operations, host)) yield return nested;
         }
     }
 }
@@ -99,10 +105,8 @@ public static class FlowsRegistration
         services.AddSingleton<FlowRunner>();
         services.AddScoped<FlowJobHandler>();
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<FlowJobHandler>());
-        services.AddSingleton<IJobPayloadValidator, FlowPayloadValidator>();
-        services.AddSingleton<FlowLauncher>();
-        services.AddSingleton<FlowRunStore>();
-        services.AddSingleton<IJobCompletionParticipant, FlowRunParticipant>();
+        services.AddSingleton<FlowPayloadValidator>(); services.AddSingleton<IJobPayloadValidator>(s => s.GetRequiredService<FlowPayloadValidator>());
+        services.AddSingleton<FlowSignals>(); services.AddSingleton<FlowLauncher>(); services.AddSingleton<IJobCompletionParticipant, FlowChildParticipant>();
         return services;
     }
 
@@ -119,41 +123,43 @@ public static class FlowsRegistration
         return services;
     }
 
+    /// <summary>Starting and signalling runs. Outside <c>/api/flows</c> because writes there need Admin; these need Operator.</summary>
+    public static void MapFlowRuns(this RouteGroupBuilder api)
+    {
+        var runs = api.MapGroup("/flow-runs");
+        runs.MapPost("/{name}/{version:int}", async (string name, int version, FlowLauncher launcher, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { flow = name.Length <= 120 ? name : null, version };
+            var key = http.Request.Headers["Idempotency-Key"].ToString();
+            if (key.Length > 160 || Admission.ReservedKey(key)) return Results.BadRequest(new { error = "Invalid idempotency key" });
+            if (await FlowWebhooks.ReadBodyAsync(http, 65536, ct) is not { } body || !FlowWebhooks.TryParseInput(body, out var input)) return Results.BadRequest(new { error = "The body is the flow input: a JSON object of at most 64 KiB" });
+            var launch = await launcher.EnqueueAsync(name, version, input, key.Length == 0 ? null : key, null, 5, ct);
+            return launch.Job is { } job ? Results.Created($"/api/jobs/{job.Id}", new { id = job.Id })
+                : launch.Conflict ? Results.Conflict(new { error = launch.Error }) : Results.BadRequest(new { error = launch.Error });
+        }).RequireRateLimiting("submission");
+        runs.MapGet("/{jobId:guid}/waits", async (Guid jobId, FlowSignals signals, CancellationToken ct) =>
+            await signals.WaitsAsync(jobId, ct) is { } waits ? Results.Ok(waits) : Results.NotFound());
+        runs.MapPost("/{jobId:guid}/signals/{name}", async (Guid jobId, string name, FlowSignals signals, HttpContext http, CancellationToken ct) =>
+        {
+            if (!FlowParser.ActionName().IsMatch(name)) return Results.BadRequest(new { error = "Invalid signal name" });
+            http.Items["RunnerAudit"] = new { job = jobId, signal = name };
+            if (await FlowWebhooks.ReadBodyAsync(http, FlowSignals.MaxPayloadBytes, ct) is not { } body || !FlowWebhooks.TryParseInput(body, out var payload)) return Results.BadRequest(new { error = "The signal payload must be a JSON object of at most 16 KiB" });
+            return await signals.SendAsync(jobId, name, payload?.ToJsonString() ?? "{}", http.User.Identity?.Name ?? "", ct) switch
+            {
+                FlowSignalResult.Accepted => Results.Accepted(),
+                FlowSignalResult.UnknownRun => Results.NotFound(),
+                FlowSignalResult.UnknownSignal => Results.BadRequest(new { error = "This flow does not wait for that signal" }),
+                FlowSignalResult.TooLarge => Results.BadRequest(new { error = "The signal payload must be a JSON object of at most 16 KiB" }),
+                FlowSignalResult.Closed => Results.Conflict(new { error = "The run no longer waits for this signal" }),
+                FlowSignalResult.Finished => Results.Conflict(new { error = "The run has finished" }),
+                _ => Results.Conflict(new { error = "This signal was already sent" })
+            };
+        });
+    }
+
     /// <summary>Definition writes are Admin-only (they carry SQL text); running a flow is an ordinary Operator job submission.</summary>
     public static void MapFlows(this RouteGroupBuilder api)
     {
-        // Operator: start a pinned flow version (writes under /api/flows need Admin, so runs live under /api/flow-runs).
-        api.MapPost("/flow-runs/{name}/{version:int}", async (string name, int version, HttpContext http, IDbContextFactory<RunnerDb> factory,
-            FlowLauncher launcher, ClusterClock clock, CancellationToken ct) =>
-        {
-            JsonNode? input;
-            try { input = http.Request.ContentLength is 0 ? null : await JsonNode.ParseAsync(http.Request.Body, cancellationToken: ct); }
-            catch (JsonException) { return Results.BadRequest(new { error = "Body must be a JSON object" }); }
-            var key = http.Request.Headers["Idempotency-Key"].ToString() is { Length: > 0 } header ? header : null;
-            if (Admission.ReservedKey(key)) return Results.BadRequest(new { error = "Idempotency key uses a reserved prefix" });
-            await using var db = await factory.CreateDbContextAsync(ct);
-            var launch = await launcher.EnqueueAsync(db, name, version, input, key, null, clock.UtcNow, ct);
-            http.Items["RunnerAudit"] = new { flow = name, version, job = launch.Job?.Id };
-            return launch.Job is null ? Results.Json(new { error = launch.Error }, statusCode: launch.Status)
-                : Results.Json(launch.Job, statusCode: launch.Status);
-        }).RequireRateLimiting("submission");
-        // Operator: resume a run that waits for an approval or another signal. The audit names the signal, never its payload.
-        api.MapPost("/flow-runs/{jobId:guid}/signals/{name}", async (Guid jobId, string name, HttpContext http, FlowRunStore store, ClusterClock clock, CancellationToken ct) =>
-        {
-            if (!FlowParser.ActionName().IsMatch(name)) return Results.NotFound();
-            http.Items["RunnerAudit"] = new { job = jobId, signal = name };
-            if (http.Request.ContentLength > FlowRunStore.MaxSignalBytes) return Results.BadRequest(new { error = "Signal payload exceeds 16 KiB" });
-            JsonNode? payload = null;
-            var body = new byte[FlowRunStore.MaxSignalBytes + 1];
-            var length = await http.Request.Body.ReadAtLeastAsync(body, body.Length, throwOnEndOfStream: false, ct);
-            if (length > FlowRunStore.MaxSignalBytes) return Results.BadRequest(new { error = "Signal payload exceeds 16 KiB" });
-            try { if (length > 0) payload = JsonNode.Parse(body.AsSpan(0, length)); }
-            catch (JsonException) { return Results.BadRequest(new { error = "Body must be JSON" }); }
-            var outcome = await store.SignalAsync(jobId, name, payload, http.User.Identity?.Name, clock.UtcNow, ct);
-            return outcome.Error is null ? Results.Json(new { jobId, signal = name }, statusCode: outcome.Status) : Results.Json(new { error = outcome.Error }, statusCode: outcome.Status);
-        });
-        api.MapGet("/flow-runs/{jobId:guid}/waits", async (Guid jobId, FlowRunStore store, CancellationToken ct) =>
-            await store.WaitsAsync(jobId, ct) is { } waits ? Results.Ok(waits.Select(x => new { x.Path, x.Signal, x.TimeoutUtc })) : Results.NotFound());
         var flows = api.MapGroup("/flows");
         flows.MapGet("/", async (int? page, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {
@@ -191,12 +197,14 @@ public static class FlowsRegistration
             catch (FlowValidationException e) { return Results.BadRequest(new { error = e.Message }); }
             if (FlowPayloadValidator.MissingResources(document.Actions, connectors, operations.Value, host).FirstOrDefault() is { } missing)
                 return Results.BadRequest(new { error = missing });
+            await using var db = await factory.CreateDbContextAsync(ct);
+            // Child versions must already exist. Versions are immutable, so this also rules out a flow that contains itself.
+            foreach (var child in document.All().Where(x => x.Type == "flow").Select(x => (Name: x.Settings["flow"]!.GetValue<string>(), Version: x.Settings["version"]!.GetValue<int>())).Distinct())
+                if (!await db.Set<FlowRecord>().AnyAsync(x => x.Name == child.Name && x.Version == child.Version, ct)) return Results.BadRequest(new { error = $"Child flow {child.Name} v{child.Version} is not registered" });
             var record = new FlowRecord { Name = input.Name, Version = input.Version, DefinitionJson = json,
                 DefinitionHash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(json))), CreatedUtc = DateTime.UtcNow };
             // Audit records the flow identity and hash, never the definition (it can contain SQL text).
             http.Items["RunnerAudit"] = $"flow {record.Name} v{record.Version} sha256:{record.DefinitionHash}";
-            await using var db = await factory.CreateDbContextAsync(ct);
-            if (await FlowRunStore.MissingChildAsync(db, document, ct) is { } child) return Results.BadRequest(new { error = child });
             db.Add(record);
             try { await db.SaveChangesAsync(ct); }
             catch (DbUpdateException) { return Results.Conflict(new { error = "Flow versions are immutable; register a new version" }); }

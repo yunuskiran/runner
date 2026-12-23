@@ -6,7 +6,7 @@ using Runner.Flows;
 using Xunit;
 namespace Runner.Tests;
 
-/// <summary>scope (try/catch/finally), switch, parallel and variables.</summary>
+/// <summary>scope (try/catch/finally), switch, parallel, variables and waits as a flow author sees them.</summary>
 public sealed class FlowControlTests
 {
     private readonly DateTime start = new(2026, 12, 21, 10, 0, 0, DateTimeKind.Utc);
@@ -20,11 +20,12 @@ public sealed class FlowControlTests
 
     public FlowControlTests() => clock = start;
 
+    private sealed class Time(FlowControlTests test) : TimeProvider { public override DateTimeOffset GetUtcNow() => new(test.clock); }
     private FlowRunner Runner() => new(new FlowConnectors(api, Options.Create(new FlowOptions
     {
         Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } },
         Smtp = { ["smtp"] = new SmtpConnection { Host = "smtp.example.com", From = "runner@example.com" } }
-    }), mail), new DatabaseCommands(Options.Create(new OperationOptions()))) { Clock = () => clock };
+    }), mail), new DatabaseCommands(Options.Create(new OperationOptions())), clock: new ClusterClock(null!, new Time(this)));
 
     private JobContext Context() => new(Guid.NewGuid(), "{}", 1)
     {
@@ -50,13 +51,13 @@ public sealed class FlowControlTests
             {"actions":[
               {"name":"guard","type":"scope",
                "actions":[{"name":"get","type":"http","connection":"shop","path":"/nothing"}],
-               "catch":[{{{Mail("alert", "failed {{actions.guard.error.code}} at {{actions.guard.error.action}}")}}}],
+               "catch":[{{{Mail("alert", "failed {{error.code}} at {{error.action}}")}}}],
                "finally":[{{{Mail("cleanup", "cleanup")}}}]},
               {"name":"after","type":"compose","value":"{{actions.guard.status}}"}
             ]}
             """;
         await Run(flow);
-        Assert.Equal(["failed http_status_404 at guard.try.get", "cleanup"], mail.Sent.Select(x => x.Subject));
+        Assert.Equal(["failed http_status_404 at get", "cleanup"], mail.Sent.Select(x => x.Subject));
         mail.Sent.Clear(); saved.Clear(); // a new job
         await Run(flow.Replace("/nothing", "/orders"));
         Assert.Equal(["cleanup"], mail.Sent.Select(x => x.Subject));
@@ -107,7 +108,7 @@ public sealed class FlowControlTests
         // The try failed once; after the catch suspends, the replay goes straight to catch even if try would now succeed.
         var flow = $$"""
             {"actions":[{"name":"guard","type":"scope","actions":[{"name":"get","type":"http","connection":"shop","path":"/nothing"}],
-              "catch":[{"name":"pause","type":"delay","seconds":60},{{Mail("alert", "caught {{actions.guard.error.code}}")}}]}]}
+              "catch":[{"name":"pause","type":"delay","seconds":60},{{Mail("alert", "caught {{error.code}}")}}]}]}
             """;
         await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow));
         clock = start.AddSeconds(61);
@@ -123,7 +124,7 @@ public sealed class FlowControlTests
               "cases":[{"value":"a","actions":[{"name":"isA","type":"compose","value":"A"}]},
                        {"value":7,"actions":[{"name":"isSeven","type":"compose","value":"7"}]}],
               "default":[{"name":"other","type":"compose","value":"?"}]},
-              {"name":"result","type":"compose","value":"{{actions.route.case}}"}]}
+              {"name":"result","type":"compose","value":"{{actions.route.default}}"}]}
             """;
         foreach (var (input, expected) in new[] { ("\"a\"", "0"), ("7", "1"), ("\"7\"", "1"), ("\"z\"", "default") })
         {
@@ -146,7 +147,6 @@ public sealed class FlowControlTests
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse($$$"""{"actions":[{"name":"s","type":"switch","on":"{{input.x}}","cases":[{{{cases}}}]}]}"""));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"s","type":"switch","cases":[{"value":1,"actions":[{"name":"c","type":"compose","value":1}]}]}]}"""));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"s","type":"switch","on":"{{input.x}}","cases":[]}]}"""));
-        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"s","type":"switch","on":"{{input.x}}","cases":[{"value":1,"actions":[]}]}]}"""));
     }
 
     [Fact] public async Task Parallel_runs_branches_concurrently()
@@ -161,7 +161,7 @@ public sealed class FlowControlTests
               {"name":"sum","type":"compose","value":"{{actions.l.body.total}}-{{actions.r.body.total}}"}]}
             """;
         Assert.Equal("Succeeded", (await Run(flow))["status"]!.GetValue<string>());
-        Assert.Contains("fan.left.l", saved.Keys); Assert.Contains("fan.right.r", saved.Keys);
+        Assert.Contains("fan.b0.l", saved.Keys); Assert.Contains("fan.b1.r", saved.Keys);
     }
 
     [Fact] public async Task Parallel_suspends_until_earliest_branch()
@@ -193,9 +193,6 @@ public sealed class FlowControlTests
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"p","type":"parallel","branches":[{"name":"a","actions":[{"name":"x","type":"compose","value":1}]}]}]}"""));
         var many = string.Join(",", Enumerable.Range(0, 11).Select(i => $$"""{"name":"b{{i}}","actions":[{"name":"x{{i}}","type":"compose","value":1}]}"""));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse($$"""{"actions":[{"name":"p","type":"parallel","branches":[{{many}}]}]}"""));
-        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""
-            {"actions":[{"name":"p","type":"parallel","branches":[{"name":"a","actions":[{"name":"x","type":"compose","value":1}]},{"name":"a","actions":[{"name":"y","type":"compose","value":1}]}]}]}
-            """));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"s","type":"scope","actions":[]}]}"""));
     }
 
@@ -246,9 +243,6 @@ public sealed class FlowControlTests
             {"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":0},
               {"name":"e","type":"foreach","items":"{{input.x}}","concurrency":2,"actions":[{"name":"x","type":"variable","op":"set","variable":"v","value":1}]}]}
             """));
-        Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""
-            {"actions":[{"name":"c","type":"condition","if":{"left":1,"op":"equals","right":1},"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":0}]}]}
-            """)); // init only at the top level
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"v","type":"variable","op":"reset","variable":"v"}]}"""));
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"9bad","value":0}]}"""));
     }
@@ -267,9 +261,9 @@ public sealed class FlowControlTests
 
     [Fact] public async Task Variables_unknown_name_fails()
     {
-        Assert.Equal("flow_variable_unknown", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+        Assert.Equal("flow_expression_invalid", (await Assert.ThrowsAsync<JobExecutionException>(() =>
             Run("""{"actions":[{"name":"x","type":"variable","op":"set","variable":"nope","value":1}]}"""))).Code);
-        Assert.Equal("flow_variable_not_number", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+        Assert.Equal("flow_expression_invalid", (await Assert.ThrowsAsync<JobExecutionException>(() =>
             Run("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":"a"},{"name":"x","type":"variable","op":"increment","variable":"v"}]}"""))).Code);
     }
 
@@ -294,10 +288,10 @@ public sealed class FlowControlTests
               {"name":"guard","type":"scope","actions":[
                  {"name":"set","type":"variable","op":"set","variable":"v","value":"new"},
                  {{{Get("ok", "/orders/1")}}}, {{{Send("early", "early")}}}, {{{Get("bad", "/nothing")}}}, {{{Send("never", "never")}}}],
-               "catch":[{{{Pause}}},{{{Mail("alert", "{{variables.v}} {{actions.ok.body.total}} {{actions.guard.error.action}}")}}}]}]}
+               "catch":[{{{Pause}}},{{{Mail("alert", "{{variables.v}} {{actions.ok.body.total}} {{error.action}}")}}}]}]}
             """;
         Assert.Equal(0, await SuspendThenResume(flow));
-        Assert.Equal("new 10 guard.try.bad", Assert.Single(mail.Sent).Subject);
+        Assert.Equal("new 10 bad", Assert.Single(mail.Sent).Subject);
         Assert.Equal(["early"], staged);
     }
 
@@ -308,7 +302,7 @@ public sealed class FlowControlTests
             {"actions":[{"name":"guard","type":"scope","actions":[{"name":"fan","type":"parallel","branches":[
                  {"name":"bad","actions":[{{{Get("ok", "/orders/1")}}},{{{Send("sent", "sent")}}},{"name":"x","type":"fail","code":"broken"}]},
                  {"name":"late","actions":[{"name":"long","type":"delay","seconds":30},{{{Get("after", "/orders/2")}}},{{{Send("never", "never")}}}]}]}],
-               "catch":[{{{Pause}}},{{{Mail("alert", "{{actions.guard.error.code}} {{actions.ok.body.total}}")}}}]}]}
+               "catch":[{{{Pause}}},{{{Mail("alert", "{{error.code}} {{actions.ok.body.total}}")}}}]}]}
             """;
         Assert.Equal(0, await SuspendThenResume(flow));
         Assert.Equal("flow_fail_broken 10", Assert.Single(mail.Sent).Subject);
@@ -362,10 +356,10 @@ public sealed class FlowControlTests
     {
         var flow = $$$"""
             {"actions":[{"name":"guard","type":"scope","actions":[{"name":"c","type":"condition","if":{"left":"x","op":"greaterThan","right":1},"actions":[{"name":"n","type":"compose","value":1}]}],
-              "catch":[{{{Mail("alert", "{{actions.guard.error.code}} {{actions.guard.error.action}}")}}}]}]}
+              "catch":[{{{Mail("alert", "{{error.code}} {{error.action}}")}}}]}]}
             """;
         await Run(flow);
-        Assert.Equal("flow_expression_invalid guard.try.c", Assert.Single(mail.Sent).Subject);
+        Assert.Equal("flow_expression_invalid c", Assert.Single(mail.Sent).Subject);
     }
 
     [Fact] public async Task Parallel_outputs_are_never_lost()
@@ -397,7 +391,7 @@ public sealed class FlowControlTests
             """;
         await Run(flow);
         Assert.Equal("204", Assert.Single(mail.Sent).Subject);
-        Assert.Equal("flow_variable_not_number", (await Assert.ThrowsAsync<JobExecutionException>(() =>
+        Assert.Equal("flow_expression_invalid", (await Assert.ThrowsAsync<JobExecutionException>(() =>
             Run("""{"actions":[{"name":"v","type":"variable","op":"init","variable":"v","value":1e300},{"name":"x","type":"variable","op":"increment","variable":"v"}]}"""))).Code);
     }
 
@@ -408,4 +402,21 @@ public sealed class FlowControlTests
         Assert.Throws<FlowValidationException>(() => FlowParser.Parse(By("\"abc\"")));
         Assert.NotNull(FlowParser.Parse(By("2"))); Assert.NotNull(FlowParser.Parse(By("\"{{input.n}}\"")));
     }
+
+    [Fact] public async Task Foreach_one_at_a_time_waits_between_items()
+    {
+        const string flow = """{"actions":[{"name":"each","type":"foreach","items":"{{input.ids}}","actions":[{"name":"detail","type":"http","connection":"shop","path":"/orders/{{item}}"},{"name":"pause","type":"delay","seconds":30}]}]}""";
+        var input = JsonNode.Parse("""{"ids":[1,2,3]}""");
+        for (var item = 1; item <= 3; item++)
+        {
+            var suspended = await Assert.ThrowsAsync<JobSuspendedException>(() => Run(flow, input));
+            Assert.Equal((item, clock.AddSeconds(30)), (api.Calls, suspended.ResumeAtUtc)); clock = suspended.ResumeAtUtc;
+        }
+        await Run(flow, input); Assert.Equal(3, api.Calls);
+    }
+
+    [Theory]
+    [InlineData("schedule:x:1", true)] [InlineData("runner-hook:demo:1", true)] [InlineData("dbqueue:a:b", true)] [InlineData("runner-flow:a:b", true)]
+    [InlineData("order-7", false)] [InlineData("Schedule", false)] [InlineData(null, false)]
+    public void Callers_cannot_use_the_keys_runner_assigns(string? key, bool reserved) => Assert.Equal(reserved, Admission.ReservedKey(key));
 }

@@ -13,26 +13,18 @@ public sealed class OperationOptions
 {
     public Dictionary<string, DatabaseConnection> Connections { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ApplicationDefinition> Applications { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Folders in which administrators may choose programs in the dashboard. Empty allows every folder.</summary>
+    public string[] ApplicationFolders { get; set; } = [];
 }
 public sealed class DatabaseConnection
 {
     public string Provider { get; set; } = "Postgres";
     public string ConnectionString { get; set; } = "";
 }
-public sealed class ApplicationDefinition
-{
-    public string FileName { get; set; } = "";
-    public string WorkingDirectory { get; set; } = "";
-    public string[] Arguments { get; set; } = [];
-    public bool AllowAdditionalArguments { get; set; }
-    public Dictionary<string, string> Environment { get; set; } = [];
-}
 public sealed record DatabaseRequest(string Connection, string CommandText, JsonElement Parameters = default,
     string Mode = "execute", int TimeoutSeconds = 30, int MaxRows = 100,
     Dictionary<string, string>? ParameterTypes = null, string CommandType = "Text");
 public sealed record DatabaseResult(int? AffectedRows, object? Scalar, List<Dictionary<string, object?>>? Rows, bool Truncated);
-public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300);
-public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
 /// <summary>A job operation failure with a stable code; plugins observe it as <see cref="Runner.Contracts.RunnerOperationException"/>.</summary>
 public sealed class JobExecutionException(string code) : Runner.Contracts.RunnerOperationException(code);
 
@@ -151,79 +143,4 @@ public sealed class DatabaseCommands(IOptions<OperationOptions> options)
         };
     }
     private static object? CleanValue(object? value) => value is null or DBNull ? null : value;
-}
-
-public sealed class ApplicationCommands(IOptions<OperationOptions> options)
-{
-    public bool IsValid(ProcessRequest? request) => request is not null && request.Application is not null &&
-        options.Value.Applications.TryGetValue(request.Application, out var application) &&
-        Path.IsPathFullyQualified(application.FileName) &&
-        (string.IsNullOrEmpty(application.WorkingDirectory) || Path.IsPathFullyQualified(application.WorkingDirectory)) &&
-        request.TimeoutSeconds is >= 1 and <= 86400 &&
-        ((request.Arguments?.Length ?? 0) == 0 || application.AllowAdditionalArguments) &&
-        (request.Arguments?.Length ?? 0) <= 32 && (request.Arguments?.All(a => a is not null && a.Length <= 4096 && !a.Contains('\0')) ?? true);
-
-    public Task<ProcessResult> RunAsync(string application, string[]? arguments = null, CancellationToken cancellationToken = default) =>
-        RunAsync(new ProcessRequest(application, arguments), cancellationToken);
-
-    public async Task<ProcessResult> RunAsync(ProcessRequest request, CancellationToken ct)
-    {
-        if (!IsValid(request)) throw new JobExecutionException("invalid_application_operation");
-        var definition = options.Value.Applications[request.Application];
-        if (!File.Exists(definition.FileName) || (!string.IsNullOrEmpty(definition.WorkingDirectory) && !Directory.Exists(definition.WorkingDirectory)))
-            throw new JobExecutionException("application_not_installed");
-        var start = new ProcessStartInfo(definition.FileName)
-        { UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
-            WorkingDirectory = string.IsNullOrEmpty(definition.WorkingDirectory) ? Path.GetDirectoryName(definition.FileName)! : definition.WorkingDirectory };
-        // Do not leak the worker's credentials into child processes.
-        start.Environment.Clear();
-        if (OperatingSystem.IsWindows())
-            foreach (var name in new[] { "SystemRoot", "WINDIR", "TEMP", "TMP" })
-                if (Environment.GetEnvironmentVariable(name) is { } value) start.Environment[name] = value;
-        foreach (var entry in definition.Environment) start.Environment[entry.Key] = entry.Value;
-        foreach (var argument in definition.Arguments.Concat(request.Arguments ?? [])) start.ArgumentList.Add(argument);
-        using var process = new Process { StartInfo = start };
-        try { if (!process.Start()) throw new JobExecutionException("process_start_failed"); }
-        catch (System.ComponentModel.Win32Exception) { throw new JobExecutionException("process_start_failed"); }
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds));
-        var output = Capture(process.StandardOutput, timeout.Token);
-        var error = Capture(process.StandardError, timeout.Token);
-        try
-        {
-            await process.WaitForExitAsync(timeout.Token);
-            var stdout = await output; var stderr = await error;
-            return new(process.ExitCode, stdout.Text, stderr.Text, stdout.Truncated || stderr.Truncated);
-        }
-        catch (OperationCanceledException)
-        {
-            try { process.Kill(entireProcessTree: true); } catch (InvalidOperationException) { }
-            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            try { await process.WaitForExitAsync(cleanup.Token); } catch (OperationCanceledException) { }
-            try { await Task.WhenAll(output, error); } catch (OperationCanceledException) { }
-            if (ct.IsCancellationRequested) throw;
-            throw new JobExecutionException("process_timeout");
-        }
-    }
-    public async Task<ProcessResult> ExecuteAsync(ProcessRequest request, JobContext context, CancellationToken ct)
-    {
-        var result = await RunAsync(request, ct);
-        if (context.WriteLogAsync is { } log)
-        {
-            if (result.StandardOutput.Length != 0) await log("Information", result.StandardOutput, ct);
-            if (result.StandardError.Length != 0) await log("Warning", result.StandardError, ct);
-        }
-        if (result.ExitCode != 0) throw new JobExecutionException("process_exit_" + result.ExitCode);
-        return result;
-    }
-    private static async Task<(string Text, bool Truncated)> Capture(StreamReader reader, CancellationToken ct)
-    {
-        var text = new StringBuilder(); var buffer = new char[2048]; bool truncated = false; int size;
-        while ((size = await reader.ReadAsync(buffer.AsMemory(), ct)) != 0)
-        {
-            int take = Math.Min(size, 8192 - text.Length); if (take < size) truncated = true;
-            text.Append(buffer, 0, take);
-        }
-        return (text.ToString(), truncated);
-    }
 }

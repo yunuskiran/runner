@@ -1,13 +1,13 @@
 # Automation flows
 
-Flows chain steps the way Logic Apps does. For example: fetch a list from an endpoint, loop over it, fetch each item's detail, write rows to a database, then send a mail. A flow is an optional module (`Runner.Flows`) with its own table, schema versions (8, 12), job handler (`runner.flow`), payload validator and API.
+Flows chain steps the way Logic Apps does. For example: fetch a list from an endpoint, loop over it, fetch each item's detail, write rows to a database, then send a mail. A flow is an optional module (`Runner.Flows`) with its own tables, schema versions (8 and 12), job handler (`runner.flow`), payload validator and API.
 
 ## Defining a flow in the dashboard
 
 Open **Flows** in the dashboard sidebar. The **Designer** tab builds a flow without writing JSON:
 
 1. Optionally pick a template. *List → foreach → detail → DB → mail* is the full example; *Empty flow* starts blank.
-2. Drag steps from the **Actions** palette onto the canvas, or click a palette tile to add it after the selected step. Drop steps into a **For each** box to repeat them per item, or into a branch of a **Condition**, **Switch**, **Parallel** or **Try / catch**. Drag cards to reorder or move them, or use ↑ ↓ ✕ on a card. The designer refuses to move a step inside itself or to nest deeper than four levels.
+2. Drag steps from the **Actions** palette onto the canvas, or click a palette tile to add it after the selected step. Drop steps into a **For each** box to repeat them per item, or into the branches of a **Condition**, **Switch**, **Scope** or **Parallel** box. Drag cards to reorder or move them, or use ↑ ↓ ✕ on a card. The designer refuses to move a step inside itself or to nest deeper than four levels.
 3. Select a step to edit it in the **Settings** panel. Connections are picked from the ones this server has configured. Query strings and SQL parameters are name/value rows. Under the form, **Insert a value** lists what the step can use (`input`, `run.id`, `item`/`index` inside a loop and outputs of earlier steps); clicking one inserts `{{…}}` into the focused field. Text fields accept JSON, so `404`, `true` or `{"a":1}` keep their type; anything else is text (write `"404"` to force text).
 4. Press **Validate**. Validation reports structural errors and any connection names this server does not have configured.
 5. Enter a name and version, then press **Register version**. This needs the Admin role; other roles see the designer read-only. Versions are immutable: to change a flow, press **Open in designer** on it, edit, and register the next version.
@@ -17,7 +17,7 @@ Open **Flows** in the dashboard sidebar. The **Designer** tab builds a flow with
 
    This needs the Operator role. Runs appear under **Job activity**, and each run's log lists the steps it executed.
 
-![Flow steps in the designer](images/flow-designer-steps.png)
+![Designer with a scope, parallel branches, a child flow, an approval and a switch](images/flow-durable-steps.png)
 
 The **JSON** tab shows the definition the designer generates and can edit it directly; switching back to the designer loads the edited JSON. The server validates the definition the same way whichever editor produced it.
 
@@ -31,11 +31,8 @@ The same operations exist under `/api/flows`:
 | `POST /api/flows/validate` | Validate a definition |
 | `POST /api/flows` | Register a version |
 | `POST /api/flows/{name}/{version}/enabled` | Enable or disable a version |
-| `POST /api/flow-runs/{name}/{version}` | Start a run (Operator) |
-| `GET /api/flow-runs/{jobId}/waits` | List the waits a run is at |
-| `POST /api/flow-runs/{jobId}/signals/{name}` | Send a signal to a waiting run (Operator) |
 
-A run is an ordinary job:
+A run is an ordinary job. `POST /api/flow-runs/{name}/{version}` starts one with the body as input (Operator role, optional `Idempotency-Key` header, body at most 64 KiB), and `POST /api/jobs` works too:
 
 ```json
 POST /api/jobs
@@ -52,14 +49,14 @@ POST /api/jobs
 | `compose` | `value` | the evaluated value |
 | `condition` | `if: {left, op, right}`, `actions`, `else` | — |
 | `foreach` | `items` (expression yielding an array, at most 10,000 items), `concurrency` 1–20, `actions` | `count` |
-| `switch` | `on` (expression), `cases: [{value, actions}]` (1–20), `default` | `case` (index or `default`) |
-| `parallel` | `branches: [{name, actions}]` (2–10) | `branches` |
-| `scope` | `actions`, `catch`, `finally` | `status`, `error.code`, `error.action` |
-| `variable` | `op` (`init`/`set`/`increment`/`append`), `variable`, `value` | `value` |
-| `delay` | `seconds` or `until` | `resumedAt` |
-| `wait` | `signal`, `timeoutSeconds`, `onTimeout` (`fail`/`continue`) | `signal`, `payload`, `by`, or `timedOut` |
-| `flow` | `flow`, `version`, `input` | the child run's result |
 | `fail` | `code` | the job fails with `flow_fail_<code>` |
+| `delay` | `seconds` (1–2678400) or `until` (ISO 8601 time or template; UTC without an offset, at most 31 days ahead) | `resumedAt` |
+| `scope` | `actions` plus `catch`, `finally` or both | `status` (`Succeeded`/`Failed`), `error` |
+| `switch` | `on`, `cases: [{value, actions}]` (at most 20), `default` | `matched`, `default` |
+| `parallel` | `branches: [{actions}]` (2–10) | `branches` |
+| `variable` | `op` (`init`/`set`/`increment`/`append`), `variable`, `value` | the new value |
+| `wait` | `signal` or `signals` (1–10 names), `timeoutSeconds` (default 604800), `onTimeout` (`fail`/`continue`) | `signal`, `payload`, `by`, `timedOut` |
+| `flow` | `flow`, `version`, `input`, `maxAttempts` (1–20, default 3) | the child's result with its `output` and `jobId` |
 | `dbqueue` | `operation` (`send`/`receive`/`deadletter`) and a literal `queue`; see [DbQueue](#dbqueue) | `send`: `messageId`; `receive`: `messages`, `sessionId`; `deadletter`: `deadLettered` |
 
 Templates use `{{ path }}` over these roots:
@@ -69,6 +66,9 @@ Templates use `{{ path }}` over these roots:
 - `item` and `index` (inside a foreach)
 - `actions.<name>` (outputs of earlier actions)
 - `variables.<name>`
+- `error.code` and `error.action` (inside `catch`)
+
+A definition may have an `output` next to `actions`: a template evaluated after the last step and stored in the job result (at most 64 KiB).
 
 A setting that is exactly one template keeps the value's JSON type. Interpolated values in a `path` are URL-encoded, and in HTML mail bodies they are HTML-encoded. The helpers `length()` and `string()` are available.
 
@@ -79,68 +79,81 @@ Limits per flow:
 - Definition size at most 256 KiB.
 - Action names must be unique across the whole flow.
 
-## Waiting steps
+## Steps that wait
 
-`delay`, `wait`, `flow` and long retries **suspend** the job. It returns to Pending with its checkpoints, holds no worker, uses up no attempt, and any node resumes it. A restart or a lost node does not lose the wait. The run's log shows `Suspended until … at "<step>"`.
+`delay`, `wait`, `flow` and long retry pauses **suspend** the job: the run saves where it is, releases its worker and continues later on any node. A suspend does not use an attempt. When the run continues, it starts from the top, completed steps are replayed from their checkpoints, and variables, conditions and `compose` are computed again from the same values. Steps that suspend therefore need checkpoints (`"checkpoints": false` is rejected) and cannot be combined with a DbQueue `receive`, whose locks end with the attempt; use a topic subscription that starts one flow per message instead.
 
-- Waiting steps need checkpoints, so `"checkpoints": false` is rejected.
-- They cannot be combined with a DbQueue `receive` in the same flow, because message locks do not survive a suspend.
-- Inside `parallel` and a `foreach` with concurrency above 1, every item or branch runs until it finishes or waits; the job then sleeps until the earliest resume time. A `foreach` that runs one item at a time finishes an item, its waits included, before it starts the next.
+### Retry one step
 
-**Delay.** `{"type":"delay","seconds":60}` or `{"type":"delay","until":"{{input.startAt}}"}`, at most 31 days.
-
-**Wait for approval.**
+`http`, `database`, `mail` and DbQueue `send` accept a retry policy:
 
 ```json
-{"name":"approval","type":"wait","signal":"approve","timeoutSeconds":86400,"onTimeout":"fail"}
+"retry": {"count": 5, "interval": 10, "type": "exponential", "maxInterval": 600}
 ```
 
-Open the waiting run under **Job activity** and press **Approve** or **Reject** (Operator role), or call `POST /api/flow-runs/{jobId}/signals/{name}` with any JSON body up to 16 KiB. The first signal for a name wins; a second one gets 409. A signal may arrive before the run reaches the wait. Both buttons continue the run with `payload.decision` set to `approve` or `reject`, so branch on it:
+`count` (1–10, default 3) is the number of retries after the first call, `interval` (default 10) and `maxInterval` (default 3600) are 1–86400 seconds, and `type` is `fixed` (default) or `exponential`. Each pause varies by ±10%. If the longest pause is over 30 seconds the job suspends between tries; otherwise it waits in place. Expression errors are not retried. When all retries fail, the step fails, and a later attempt of the job starts its retries again.
+
+### Handle errors with a scope
+
+When a step in `actions` fails, `catch` runs with `error.code` and `error.action`, and the flow goes on after the scope. `finally` runs in both cases. Without `catch`, or when `catch` itself fails, the scope fails after `finally`. Cancellation, a lost lease and a suspend are not errors and are never caught.
+
+A caught failure is recorded. If the run suspends or is retried after that, the steps in `actions` are not run again: finished ones are replayed and the failed one stays failed.
+
+### Parallel branches
+
+Branches run at the same time in one worker slot. The first failure stops the others and fails the step. If branches wait, the run resumes at the earliest time; `foreach` with `concurrency` above 1 behaves the same way. Variables cannot be written inside `parallel` or such a `foreach`, because their order would not be repeatable.
+
+### Variables
+
+`init` creates a variable, `set` replaces it, `increment` adds `value` (default 1) to a number, and `append` adds to an array or a text. A run holds at most 50 variables and 64 KiB.
+
+### Approvals and other signals
 
 ```json
-{"name":"ok","type":"condition","if":{"left":"{{actions.approval.payload.decision}}","op":"equals","right":"approve"},"else":[{"name":"stop","type":"fail","code":"rejected"}]}
+{"name":"approval","type":"wait","signals":["approve","reject"],"timeoutSeconds":86400,"onTimeout":"continue"}
 ```
 
-![Approving a waiting run](images/flow-approval.png)
-
-The output's `by` is the signed-in user or key that sent the signal. Without a signal in time the step fails with `flow_wait_timeout`, or continues with `timedOut: true`. Signal names are unique in a flow and stored once per run, so one signal answers a wait inside `foreach` for every item. A signal for a wait that already timed out or was abandoned gets 409.
-
-**Child flow.** `{"type":"flow","flow":"billing.close","version":3,"input":{"id":"{{item.id}}"}}` runs a pinned version as its own job. The version must exist and be enabled when the parent is registered. The parent is woken when the child ends; it also looks every 5 minutes, which covers a cancelled child. A child that fails or is cancelled fails the step with `flow_child_failed`. Children nest at most 5 levels. Cancelling a parent, or the failure of another `parallel` branch, does not cancel its child.
-
-## Branches, errors and variables
-
-- **Switch** runs the first case whose `value` equals `on`, otherwise `default`.
-- **Parallel** runs all branches at once. The first failure stops the others and fails the step.
-- **Try / catch** (`scope`): when a step in `actions` fails, `catch` runs and the flow continues; it reads `{{actions.<scope>.error.code}}` and `.error.action`. Without a `catch` the error stops the run. `finally` runs in both cases. Cancellation and a lost lease are never caught.
-  - **A caught error is final for that run.** Later attempts and the dashboard's **Retry** go on from the `catch`; they do not run the failed step again, because the `catch` may already have undone earlier steps. To repeat a failing call, give the step a retry policy; to start over, start a new run. A timed-out `wait` also keeps its deadline.
-- **Variables** are created with `init` at the top level and read as `{{variables.<name>}}`. A flow holds at most 50 variables and 64 KiB. They cannot change inside `parallel` or a `foreach` with concurrency above 1.
-
-## Retrying one step
-
-`http`, `database`, `mail` and DbQueue `send` accept a retry policy (**Try again when this step fails** in the designer):
+An Operator sends a signal from the run's details under **Job activity**, or with the API:
 
 ```json
-"retry": {"count": 5, "interval": 30, "type": "exponential", "maxInterval": 600}
+POST /api/flow-runs/{jobId}/signals/approve
+{"note":"checked with finance"}
 ```
 
-`count` is 1–10 and `interval` is in seconds. `exponential` doubles the wait each time, with ±10% jitter. Waits up to 30 seconds stay in the worker; longer ones suspend the job. After the last retry the step fails as usual; if the whole job is attempted again, the step gets one more call, not a new series. A retried call may have reached the other system, so it stays **at least once**.
+![Approving a waiting flow run](images/flow-approval.png)
 
-## Triggers
+The payload is an optional JSON object of at most 16 KiB. Signal names are unique in a flow, a name can be sent once per run (`409` afterwards, and also when the run no longer waits for it, for example after a time limit that a `catch` handled), and the first signal to arrive wins. A signal sent before the run reaches its `wait` is kept. `GET /api/flow-runs/{jobId}/waits` lists what a run is waiting for. The time limit is fixed when the step is first reached; after it the step fails with `flow_wait_timeout` or, with `"onTimeout": "continue"`, returns `timedOut: true`. `wait` cannot be used inside `foreach`; start a child flow per item.
 
-| Trigger | How |
+A signal does not check who may approve: every Operator can send every signal. `by` holds the sender's identity, so a flow can test it.
+
+### Child flows
+
+`flow` starts another registered flow version as its own job, in the parent's queue and with its priority, and waits for it without holding a worker. The child version must exist when the parent is registered. The step returns the child's result; if the child ends in the dead letter state or is cancelled, the step fails with `flow_child_failed`. Children can be nested five levels deep. Cancelling a parent does not cancel a child that is already queued. A parent stays tied to its child job: after a child failure, retry the child first and then the parent.
+
+## Start a flow with a webhook
+
+```json
+"Flows": { "Triggers": { "orders": { "Flow": "orders.sync", "Version": 1, "SecretEnv": "ORDERS_WEBHOOK_SECRET" } } }
+```
+
+`SecretEnv` names an environment variable that holds the secret (at least 32 characters). The caller sends the flow input as a JSON object of at most 256 KiB:
+
+```
+POST /hooks/flows/orders
+X-Runner-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256 of "<t>.<raw body>">
+```
+
+| Status | Meaning |
 |---|---|
-| Dashboard | **Run now** or a schedule |
-| API | `POST /api/flow-runs/{name}/{version}` with the input as JSON body (Operator), optional `Idempotency-Key` header (prefixes `schedule:`, `dbqueue:`, `hook:` and `child:` are reserved) |
-| DbQueue | A topic subscription that targets a flow, see [dbqueue.md](dbqueue.md) |
-| Webhook | `POST /hooks/flows/{trigger}` with a signature |
+| 202 | The run is queued; the body holds its `id`. Repeating the same signed request returns the same run while that job is retained. |
+| 400 | The body is not a JSON object. |
+| 401 | The signature is wrong or more than five minutes old. |
+| 404 | No such trigger. |
+| 413 | The body is too large. |
+| 429 | More than about 60 requests a minute from one address. |
+| 503 | The secret is not configured, the flow is disabled, or the job limit is reached. Try again later. |
 
-A webhook trigger is configured on the server. The secret stays in configuration or an environment variable, and the trigger only names it:
-
-```json
-"Flows": { "Triggers": { "orders": { "Flow": "orders.sync", "Version": 1, "SecretEnv": "ORDERS_HOOK_SECRET" } } }
-```
-
-The sender signs every request: `X-Runner-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`. Answers: 202 with the run `id`, 401 for a wrong signature or one more than 5 minutes off, 404 for an unknown trigger, 413 above 256 KiB, 503 when the secret is not set. The same signed request starts one run even if it is delivered twice.
+A sender that signs a retry again with a new time starts a new run. Put a unique value in the input and make the flow tolerate repeats if that matters. Behind a reverse proxy, set `Security:TrustedProxy`; otherwise the rate limit counts the proxy's address. Accepted deliveries are written to the audit log as `webhook:<trigger>`, without the body.
 
 ## DbQueue
 
@@ -192,4 +205,4 @@ A crash between an external call and its checkpoint repeats that call, so extern
 
 ## Upgrading
 
-`--upgrade-platform` applies version 7 (job checkpoints) and then the module versions (8: flows, 12: flow signals). It is repeatable. Run it once with a DDL-capable identity before restarting hosts.
+`--upgrade-platform` applies version 7 (job checkpoints) and then the module versions (8 and 12: flows; 12 adds the signals table). It is repeatable. Run it once with a DDL-capable identity before restarting hosts.

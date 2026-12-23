@@ -5,5 +5,24 @@
   "operatingSystems": [],
   "architectures": [],
   "requiredResources": [],
-  "requiredTags": []
+  "requiredTags": [],
+  "payloadSchema": {
+    "type": "object",
+    "properties": {
+      "delayMs": {
+        "type": "integer",
+        "title": "Delay in milliseconds",
+        "minimum": 0,
+        "maximum": 60000
+      },
+      "receiveQueue": {
+        "type": "string",
+        "title": "Queue to read from"
+      },
+      "notifyQueue": {
+        "type": "string",
+        "title": "Queue to notify"
+      }
+    }
+  }
 }

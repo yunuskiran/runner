@@ -36,7 +36,7 @@ public sealed class Engine : IAsyncDisposable
             builder.Services.AddScoped<RunnerJob>(); builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<RunnerJob>());
             builder.Services.AddSingleton<HandlerCatalog>(s => { using var scope = s.CreateScope(); return new(scope.ServiceProvider.GetServices<Runner.Contracts.IJobHandler>()); });
             builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<ClusterClock>(); builder.Services.AddSingleton<QueueSignals>();
-            builder.Services.AddSingleton<NodeRegistry>(); builder.Services.AddSingleton<WorkflowService>();
+            builder.Services.AddSingleton<NodeRegistry>(); builder.Services.AddSingleton<WorkflowService>(); builder.Services.AddSingleton<ScheduleService>();
             if (worker) builder.Services.AddHostedService<Worker>();
             host = builder.Build();
             await using var db = await host.Services.GetRequiredService<IDbContextFactory<RunnerDb>>().CreateDbContextAsync();

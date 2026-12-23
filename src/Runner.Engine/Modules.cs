@@ -26,10 +26,15 @@ public interface IRunnerModule
     void ConfigureServices(IServiceCollection services, IConfiguration configuration) { }
     /// <summary>Maps endpoints under the authenticated <c>/api</c> group.</summary>
     void MapEndpoints(RouteGroupBuilder api) { }
-    /// <summary>Maps endpoints outside <c>/api</c> with no session (for example signed webhooks). They authenticate themselves.</summary>
+    /// <summary>
+    /// Maps endpoints outside <c>/api</c>, without a session or role. Each one must authenticate its caller itself
+    /// (for example with a request signature), bound its input and persist its own audit intent.
+    /// </summary>
     void MapPublicEndpoints(IEndpointRouteBuilder app) { }
     /// <summary>API path prefixes (for example <c>/api/flows</c>) whose writes require the Admin role.</summary>
     IReadOnlyList<string> AdminWritePrefixes => [];
+    /// <summary>API path prefixes that need the Admin role for reading as well.</summary>
+    IReadOnlyList<string> AdminPrefixes => [];
     /// <summary>Embedded dashboard script that renders the module's screen, or null for a module without UI.</summary>
     ModuleDashboard? Dashboard => null;
 }

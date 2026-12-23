@@ -1,4 +1,3 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
@@ -6,166 +5,97 @@ using Microsoft.EntityFrameworkCore;
 using Runner.Engine;
 namespace Runner.Flows;
 
-/// <summary>A signal sent to a flow run. The first write for (job, name) wins; rows are deleted with their job.</summary>
+/// <summary>A message to one flow run, for example an approval. The first signal of a name wins.</summary>
 public sealed class FlowSignal
 {
     public Guid Id { get; set; } = Guid.NewGuid();
     public Guid JobId { get; set; }
     public string Name { get; set; } = "";
-    public string PayloadJson { get; set; } = "null";
-    public string? By { get; set; }
+    public string PayloadJson { get; set; } = "{}";
+    public string By { get; set; } = "";
     public DateTime CreatedUtc { get; set; }
 }
 
-public sealed record FlowSignalOutcome(int Status, string? Error);
-public sealed record FlowWait(string Path, string Signal, DateTime TimeoutUtc);
+public enum FlowSignalResult { Accepted, UnknownRun, UnknownSignal, Finished, Duplicate, TooLarge, Closed }
+public sealed record FlowWait(string Step, string[] Signals, DateTime TimeoutUtc);
 
-/// <summary>
-/// Database side of waiting flow steps. Every signal write locks the waiting job's row first, and a suspending run reads
-/// the signals after its own lock on that row (<see cref="FlowRunParticipant"/>), so a wake-up cannot fall in between.
-/// </summary>
-public sealed class FlowRunStore(IDbContextFactory<RunnerDb> factory, FlowLauncher launcher)
+public sealed class FlowSignals(IDbContextFactory<RunnerDb> factory, ClusterClock? clock = null)
 {
-    public const int MaxSignalBytes = 16 * 1024;
-    /// <summary>Key suffix of the checkpoint a wait records before it suspends; its output is recorded under the plain path.</summary>
-    internal const string WaitSuffix = "#wait";
-    /// <summary>Key suffix of a scope's recorded try or catch failure (<c>guard.try#failed</c>).</summary>
-    internal const string FailedSuffix = "#failed";
-    /// <summary>Marker signals written by a finished child run; ':' keeps them apart from operator signal names.</summary>
-    internal static string ChildSignal(Guid childId) => $"child:{childId:N}";
+    public const int MaxPayloadBytes = 16 * 1024;
+    /// <summary>Checkpoint key suffix under which a wait step records its signal names and time limit.</summary>
+    public const string WaitSuffix = "#wait";
 
-    /// <summary>One child per parent run and step: <c>child:&lt;parent&gt;:&lt;path&gt;</c>, with long paths replaced by their hash.</summary>
-    public static string ChildKey(Guid parentId, string path) => $"child:{parentId}:{path}" is { Length: <= 160 } key ? key
-        : $"child:{parentId}:sha256:{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(path)))}";
+    public async Task<FlowSignalResult> SendAsync(Guid jobId, string name, string payloadJson, string by, CancellationToken ct)
+    {
+        if (Encoding.UTF8.GetByteCount(payloadJson) > MaxPayloadBytes) return FlowSignalResult.TooLarge;
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        // Taking the job row first serializes signals for one run with each other and with its suspend.
+        if (await db.Jobs.Where(x => x.Id == jobId && x.Type == FlowJobHandler.JobType).ExecuteUpdateAsync(s => s.SetProperty(x => x.Worker, x => x.Worker), ct) == 0) return FlowSignalResult.UnknownRun;
+        var job = await db.Jobs.AsNoTracking().SingleAsync(x => x.Id == jobId, ct);
+        var request = JsonSerializer.Deserialize<FlowRunRequest>(job.Payload, JsonSerializerOptions.Web)!;
+        var definition = await db.Set<FlowRecord>().Where(x => x.Name == request.Flow && x.Version == request.Version).Select(x => x.DefinitionJson).SingleOrDefaultAsync(ct);
+        // A misspelled name would otherwise be stored and never read.
+        if (definition is null || !FlowParser.Parse(definition).All().Any(x => x.Type == "wait" && FlowParser.SignalNames(x).Contains(name, StringComparer.Ordinal))) return FlowSignalResult.UnknownSignal;
+        if (job.State is JobState.Succeeded or JobState.Cancelled) return FlowSignalResult.Finished;
+        if (await db.Set<FlowSignal>().AnyAsync(x => x.JobId == jobId && x.Name == name, ct)) return FlowSignalResult.Duplicate;
+        if ((await ReachedAsync(db, jobId, ct)).Any(x => x.Closed && x.Wait.Signals.Contains(name, StringComparer.Ordinal))) return FlowSignalResult.Closed;
+        var now = clock?.UtcNow ?? DateTime.UtcNow;
+        db.Add(new FlowSignal { JobId = jobId, Name = name, PayloadJson = payloadJson, By = by.Length <= 200 ? by : by[..200], CreatedUtc = now });
+        await db.SaveChangesAsync(ct);
+        // A run that has not reached a wait keeps its own start or retry time; it finds the signal when it gets there.
+        if (job.State == JobState.Running || await db.Checkpoints.AnyAsync(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix), ct))
+            await JobStore.WakeAsync(db, jobId, now, ct);
+        await tx.CommitAsync(ct);
+        return FlowSignalResult.Accepted;
+    }
 
-    /// <summary>Enqueues the pinned child run, or finds the one an earlier attempt enqueued.</summary>
-    internal async Task<FlowLaunch> StartChildAsync(string flow, int version, JsonNode? input, FlowParent parent, DateTime now, CancellationToken ct)
+    /// <summary>The earliest signal among <paramref name="names"/>, or null.</summary>
+    public async Task<FlowSignal?> FindAsync(Guid jobId, string[] names, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        return await launcher.EnqueueAsync(db, flow, version, input, ChildKey(parent.JobId, parent.Path), parent, now, ct);
+        return await db.Set<FlowSignal>().AsNoTracking().Where(x => x.JobId == jobId && names.Contains(x.Name)).OrderBy(x => x.CreatedUtc).ThenBy(x => x.Name).FirstOrDefaultAsync(ct);
     }
 
     /// <summary>
-    /// Reads a child run for its waiting parent. The marker of an earlier completion is removed before the read: if the child
-    /// was requeued, only its next completion wakes the parent; a completion after the removal writes a new marker.
+    /// The waits a run has reached. One is closed when it returned, or when the scope around it recorded a failure: its list is
+    /// then only replayed, so a signal would never be read. A new attempt opens the waits of an unhandled failure again.
     /// </summary>
-    internal async Task<(JobState State, string? ResultJson)?> ReadChildAsync(Guid parentId, Guid childId, CancellationToken ct)
+    private static async Task<List<(FlowWait Wait, bool Closed)>> ReachedAsync(RunnerDb db, Guid jobId, CancellationToken ct)
     {
-        var marker = ChildSignal(childId);
-        await using var db = await factory.CreateDbContextAsync(ct);
-        await db.Set<FlowSignal>().Where(x => x.JobId == parentId && x.Name == marker).ExecuteDeleteAsync(ct);
-        return await db.Jobs.AsNoTracking().Where(x => x.Id == childId).Select(x => new { x.State, x.ResultJson }).SingleOrDefaultAsync(ct) is { } child
-            ? (child.State, child.ResultJson) : null;
-    }
-
-    /// <summary>Registration check: every pinned child version must exist and be enabled.</summary>
-    public static async Task<string?> MissingChildAsync(RunnerDb db, FlowDocument flow, CancellationToken ct)
-    {
-        foreach (var action in FlowParser.Flatten(flow.Actions).Where(x => x.Type == "flow"))
+        var marks = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.Contains("#")).Select(x => x.Key).ToListAsync(ct);
+        var waiting = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix)).ToListAsync(ct);
+        var steps = waiting.Select(x => x.Key[..^WaitSuffix.Length]).ToArray();
+        var closed = (await db.Checkpoints.Where(x => x.JobId == jobId && steps.Contains(x.Key)).Select(x => x.Key).ToListAsync(ct)).ToHashSet(StringComparer.Ordinal);
+        var keys = marks.ToHashSet(StringComparer.Ordinal);
+        var epoch = 0; while (keys.Contains($"#epoch{epoch + 1}")) epoch++;
+        bool GivenUp(string step)
         {
-            var name = action.Settings["flow"]!.GetValue<string>(); var version = action.Settings["version"]!.GetValue<int>();
-            if (!await db.Set<FlowRecord>().AnyAsync(x => x.Name == name && x.Version == version && x.Enabled, ct))
-                return $"Action '{action.Name}': unknown or disabled child flow {name} v{version}";
+            for (var dot = step.IndexOf('.'); dot >= 0; dot = step.IndexOf('.', dot + 1))
+            {
+                var scope = step[..dot]; var rest = step.AsSpan(dot);
+                if (rest.StartsWith(".body.") && (keys.Contains(scope + "#handled") || keys.Contains($"{scope}#error{epoch}")) ||
+                    rest.StartsWith(".catch.") && (keys.Contains(scope + "#handled") || keys.Contains($"{scope}#catch{epoch}"))) return true;
+            }
+            return false;
         }
-        return null;
+        return [.. waiting.Select(x =>
+        {
+            var value = JsonNode.Parse(x.ValueJson)!; var step = x.Key[..^WaitSuffix.Length];
+            return (new FlowWait(step, [.. value["signals"]!.AsArray().Select(n => n!.GetValue<string>())],
+                DateTimeOffset.Parse(value["resumeAt"]!.GetValue<string>(), System.Globalization.CultureInfo.InvariantCulture).UtcDateTime), closed.Contains(step) || GivenUp(step));
+        })];
     }
 
-    public async Task<FlowSignalOutcome> SignalAsync(Guid jobId, string name, JsonNode? payload, string? by, DateTime now, CancellationToken ct)
-    {
-        var json = payload?.ToJsonString() ?? "null";
-        if (Encoding.UTF8.GetByteCount(json) > MaxSignalBytes) return new(400, "Signal payload exceeds 16 KiB");
-        await using var db = await factory.CreateDbContextAsync(ct);
-        if (await DefinitionAsync(db, jobId, ct) is not { } flow) return new(404, "Unknown flow run");
-        if (!FlowParser.Flatten(flow.Actions).Any(a => a.Type == "wait" && a.Settings["signal"]!.GetValue<string>() == name))
-            return new(404, "The flow has no wait for this signal");
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
-        if (await JobStore.WakeAsync(db, jobId, now, ct) == 0) return new(404, "Unknown flow run");
-        var state = await db.Jobs.AsNoTracking().Where(x => x.Id == jobId).Select(x => x.State).SingleAsync(ct);
-        if (state is JobState.Succeeded or JobState.DeadLetter or JobState.Cancelled) return new(409, "The flow run is finished");
-        if (await db.Set<FlowSignal>().AnyAsync(x => x.JobId == jobId && x.Name == name, ct)) return new(409, "Signal already received");
-        if (await IsOverAsync(db, jobId, name, ct)) return new(409, "The wait for this signal is over");
-        db.Add(new FlowSignal { JobId = jobId, Name = name, PayloadJson = json, By = by?[..Math.Min(by.Length, 200)], CreatedUtc = now });
-        await db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
-        return new(201, null);
-    }
-
-    /// <summary>Waits the run has reached and not finished; null when the job is not a flow run.</summary>
+    /// <summary>Waits the run has reached that have neither ended nor been signalled; null for an unknown flow run.</summary>
     public async Task<IReadOnlyList<FlowWait>?> WaitsAsync(Guid jobId, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        var state = await db.Jobs.AsNoTracking().Where(x => x.Id == jobId && x.Type == FlowJobHandler.JobType).Select(x => (JobState?)x.State).SingleOrDefaultAsync(ct);
+        var state = await db.Jobs.Where(x => x.Id == jobId && x.Type == FlowJobHandler.JobType).Select(x => (JobState?)x.State).SingleOrDefaultAsync(ct);
         if (state is null) return null;
-        if (state is JobState.Succeeded or JobState.DeadLetter or JobState.Cancelled) return [];
-        return [.. (await OpenWaitsAsync(db, jobId, ct)).Where(x => FlowParser.ActionName().IsMatch(x.Signal))];
-    }
-
-    internal async Task<JsonObject?> FindSignalAsync(Guid jobId, string name, CancellationToken ct)
-    {
-        await using var db = await factory.CreateDbContextAsync(ct);
-        return await db.Set<FlowSignal>().AsNoTracking().SingleOrDefaultAsync(x => x.JobId == jobId && x.Name == name, ct) is { } signal
-            ? new JsonObject { ["signal"] = name, ["payload"] = JsonNode.Parse(signal.PayloadJson), ["by"] = signal.By } : null;
-    }
-
-    /// <summary>The run reached the wait and left it: answered, timed out, or abandoned by a failure that a scope caught.</summary>
-    private static async Task<bool> IsOverAsync(RunnerDb db, Guid jobId, string signal, CancellationToken ct)
-    {
-        if ((await OpenWaitsAsync(db, jobId, ct)).Any(x => x.Signal == signal)) return false;
-        var reached = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix)).Select(x => x.ValueJson).ToListAsync(ct);
-        return reached.Any(x => JsonNode.Parse(x)!["signal"]!.GetValue<string>() == signal);
-    }
-
-    /// <summary>Waits the run can still continue from. A wait inside a list with a recorded failure is abandoned: nothing will read its signal.</summary>
-    internal static async Task<List<FlowWait>> OpenWaitsAsync(RunnerDb db, Guid jobId, CancellationToken ct)
-    {
-        var rows = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(WaitSuffix) &&
-                !db.Checkpoints.Any(done => done.JobId == jobId && done.Key + WaitSuffix == x.Key))
-            .OrderBy(x => x.Key).Select(x => new { x.Key, x.ValueJson }).ToListAsync(ct);
-        if (rows.Count == 0) return [];
-        var failed = await db.Checkpoints.AsNoTracking().Where(x => x.JobId == jobId && x.Key.EndsWith(FailedSuffix)).Select(x => x.Key).ToListAsync(ct);
-        rows.RemoveAll(x => failed.Any(f => x.Key.StartsWith(f[..^FailedSuffix.Length] + ".", StringComparison.Ordinal)));
-        return rows.ConvertAll(x =>
-        {
-            var value = JsonNode.Parse(x.ValueJson)!;
-            return new FlowWait(x.Key[..^WaitSuffix.Length], value["signal"]!.GetValue<string>(), DateTime.SpecifyKind(value["resumeAt"]!.GetValue<DateTime>(), DateTimeKind.Utc));
-        });
-    }
-
-    private static async Task<FlowDocument?> DefinitionAsync(RunnerDb db, Guid jobId, CancellationToken ct)
-    {
-        var payload = await db.Jobs.AsNoTracking().Where(x => x.Id == jobId && x.Type == FlowJobHandler.JobType).Select(x => x.Payload).SingleOrDefaultAsync(ct);
-        if (payload is null || JsonSerializer.Deserialize<FlowRunRequest>(payload, JsonSerializerOptions.Web) is not { } request) return null;
-        var definition = await db.Set<FlowRecord>().AsNoTracking().Where(x => x.Name == request.Flow && x.Version == request.Version).Select(x => x.DefinitionJson).SingleOrDefaultAsync(ct);
-        return definition is null ? null : FlowParser.Parse(definition);
-    }
-}
-
-/// <summary>
-/// Wakes the parent in the transaction that finishes a child run, and keeps a suspending run from sleeping through a
-/// signal or child completion that arrived in the meantime. A child finalized outside completion (cancellation, or a lease
-/// that expired on the last attempt) is found by the parent's periodic check instead.
-/// </summary>
-public sealed class FlowRunParticipant : IJobCompletionParticipant
-{
-    public bool HasWork(Job job) => Parent(job) is not null;
-
-    public async Task OnCompletingAsync(RunnerDb db, Job job, JobState finalState, DateTime now, CancellationToken ct)
-    {
-        if (finalState == JobState.Pending || Parent(job) is not { } parent) return; // a retry is not the child's outcome
-        if (await JobStore.WakeAsync(db, parent.JobId, now, ct) == 0) return; // the parent was deleted
-        var marker = FlowRunStore.ChildSignal(job.Id);
-        if (!await db.Set<FlowSignal>().AnyAsync(x => x.JobId == parent.JobId && x.Name == marker, ct))
-            db.Add(new FlowSignal { JobId = parent.JobId, Name = marker, CreatedUtc = now });
-    }
-
-    private static FlowParent? Parent(Job job) => job.Type != FlowJobHandler.JobType || !job.Payload.Contains("\"parent\"", StringComparison.Ordinal) ? null
-        : JsonSerializer.Deserialize<FlowRunRequest>(job.Payload, JsonSerializerOptions.Web)?.Parent;
-
-    public async Task<bool> ResumeNowAsync(RunnerDb db, Job job, CancellationToken ct)
-    {
-        if (job.Type != FlowJobHandler.JobType) return false;
-        var signals = await db.Set<FlowSignal>().AsNoTracking().Where(x => x.JobId == job.Id).Select(x => x.Name).ToListAsync(ct);
-        // Only a wait the run already reached counts: a signal for a later step must not cut a delay short.
-        return signals.Count > 0 && (await FlowRunStore.OpenWaitsAsync(db, job.Id, ct)).Any(x => signals.Contains(x.Signal));
+        if (state is not (JobState.Pending or JobState.Running)) return [];
+        var reached = await ReachedAsync(db, jobId, ct);
+        var sent = await db.Set<FlowSignal>().Where(x => x.JobId == jobId).Select(x => x.Name).ToListAsync(ct);
+        return [.. reached.Where(x => !x.Closed && !x.Wait.Signals.Any(sent.Contains)).Select(x => x.Wait).OrderBy(x => x.Step, StringComparer.Ordinal)];
     }
 }

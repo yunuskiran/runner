@@ -3,8 +3,8 @@ namespace Runner.Engine;
 
 public static class Admission
 {
-    private static readonly string[] ReservedPrefixes = ["schedule:", "dbqueue:", "hook:", "child:"];
-    /// <summary>Idempotency keys Runner generates itself. A caller that took one could block a schedule, delivery, webhook or child run.</summary>
+    private static readonly string[] ReservedPrefixes = ["schedule:", "dbqueue:", "runner-flow:", "runner-hook:"];
+    /// <summary>Keys that Runner assigns itself. A caller that took one could block a schedule, a queue delivery, a webhook or a child flow.</summary>
     public static bool ReservedKey(string? key) => key is not null && ReservedPrefixes.Any(x => key.StartsWith(x, StringComparison.Ordinal));
 
     // Call inside the enqueue transaction, before channel/job writes. Covers all API replicas.

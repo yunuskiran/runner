@@ -1,85 +1,103 @@
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.EntityFrameworkCore;
-using Microsoft.Extensions.Configuration;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Runner.Engine;
 namespace Runner.Flows;
 
-/// <summary>
-/// Signed webhook triggers: <c>POST /hooks/flows/{trigger}</c> with
-/// <c>X-Runner-Signature: t=&lt;unix seconds&gt;,v1=&lt;hex HMAC-SHA256(secret, t + "." + body)&gt;</c>.
-/// Signatures older or newer than five minutes are refused; the same delivery maps to one idempotency key, so a
-/// redelivered webhook starts one run. There is no session; the secret comes from configuration, never from a request.
-/// </summary>
+/// <summary>One signed webhook (<c>Flows:Triggers:&lt;name&gt;</c>). The secret itself stays in the environment.</summary>
+public sealed class FlowTrigger
+{
+    public string Flow { get; set; } = "";
+    public int Version { get; set; }
+    /// <summary>Name of the environment variable that holds the signing secret (at least 32 characters).</summary>
+    public string SecretEnv { get; set; } = "";
+}
+
 public static class FlowWebhooks
 {
-    public const int MaxBodyBytes = 256 * 1024, MaxSkewSeconds = 300;
-    public const string SignatureHeader = "X-Runner-Signature";
+    public const string Header = "X-Runner-Signature", RateLimitPolicy = "webhook";
+    public const int MaxBodyBytes = 256 * 1024, MaxAgeSeconds = 300, MinSecretLength = 32;
 
-    public static bool Verify(string secret, string? header, ReadOnlySpan<byte> body, DateTime now, out string digest)
+    /// <summary>
+    /// Checks <c>t=&lt;unix&gt;,v1=&lt;hex HMAC-SHA256(secret, t + "." + body)&gt;</c> and returns the canonical digest, or null.
+    /// The digest identifies the delivery, so repeating the same signed request starts no second run.
+    /// </summary>
+    public static string? Verify(string secret, string? header, ReadOnlySpan<byte> body, DateTime now)
     {
-        digest = "";
-        if (string.IsNullOrEmpty(header) || secret.Length == 0) return false;
-        string? t = null, v1 = null;
-        foreach (var part in header.Split(','))
+        string? time = null, signature = null;
+        foreach (var part in (header is { Length: <= 256 } ? header : "").Split(',', StringSplitOptions.TrimEntries))
         {
-            var pair = part.Trim().Split('=', 2);
-            if (pair.Length != 2) return false;
-            if (pair[0] == "t") t = pair[1]; else if (pair[0] == "v1") v1 = pair[1];
+            if (part.StartsWith("t=", StringComparison.Ordinal)) time ??= part[2..];
+            else if (part.StartsWith("v1=", StringComparison.Ordinal)) signature ??= part[3..];
         }
-        if (t is null || v1 is not { Length: 64 } || !long.TryParse(t, NumberStyles.None, CultureInfo.InvariantCulture, out var seconds)) return false;
-        if (Math.Abs(new DateTimeOffset(now).ToUnixTimeSeconds() - seconds) > MaxSkewSeconds) return false;
-        byte[] given;
-        try { given = Convert.FromHexString(v1); } catch (FormatException) { return false; }
-        var prefix = Encoding.UTF8.GetBytes(t + ".");
-        var signed = new byte[prefix.Length + body.Length];
-        prefix.CopyTo(signed, 0); body.CopyTo(signed.AsSpan(prefix.Length));
-        var expected = HMACSHA256.HashData(Encoding.UTF8.GetBytes(secret), signed);
-        if (!CryptographicOperations.FixedTimeEquals(expected, given)) return false;
-        digest = Convert.ToHexStringLower(expected);
-        return true;
+        if (signature is not { Length: 64 } || !long.TryParse(time, NumberStyles.None, CultureInfo.InvariantCulture, out var unix)) return null;
+        var age = new DateTimeOffset(now, TimeSpan.Zero).ToUnixTimeSeconds() - unix;
+        if (age is > MaxAgeSeconds or < -MaxAgeSeconds) return null;
+        var expected = Sign(secret, time, body);
+        return CryptographicOperations.FixedTimeEquals(Encoding.ASCII.GetBytes(expected), Encoding.ASCII.GetBytes(signature.ToLowerInvariant())) ? expected : null;
     }
 
-    public static string IdempotencyKey(string trigger, string digest) => $"hook:{trigger}:{digest}";
+    public static string Sign(string secret, string time, ReadOnlySpan<byte> body)
+    {
+        using var hmac = IncrementalHash.CreateHMAC(HashAlgorithmName.SHA256, Encoding.UTF8.GetBytes(secret));
+        hmac.AppendData(Encoding.UTF8.GetBytes(time + ".")); hmac.AppendData(body);
+        return Convert.ToHexStringLower(hmac.GetHashAndReset());
+    }
+
+    public static string Key(string trigger, string digest) => FlowLauncher.HookPrefix + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes($"{trigger}:{digest}")));
+
+    /// <summary>Reads at most <paramref name="limit"/> bytes; null when the body is larger.</summary>
+    internal static async Task<byte[]?> ReadBodyAsync(HttpContext http, int limit, CancellationToken ct)
+    {
+        if (http.Request.ContentLength > limit) return null;
+        if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } feature) feature.MaxRequestBodySize = limit + 1;
+        using var buffer = new MemoryStream(); var chunk = new byte[16384]; int read;
+        while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
+        {
+            if (buffer.Length + read > limit) return null;
+            buffer.Write(chunk, 0, read);
+        }
+        return buffer.ToArray();
+    }
+
+    /// <summary>An empty body means no input; anything else must be a JSON object.</summary>
+    internal static bool TryParseInput(byte[] body, out JsonObject? input)
+    {
+        input = null;
+        if (body.Length == 0) return true;
+        try { input = JsonNode.Parse(body) as JsonObject; return input is not null; }
+        catch (JsonException) { return false; }
+    }
 
     public static void MapFlowWebhooks(this IEndpointRouteBuilder app) =>
-        app.MapPost("/hooks/flows/{trigger}", async (string trigger, HttpContext http, IOptions<FlowOptions> options, IConfiguration configuration,
-            IDbContextFactory<RunnerDb> factory, FlowLauncher launcher, ClusterClock clock, ILoggerFactory logs, CancellationToken ct) =>
+        app.MapPost("/hooks/flows/{trigger}", async (string trigger, HttpContext http, IOptions<FlowOptions> options, FlowLauncher launcher,
+            IDbContextFactory<RunnerDb> factory, ClusterClock clock, QueueSignals queue, CancellationToken ct) =>
         {
-            if (!FlowParser.ActionName().IsMatch(trigger) || !options.Value.Triggers.TryGetValue(trigger, out var definition)) return Results.NotFound();
-            var secret = configuration[definition.SecretEnv];
-            if (string.IsNullOrEmpty(definition.SecretEnv) || string.IsNullOrEmpty(secret)) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
-            if (http.Request.ContentLength > MaxBodyBytes) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-            // The host's global body limit is lower; the size is enforced below while reading.
-            if (http.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = MaxBodyBytes + 1;
-            using var buffer = new MemoryStream();
-            var chunk = new byte[16 * 1024];
-            int read;
-            while ((read = await http.Request.Body.ReadAsync(chunk, ct)) > 0)
-            {
-                if (buffer.Length + read > MaxBodyBytes) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
-                buffer.Write(chunk, 0, read);
-            }
-            var body = buffer.ToArray();
-            if (!Verify(secret, http.Request.Headers[SignatureHeader].ToString(), body, clock.UtcNow, out var digest)) return Results.Unauthorized();
-            JsonNode? input;
-            try { input = body.Length == 0 ? null : JsonNode.Parse(body); } catch (System.Text.Json.JsonException) { return Results.BadRequest(new { error = "Body must be a JSON object" }); }
+            if (!options.Value.Triggers.TryGetValue(trigger, out var config)) return Results.NotFound();
+            var secret = config.SecretEnv.Length > 0 ? Environment.GetEnvironmentVariable(config.SecretEnv) : null;
+            if (secret is not { Length: >= MinSecretLength }) return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
+            if (await ReadBodyAsync(http, MaxBodyBytes, ct) is not { } body) return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+            if (Verify(secret, http.Request.Headers[Header], body, clock.UtcNow) is not { } digest) return Results.Unauthorized();
+            if (!TryParseInput(body, out var input)) return Results.BadRequest(new { error = "The body must be a JSON object" });
+            // A verified delivery is an authenticated write: its audit intent is stored before the run is queued.
             await using var db = await factory.CreateDbContextAsync(ct);
-            var launch = await launcher.EnqueueAsync(db, definition.Flow, definition.Version, input, IdempotencyKey(trigger, digest), null, clock.UtcNow, ct);
-            if (launch.Job is null)
-            {
-                logs.CreateLogger("Runner.Flows.Webhooks").LogWarning("Webhook trigger {Trigger} refused: {Status}", trigger, launch.Status);
-                return Results.Json(new { error = launch.Error }, statusCode: launch.Status);
-            }
-            return Results.Json(new { id = launch.Job.Id }, statusCode: StatusCodes.Status202Accepted);
-        });
+            var record = new AuditRecord { StartedUtc = clock.UtcNow, Actor = "webhook:" + trigger, AuthenticationType = "Webhook", Method = "POST", Path = "/hooks/flows/" + trigger, TraceId = http.TraceIdentifier };
+            db.AuditRecords.Add(record); await db.SaveChangesAsync(ct);
+            var launch = await launcher.EnqueueAsync(config.Flow, config.Version, input, Key(trigger, digest), null, 5, ct);
+            var status = launch.Job is not null ? StatusCodes.Status202Accepted : StatusCodes.Status503ServiceUnavailable;
+            var details = JsonSerializer.Serialize(new { resource = launch.Job is null ? null : $"/api/jobs/{launch.Job.Id}", change = new { config.Flow, config.Version } }, JsonSerializerOptions.Web);
+            await db.AuditRecords.Where(x => x.Id == record.Id).ExecuteUpdateAsync(s => s.SetProperty(x => x.CompletedUtc, clock.UtcNow).SetProperty(x => x.DetailsJson, details).SetProperty(x => x.StatusCode, status), CancellationToken.None);
+            // The sender only learns that the run cannot start now (disabled flow, no capacity); it should deliver again later.
+            if (launch.Job is null) return Results.StatusCode(status);
+            queue.Pulse();
+            return Results.Json(new { id = launch.Job.Id }, statusCode: status);
+        }).RequireRateLimiting(RateLimitPolicy);
 }

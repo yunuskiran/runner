@@ -36,7 +36,9 @@ public sealed class JobCheckpoint
 public sealed class JobAlert
 {
     public Guid Id { get; set; }
+    /// <summary>The failed job; empty for a missed schedule occurrence that never became a job.</summary>
     public Guid JobId { get; set; }
+    public Guid? ScheduleId { get; set; }
     public string JobType { get; set; } = "";
     public string ErrorCode { get; set; } = "";
     public DateTime CreatedUtc { get; set; }

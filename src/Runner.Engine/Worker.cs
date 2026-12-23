@@ -9,7 +9,7 @@ namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
     IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
-    HostOperationRegistry? host = null) : BackgroundService
+    ScheduleService schedules, HostOperationRegistry? host = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -65,6 +65,8 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                 {
                     var work = await store.BackgroundWorkAsync(now, ct);
                     var dispatched = work.Schedules ? await store.DispatchSchedulesAsync(now, ct) : 0;
+                    // After dispatch, so only occurrences that really could not start count as stuck.
+                    if (work.Schedules || work.Deadlines) await schedules.CheckDeadlinesAsync(now, ct);
                     if (work.Workflows) dispatched += await workflows.AdvanceAsync(now, ct);
                     if (work.Recovery) await store.RecoverAsync(now, ct);
                     if (dispatched > 0) signals.Pulse();
@@ -133,7 +135,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
         var timer = Stopwatch.StartNew();
         string? error = null;
         string? resultJson = null;
-        JobSuspendedException? suspend = null;
+        JobSuspendedException? suspension = null;
         try
         {
             await using var scope = scopes.CreateAsyncScope();
@@ -147,7 +149,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
             }), execution.Token);
             execution.Token.ThrowIfCancellationRequested();
         }
-        catch (JobSuspendedException e) when (!execution.IsCancellationRequested) { suspend = e; }
+        catch (JobSuspendedException e) { suspension = e; }
         catch (OperationCanceledException) { error = stopping.IsCancellationRequested ? "shutdown" : "cancelled_or_timed_out"; }
         catch (RunnerOperationException e) { error = ErrorCodes.Safe(e.Code); log.LogError("Job operation failed: {ErrorCode}", error); }
         catch (Exception e) { error = "handler_failed"; log.LogError("Job handler failed: {ErrorType}", e.GetType().Name); }
@@ -160,17 +162,11 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
         // On shutdown leave ownership to expire; another process can recover the job.
         if (stopping.IsCancellationRequested) { JobTelemetry.End(activity, "shutdown"); return; }
         using var finalization = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-        if (suspend is not null)
-        {
-            var parked = await store.SuspendAsync(job, nodes.UtcNow, suspend.ResumeAtUtc, suspend.Step, finalization.Token);
-            if (!parked) log.LogWarning("Suspend rejected: lease lost or cancellation requested");
-            JobTelemetry.End(activity, parked ? "suspended" : "lease_lost");
-            Finished.Add(1, new KeyValuePair<string, object?>("outcome", parked ? "suspended" : "lease_lost"));
-            return;
-        }
-        var completed = await store.CompleteAsync(job, nodes.UtcNow, error, finalization.Token, resultJson);
+        var completed = suspension is null
+            ? await store.CompleteAsync(job, nodes.UtcNow, error, finalization.Token, resultJson)
+            : await store.SuspendAsync(job, nodes.UtcNow, suspension.ResumeAtUtc, suspension.Step, finalization.Token);
         if (!completed) log.LogWarning("Completion rejected: lease lost or cancellation requested");
-        var outcome = completed ? error ?? "succeeded" : "lease_lost";
+        var outcome = !completed ? "lease_lost" : suspension is not null ? "suspended" : error ?? "succeeded";
         JobTelemetry.End(activity, outcome);
         Finished.Add(1, new KeyValuePair<string, object?>("outcome", outcome));
         Duration.Record(timer.Elapsed.TotalSeconds);

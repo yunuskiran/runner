@@ -64,7 +64,8 @@ public static class SchemaUpgrade
         }
         await db.Attempts.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
         await db.JobLogs.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
-        await db.Alerts.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
+        // Later versions add columns, so earlier versions verify only the shape they created.
+        await db.Alerts.AsNoTracking().OrderBy(x => x.Id).Select(x => new { x.Id, x.JobId, x.JobType, x.ErrorCode, x.CreatedUtc, x.Acknowledged, x.DeliveryState, x.DeliveryAttempts, x.NextDeliveryUtc, x.DeliveryToken, x.DeliveryLeaseUtc }).Take(1).ToListAsync(ct);
         await RecordVersionAsync(db, 3, ct);
         await transaction.CommitAsync(ct);
     }
@@ -146,13 +147,13 @@ public static class SchemaUpgrade
             { command.CommandText = batch; await command.ExecuteNonQueryAsync(ct); }
         }
         await db.WorkerNodes.Probe(db).Take(1).ToListAsync(ct);
-        await db.Jobs.AsNoTracking().OrderBy(x => x.Id).Take(1).ToListAsync(ct);
+        await db.Jobs.AsNoTracking().OrderBy(x => x.Id).Select(x => new { x.Id, x.WorkflowId, x.StepKey, x.Queue, x.Priority, x.PriorityUtc }).Take(1).ToListAsync(ct);
         await db.PluginPackages.Probe(db).Select(x => x.ManifestJson).Take(1).ToListAsync(ct);
         await db.PluginChannels.Probe(db).Select(x => x.MaxConcurrency).Take(1).ToListAsync(ct);
         await db.JobDependencies.Probe(db).Take(1).ToListAsync(ct);
         await db.Workflows.Probe(db).Take(1).ToListAsync(ct);
         await db.AuditRecords.Probe(db).Take(1).ToListAsync(ct);
-        await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+        await db.Schedules.Probe(db).Select(x => new { x.Id, x.Type, x.Payload, x.IntervalSeconds, x.NextUtc, x.Enabled, x.Cron, x.TimeZoneId, x.MisfirePolicy, x.PackageId, x.PackageVersion }).Take(1).ToListAsync(ct);
         await RecordVersionAsync(db, 6, ct); await tx.CommitAsync(ct);
     }
 
@@ -164,13 +165,34 @@ public static class SchemaUpgrade
             async (d, token) => await d.Checkpoints.AsNoTracking().OrderBy(x => x.JobId).Take(1).ToListAsync(token)), ct);
     }
 
-    /// <summary>Core versions 2–7, then every registered module upgrade in version order. Repeatable.</summary>
+    /// <summary>Version 13: schedule names, revisions, deadlines and run history, and the wake flag of suspended jobs. The version ledger is shared with modules (8–12).</summary>
+    public const int ScheduleOperationsVersion = 13;
+    private static readonly ModuleUpgrade ScheduleOperations = new(ScheduleOperationsVersion, "ScheduleRuns", typeof(SchemaUpgrade).Assembly,
+        "Runner.Engine.Migrations.013-schedule-operations", async (db, ct) =>
+        {
+            await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
+            // Only this version's columns: later versions add more to the same table.
+            await db.Schedules.Probe(db).Select(x => new { x.Name, x.DeadlineSeconds, x.Revision }).Take(1).ToListAsync(ct);
+            await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
+            await db.Jobs.Probe(db).Take(1).ToListAsync(ct);
+        });
+
+    /// <summary>Version 14: applications set up in the dashboard and the attempt limit of schedules.</summary>
+    public const int ApplicationsVersion = 14;
+    private static readonly ModuleUpgrade Applications = new(ApplicationsVersion, "Applications", typeof(SchemaUpgrade).Assembly,
+        "Runner.Engine.Migrations.014-applications", async (db, ct) =>
+        {
+            await db.Applications.Probe(db).Take(1).ToListAsync(ct);
+            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+        });
+
+    /// <summary>Core versions 2–7, 13 and 14 together with every registered module upgrade, in version order. Repeatable.</summary>
     public static async Task ApplyAllAsync(RunnerDb db, CancellationToken ct = default)
     {
         await ApplyCheckpointsAsync(db, ct);
-        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).OrderBy(x => x.Version).ToList();
+        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).OrderBy(x => x.Version).ToList();
         if (upgrades.Select(x => x.Version).Distinct().Count() != upgrades.Count || upgrades.Any(x => x.Version <= 7))
-            throw new InvalidOperationException("Module schema versions must be unique and greater than 7");
+            throw new InvalidOperationException("Module schema versions must be unique, greater than 7 and not a core version");
         foreach (var upgrade in upgrades) await ApplyVersionAsync(db, upgrade, ct);
     }
 

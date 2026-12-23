@@ -12,6 +12,6 @@ public static class JobTelemetry
     {
         if (activity is null) return;
         activity.SetTag("runner.outcome", outcome);
-        if (outcome != "succeeded") activity.SetTag("runner.error_code", outcome).SetStatus(ActivityStatusCode.Error);
+        if (outcome is not ("succeeded" or "suspended")) activity.SetTag("runner.error_code", outcome).SetStatus(ActivityStatusCode.Error);
     }
 }

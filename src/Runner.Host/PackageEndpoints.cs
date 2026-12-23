@@ -37,6 +37,13 @@ public static class PackageEndpoints
                 .Skip(Math.Clamp(page ?? 0, 0, 10000) * 50).Take(50)
                 .Select(x => new PackageInfo(x.PackageId, x.Version, x.EntryAssembly, x.EntryType, x.Digest, x.InstalledUtc, x.DefaultExecutionMode)).ToListAsync(ct);
         });
+        // The dashboard draws the payload form from this; null means the version accepts any JSON object.
+        routes.MapGet("/{id}/versions/{version}/schema", async (string id, string version, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
+        {
+            await using var db = await factory.CreateDbContextAsync(ct);
+            var manifest = await db.PluginPackages.AsNoTracking().Where(x => x.PackageId == id && x.Version == version).Select(x => x.ManifestJson).SingleOrDefaultAsync(ct);
+            return manifest is null ? Results.NotFound() : Results.Ok(new { payloadSchema = PluginManifest.Parse(manifest).PayloadSchema });
+        });
         routes.MapGet("/{id}/history", async (string id, int? page, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {
             await using var db = await factory.CreateDbContextAsync(ct);

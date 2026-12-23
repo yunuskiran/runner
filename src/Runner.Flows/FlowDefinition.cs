@@ -16,7 +16,11 @@ public sealed class FlowRecord
 }
 
 /// <summary>Parsed flow: an ordered list of named actions, Logic Apps style.</summary>
-public sealed record FlowDocument(IReadOnlyList<FlowAction> Actions, bool Checkpoints);
+/// <param name="Output">Optional template evaluated when the run succeeds; a parent flow reads it from its child step.</param>
+public sealed record FlowDocument(IReadOnlyList<FlowAction> Actions, bool Checkpoints, JsonNode? Output = null)
+{
+    public IEnumerable<FlowAction> All() => FlowAction.Flatten(Actions);
+}
 
 /// <summary>
 /// One action. <see cref="Settings"/> holds the raw JSON object; string values may contain <c>{{ expression }}</c>
@@ -24,39 +28,41 @@ public sealed record FlowDocument(IReadOnlyList<FlowAction> Actions, bool Checkp
 /// </summary>
 public sealed record FlowAction(string Name, string Type, JsonObject Settings, IReadOnlyList<FlowAction> Actions, IReadOnlyList<FlowAction> Else)
 {
-    /// <summary>switch cases (Key = "case0"…, Value = the case value) and parallel branches (Key = branch name).</summary>
+    /// <summary>Further nested lists: scope <c>catch</c>/<c>finally</c>, switch cases and default, parallel branches. Keys appear in checkpoint paths.</summary>
     public IReadOnlyList<FlowBranch> Branches { get; init; } = [];
-    /// <summary>scope: steps that run after try and catch, whether or not they failed.</summary>
-    public IReadOnlyList<FlowAction> Finally { get; init; } = [];
-    /// <summary>Every directly nested step list.</summary>
-    public IEnumerable<FlowAction> Children => Actions.Concat(Else).Concat(Finally).Concat(Branches.SelectMany(b => b.Actions));
+    public IEnumerable<FlowAction> Nested => Actions.Concat(Else).Concat(Branches.SelectMany(x => x.Actions));
+    public IReadOnlyList<FlowAction> Branch(string key) => Branches.FirstOrDefault(x => x.Key == key)?.Actions ?? [];
+    public static IEnumerable<FlowAction> Flatten(IEnumerable<FlowAction> actions) => actions.SelectMany(x => Flatten(x.Nested).Prepend(x));
 }
 
-/// <summary>A switch case or a parallel branch.</summary>
-public sealed record FlowBranch(string Key, JsonNode? Value, IReadOnlyList<FlowAction> Actions);
+public sealed record FlowBranch(string Key, IReadOnlyList<FlowAction> Actions);
+
+/// <summary>Retry policy of one step: <c>{ count, interval, type: fixed|exponential, maxInterval }</c>, in seconds.</summary>
+public sealed record FlowRetry(int Count, int Interval, bool Exponential, int MaxInterval)
+{
+    /// <summary>Longer waits suspend the job instead of holding a worker slot.</summary>
+    public const int InProcessSeconds = 30;
+    public static readonly string[] Types = ["http", "database", "mail", "dbqueue"];
+    public double Seconds(int retry) => Math.Min(MaxInterval, Exponential ? Interval * Math.Pow(2, retry - 1) : Interval);
+    public bool Suspends => Seconds(Count) > InProcessSeconds;
+
+    public static FlowRetry? Of(FlowAction action)
+    {
+        if (action.Settings["retry"] is not JsonObject r) return null;
+        int Number(string key, int fallback) => r[key]?.GetValue<int>() ?? fallback;
+        return new(Number("count", 3), Number("interval", 10), r["type"]?.GetValue<string>() == "exponential", Number("maxInterval", 3600));
+    }
+}
 
 public sealed class FlowValidationException(string message) : Exception(message);
 
 public static partial class FlowParser
 {
-    public const int MaxActions = 200, MaxDepth = 4, MaxSwitchCases = 20, MaxParallelBranches = 10, MaxDefinitionBytes = 256 * 1024;
-    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue", "delay", "scope", "switch", "parallel", "variable", "wait", "flow"];
-    public const int MaxDelaySeconds = 31 * 86400;
-    public const int MaxInProcessBackoffSeconds = 30, MaxRetryIntervalSeconds = 86400;
-
-    /// <summary>Back-off before retry <paramref name="n"/> (1-based): fixed, or exponential with ±10% jitter, capped at maxInterval.</summary>
-    public static TimeSpan Backoff(JsonObject retry, int n, double random)
-    {
-        var interval = retry["interval"]!.GetValue<int>();
-        if (retry["type"]?.GetValue<string>() != "exponential") return TimeSpan.FromSeconds(interval);
-        var cap = retry["maxInterval"]?.GetValue<int>() ?? MaxRetryIntervalSeconds;
-        var seconds = Math.Min(cap, interval * Math.Pow(2, n - 1)) * (0.9 + 0.2 * random);
-        return TimeSpan.FromSeconds(seconds);
-    }
-
-    /// <summary>Longest back-off a retry policy can produce, jitter included.</summary>
-    public static double MaxBackoffSeconds(JsonObject retry) =>
-        Enumerable.Range(1, retry["count"]!.GetValue<int>()).Max(n => Backoff(retry, n, 1).TotalSeconds);
+    public const int MaxActions = 200, MaxDepth = 4, MaxDefinitionBytes = 256 * 1024,
+        MaxDelaySeconds = 31 * 86400, MaxCases = 20, MaxBranches = 10, MaxSignals = 10;
+    public static readonly string[] ActionTypes = ["http", "database", "mail", "compose", "condition", "foreach", "fail", "dbqueue",
+        "delay", "scope", "switch", "parallel", "variable", "wait", "flow"];
+    private static readonly string[] Containers = ["condition", "foreach", "scope", "switch", "parallel"];
 
     [GeneratedRegex("^[A-Za-z][A-Za-z0-9_]{0,63}$")] public static partial Regex ActionName();
     [GeneratedRegex(@"^[a-zA-Z][a-zA-Z0-9_.-]{0,119}$")] public static partial Regex FlowName();
@@ -71,24 +77,50 @@ public static partial class FlowParser
         catch (JsonException) { throw new FlowValidationException("Flow definition must be valid JSON"); }
         if (root is not JsonObject obj || obj["actions"] is not JsonArray actions) throw new FlowValidationException("Flow definition needs an 'actions' array");
         var count = 0;
-        var parsed = ParseList(actions, 1, ref count, new HashSet<string>(StringComparer.Ordinal));
+        List<FlowAction> parsed;
+        try { parsed = ParseList(actions, 1, ref count, new HashSet<string>(StringComparer.Ordinal)); }
+        catch (Exception e) when (e is InvalidOperationException or FormatException) { throw new FlowValidationException("A setting has the wrong JSON type"); }
         if (parsed.Count == 0) throw new FlowValidationException("Flow needs at least one action");
         var checkpoints = obj["checkpoints"] is not JsonValue flag || flag.GetValueKind() != JsonValueKind.False;
-        var all = Flatten(parsed).ToList();
-        CheckVariableWrites(parsed, concurrent: false, topLevel: true);
-        // A signal is stored once per run and name, so two waits on one name could not be told apart.
-        var signals = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var wait in all.Where(x => x.Type == "wait"))
-            if (!signals.Add(wait.Settings["signal"]!.GetValue<string>())) throw new FlowValidationException($"Action '{wait.Name}': wait signal names must be unique in the flow");
-        if (all.Any(IsSuspendPoint))
-        {
-            // A suspended run resumes by replaying checkpoints; receive locks do not survive a suspend.
-            if (!checkpoints) throw new FlowValidationException("Suspend points need checkpoints: remove \"checkpoints\": false");
-            if (all.Any(x => x.Type == "dbqueue" && x.Settings["operation"]?.GetValue<string>() == "receive"))
-                throw new FlowValidationException("A flow with a dbqueue receive cannot have suspend points (delay, wait, child flow, long retry)");
-        }
-        return new FlowDocument(parsed, checkpoints);
+        var document = new FlowDocument(parsed, checkpoints, obj["output"]);
+        ValidateDurability(document);
+        return document;
     }
+
+    /// <summary>True when the step can give its worker slot back and continue later, possibly on another node.</summary>
+    public static bool Suspends(FlowAction action) => action.Type is "delay" or "wait" or "flow" || FlowRetry.Of(action) is { Suspends: true };
+
+    private static void ValidateDurability(FlowDocument flow)
+    {
+        if (flow.All().FirstOrDefault(Suspends) is { } waiting)
+        {
+            if (!flow.Checkpoints) throw new FlowValidationException($"Action '{waiting.Name}' can suspend the run. Suspend points need checkpoints");
+            // Message locks belong to one attempt and are released when it suspends.
+            if (flow.All().Any(x => x.Type == "dbqueue" && x.Settings["operation"]!.GetValue<string>() == "receive"))
+                throw new FlowValidationException($"Action '{waiting.Name}' can suspend the run, which a flow with a dbqueue receive cannot do; start a flow per message with a topic subscription instead");
+        }
+        var signals = new HashSet<string>(StringComparer.Ordinal);
+        Walk(flow.Actions, concurrent: false, looped: false);
+
+        void Walk(IEnumerable<FlowAction> actions, bool concurrent, bool looped)
+        {
+            foreach (var a in actions)
+            {
+                // Replay recomputes variables in order, so writes need one defined order.
+                if (concurrent && a.Type == "variable") throw new FlowValidationException($"Action '{a.Name}': variables cannot be written inside parallel or a foreach with concurrency above 1");
+                if (a.Type == "wait")
+                {
+                    if (looped) throw new FlowValidationException($"Action '{a.Name}': wait cannot be inside foreach because a signal belongs to the whole run; use a child flow per item");
+                    foreach (var signal in SignalNames(a)) if (!signals.Add(signal)) throw new FlowValidationException($"Action '{a.Name}': signal '{signal}' is already awaited by another step");
+                }
+                var loop = a.Type == "foreach";
+                Walk(a.Nested, concurrent || a.Type == "parallel" || (loop && (a.Settings["concurrency"]?.GetValue<int>() ?? 1) > 1), looped || loop);
+            }
+        }
+    }
+
+    public static string[] SignalNames(FlowAction wait) => wait.Settings["signals"] is JsonArray list
+        ? [.. list.Select(x => x!.GetValue<string>())] : wait.Settings["signal"] is { } one ? [one.GetValue<string>()] : [];
 
     private static List<FlowAction> ParseList(JsonArray array, int depth, ref int count, HashSet<string> names)
     {
@@ -104,62 +136,73 @@ public static partial class FlowParser
             if (!ActionName().IsMatch(name) || !names.Add(name)) throw new FlowValidationException($"Action names must be unique identifiers: '{name}'");
             if (!ActionTypes.Contains(type)) throw new FlowValidationException($"Action '{name}' has unknown type '{type}'");
             var children = action["actions"] is JsonArray nested ? ParseList(nested, depth + 1, ref count, names) : [];
-            // scope keeps its catch list where condition keeps else; switch keeps default there.
-            var otherwiseKey = type switch { "scope" => "catch", "switch" => "default", _ => "else" };
-            var otherwise = action[otherwiseKey] is JsonArray alternative ? ParseList(alternative, depth + 1, ref count, names) : [];
-            var finallyList = type == "scope" && action["finally"] is JsonArray last ? ParseList(last, depth + 1, ref count, names) : [];
+            var otherwise = action["else"] is JsonArray alternative ? ParseList(alternative, depth + 1, ref count, names) : [];
             var branches = new List<FlowBranch>();
-            var listKey = type switch { "switch" => "cases", "parallel" => "branches", _ => null };
-            if (listKey is not null && action[listKey] is JsonArray list)
+            foreach (var key in new[] { "catch", "finally", "default" })
+                if (action[key] is JsonArray list) branches.Add(new(key, ParseList(list, depth + 1, ref count, names)));
+            foreach (var (key, prefix, limit) in new[] { ("cases", "case", MaxCases), ("branches", "b", MaxBranches) })
             {
-                var keys = new HashSet<string>(StringComparer.Ordinal);
+                if (action[key] is not JsonArray list) continue;
+                if (list.Count > limit) throw new FlowValidationException($"Action '{name}': at most {limit} {key}");
                 for (var i = 0; i < list.Count; i++)
                 {
-                    if (list[i] is not JsonObject branch || branch["actions"] is not JsonArray steps)
-                        throw new FlowValidationException($"Action '{name}': every {(type == "switch" ? "case" : "branch")} needs an 'actions' array");
-                    var key = type == "switch" ? $"case{i}" : branch["name"]?.GetValue<string>() ?? "";
-                    if (!ActionName().IsMatch(key) || !keys.Add(key)) throw new FlowValidationException($"Action '{name}': branch names must be unique identifiers");
-                    if (type == "switch" && !branch.ContainsKey("value")) throw new FlowValidationException($"Action '{name}': every case needs a 'value'");
-                    branches.Add(new FlowBranch(key, branch["value"]?.DeepClone(), ParseList(steps, depth + 1, ref count, names)));
+                    if (list[i] is not JsonObject item || item["actions"] is not JsonArray steps) throw new FlowValidationException($"Action '{name}': every entry of '{key}' needs an 'actions' array");
+                    branches.Add(new($"{prefix}{i}", ParseList(steps, depth + 1, ref count, names)));
                 }
             }
-            var parsed = new FlowAction(name, type, action, children, otherwise) { Finally = finallyList, Branches = branches };
+            var parsed = new FlowAction(name, type, action, children, otherwise) { Branches = branches };
             ValidateAction(parsed);
             result.Add(parsed);
         }
         return result;
     }
 
-    /// <summary>Every action, nested ones included, in document order.</summary>
-    public static IEnumerable<FlowAction> Flatten(IEnumerable<FlowAction> actions) =>
-        actions.SelectMany(a => new[] { a }.Concat(Flatten(a.Children)));
-
-    /// <summary>init only at the top level; set/increment/append never inside parallel or a concurrent foreach.</summary>
-    private static void CheckVariableWrites(IEnumerable<FlowAction> actions, bool concurrent, bool topLevel)
-    {
-        foreach (var a in actions)
-        {
-            if (a.Type == "variable")
-            {
-                var op = a.Settings["op"]?.GetValue<string>();
-                if (op == "init" && !topLevel) throw new FlowValidationException($"Action '{a.Name}': variables are initialized at the top level only");
-                if (op != "init" && concurrent) throw new FlowValidationException($"Action '{a.Name}': variables cannot change inside parallel or a foreach with concurrency above 1");
-            }
-            var inner = concurrent || a.Type == "parallel" || (a.Type == "foreach" && (a.Settings["concurrency"]?.GetValue<int>() ?? 1) > 1);
-            CheckVariableWrites(a.Children, inner, topLevel: false);
-        }
-    }
-
-    /// <summary>Steps that may suspend the job and resume it later by replay.</summary>
-    public static bool IsSuspendPoint(FlowAction a) => a.Type is "delay" or "wait" or "flow" ||
-        (a.Settings["retry"] is JsonObject retry && MaxBackoffSeconds(retry) > MaxInProcessBackoffSeconds);
-
     private static void ValidateAction(FlowAction a)
     {
         string? Text(string key) => a.Settings[key] is JsonValue v && v.GetValueKind() == JsonValueKind.String ? v.GetValue<string>() : null;
         void Require(bool ok, string message) { if (!ok) throw new FlowValidationException($"Action '{a.Name}': {message}"); }
+        int? Whole(string key) => a.Settings[key] is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) ? n : null;
+        if (a.Settings["retry"] is { } retry)
+        {
+            Require(FlowRetry.Types.Contains(a.Type) && (a.Type != "dbqueue" || Text("operation") == "send"), "'retry' works on http, database, mail and dbqueue send");
+            Require(retry is JsonObject && FlowRetry.Of(a) is { Count: >= 1 and <= 10, Interval: >= 1 and <= 86400, MaxInterval: >= 1 and <= 86400 } &&
+                (retry["type"]?.GetValue<string>() ?? "fixed") is "fixed" or "exponential", "'retry' needs count 1–10, interval and maxInterval 1–86400 seconds, and type fixed or exponential");
+        }
         switch (a.Type)
         {
+            case "delay":
+                Require(a.Settings.ContainsKey("seconds") != a.Settings.ContainsKey("until"), "needs either 'seconds' or 'until'");
+                Require(!a.Settings.ContainsKey("seconds") || Whole("seconds") is >= 1 and <= MaxDelaySeconds, $"'seconds' must be 1–{MaxDelaySeconds}");
+                Require(!a.Settings.ContainsKey("until") || Text("until") is { Length: > 0 }, "'until' must be an ISO 8601 time or a template");
+                break;
+            case "scope":
+                Require(a.Actions.Count > 0, "needs nested 'actions'");
+                Require(a.Branch("catch").Count + a.Branch("finally").Count > 0, "needs 'catch' or 'finally'");
+                break;
+            case "switch":
+                Require(a.Settings.ContainsKey("on"), "'on' is required");
+                Require(a.Settings["cases"] is JsonArray { Count: > 0 } cases && cases.All(x => ((JsonObject)x!).ContainsKey("value")), $"needs 1–{MaxCases} 'cases', each with 'value' and 'actions'");
+                break;
+            case "parallel":
+                Require(a.Branches.Count is >= 2 and <= MaxBranches && a.Branches.All(x => x.Actions.Count > 0), $"needs 2–{MaxBranches} 'branches' with actions");
+                break;
+            case "variable":
+                Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
+                Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
+                Require(Text("op") == "increment" || a.Settings.ContainsKey("value"), "'value' is required");
+                Require(Text("op") != "increment" || Text("value") is not { } by || by.Contains("{{", StringComparison.Ordinal) ||
+                    decimal.TryParse(by, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out _), "increment needs a number or a template");
+                break;
+            case "wait":
+                Require(a.Settings["signals"] is null or JsonArray && SignalNames(a) is { Length: >= 1 and <= MaxSignals } waited && waited.All(ActionName().IsMatch), $"'signal' (or 'signals', 1–{MaxSignals}) must be identifiers");
+                Require(!a.Settings.ContainsKey("timeoutSeconds") || Whole("timeoutSeconds") is >= 1 and <= MaxDelaySeconds, $"'timeoutSeconds' must be 1–{MaxDelaySeconds}");
+                Require((Text("onTimeout") ?? "fail") is "fail" or "continue", "'onTimeout' must be fail or continue");
+                break;
+            case "flow":
+                Require(Text("flow") is { } child && FlowName().IsMatch(child) && Whole("version") is >= 1, "'flow' and 'version' pin a registered flow version");
+                Require(a.Settings["input"] is null or JsonObject, "'input' must be an object");
+                Require(!a.Settings.ContainsKey("maxAttempts") || Whole("maxAttempts") is >= 1 and <= 20, "'maxAttempts' must be 1–20");
+                break;
             case "http":
                 Require(Text("connection") is { Length: > 0 }, "'connection' names a configured HTTP connection");
                 Require((Text("method") ?? "GET") is "GET" or "POST" or "PUT" or "PATCH" or "DELETE", "method must be GET, POST, PUT, PATCH or DELETE");
@@ -222,63 +265,11 @@ public static partial class FlowParser
             case "fail":
                 Require(Text("code") is { } code && ActionName().IsMatch(code), "'code' must be an identifier");
                 break;
-            case "variable":
-                Require(Text("op") is "init" or "set" or "increment" or "append", "op must be init, set, increment or append");
-                Require(Text("variable") is { } variable && ActionName().IsMatch(variable), "'variable' must be an identifier");
-                Require(Text("op") is "increment" || a.Settings.ContainsKey("value"), "'value' is required");
-                Require(Text("op") is not "increment" || a.Settings["value"] is null || a.Settings["value"]!.GetValueKind() == JsonValueKind.Number ||
-                    Text("value")?.Contains("{{", StringComparison.Ordinal) == true, "'value' of increment must be a number or an expression");
-                break;
-            case "flow":
-                Require(Text("flow") is { } child && FlowName().IsMatch(child), "'flow' names a registered flow (a literal name, not a template)");
-                Require(a.Settings["version"] is JsonValue pinned && pinned.GetValueKind() == JsonValueKind.Number && pinned.TryGetValue<int>(out var version) && version >= 1, "'version' pins a flow version (1 or higher)");
-                Require(a.Settings["input"] is null or JsonObject, "'input' must be an object");
-                break;
-            case "wait":
-                Require(Text("signal") is { } signal && ActionName().IsMatch(signal), "'signal' must be an identifier");
-                Require(a.Settings["timeoutSeconds"] is JsonValue timeout && timeout.GetValueKind() == JsonValueKind.Number && timeout.TryGetValue<int>(out var limit) && limit is >= 1 and <= MaxDelaySeconds,
-                    $"'timeoutSeconds' must be a number 1–{MaxDelaySeconds}");
-                Require(a.Settings["onTimeout"] is null || Text("onTimeout") is "fail" or "continue", "'onTimeout' must be fail or continue");
-                break;
-            case "delay":
-            {
-                var seconds = a.Settings["seconds"];
-                var until = Text("until");
-                Require((seconds is null) != (until is null), "needs exactly one of 'seconds' or 'until'");
-                Require(seconds is null || (seconds is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) && n is >= 1 and <= MaxDelaySeconds),
-                    $"'seconds' must be a number 1–{MaxDelaySeconds}");
-                Require(until is null || until.Length > 0, "'until' must be a time or an expression that yields one");
-                break;
-            }
         }
-        if (a.Settings["retry"] is { } policy)
-        {
-            Require(a.Type is "http" or "database" or "mail" || (a.Type == "dbqueue" && Text("operation") == "send"), "'retry' applies to http, database, mail and dbqueue send");
-            int? Int(string key) => policy[key] is JsonValue v && v.GetValueKind() == JsonValueKind.Number && v.TryGetValue<int>(out var n) ? n : null;
-            Require(policy is JsonObject, "'retry' must be an object");
-            Require(Int("count") is >= 1 and <= 10, "'retry.count' must be 1–10");
-            Require(Int("interval") is >= 1 and <= MaxRetryIntervalSeconds, $"'retry.interval' must be 1–{MaxRetryIntervalSeconds} seconds");
-            Require(policy["type"] is null || (policy["type"] is JsonValue t && t.GetValueKind() == JsonValueKind.String && t.GetValue<string>() is "fixed" or "exponential"),
-                "'retry.type' must be fixed or exponential");
-            Require(policy["maxInterval"] is null || Int("maxInterval") is { } max && max >= Int("interval") && max <= MaxRetryIntervalSeconds,
-                "'retry.maxInterval' must be at least 'interval' and at most a day");
-        }
-        switch (a.Type)
-        {
-            case "scope":
-                Require(a.Actions.Count > 0, "needs 'actions' (the try steps)");
-                break;
-            case "switch":
-                Require(Text("on") is { Length: > 0 }, "'on' must be an expression");
-                Require(a.Branches.Count is >= 1 and <= MaxSwitchCases, $"'cases' must list 1–{MaxSwitchCases} cases");
-                Require(a.Branches.All(b => b.Actions.Count > 0), "every case needs at least one action");
-                break;
-            case "parallel":
-                Require(a.Branches.Count is >= 2 and <= MaxParallelBranches, $"'branches' must list 2–{MaxParallelBranches} branches");
-                Require(a.Branches.All(b => b.Actions.Count > 0), "every branch needs at least one action");
-                break;
-        }
-        if (a.Type is not ("condition" or "foreach" or "scope" or "switch") && (a.Actions.Count > 0 || a.Else.Count > 0))
-            throw new FlowValidationException($"Action '{a.Name}': only condition, foreach, scope and switch nest actions");
+        // A list the step type never runs would be silently dead, so each type accepts only its own lists.
+        string[] allowed = a.Type switch { "condition" => ["actions", "else"], "foreach" => ["actions"], "scope" => ["actions", "catch", "finally"], "switch" => ["cases", "default"], "parallel" => ["branches"], _ => [] };
+        foreach (var key in new[] { "actions", "else", "catch", "finally", "cases", "default", "branches" })
+            if (a.Settings[key] is JsonArray { Count: > 0 } && !allowed.Contains(key))
+                throw new FlowValidationException(Containers.Contains(a.Type) ? $"Action '{a.Name}': {a.Type} does not use '{key}'" : $"Action '{a.Name}': only {string.Join(", ", Containers)} may nest actions");
     }
 }
