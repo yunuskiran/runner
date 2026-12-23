@@ -69,11 +69,13 @@ public static partial class TaskImport
         else if (actions[0].Name.LocalName != "Exec") problem = "The task does not start a program";
         else
         {
-            program = Environment.ExpandEnvironmentVariables(Text(actions[0], "Command")?.Trim().Trim('"') ?? "");
-            var arguments = Environment.ExpandEnvironmentVariables(Text(actions[0], "Arguments") ?? "");
+            program = Expand(Text(actions[0], "Command")?.Trim().Trim('"') ?? "");
+            var arguments = Expand(Text(actions[0], "Arguments") ?? "");
             if (arguments.Contains("$(", StringComparison.Ordinal)) problem = "The arguments use Task Scheduler variables, which only exist there";
-            definition = new() { FileName = Locate(program), Arguments = [.. SplitArguments(arguments)], WorkingDirectory = Environment.ExpandEnvironmentVariables(Text(actions[0], "WorkingDirectory")?.Trim().Trim('"') ?? "") };
+            definition = new() { FileName = Locate(program), Arguments = [.. SplitArguments(arguments)], WorkingDirectory = Expand(Text(actions[0], "WorkingDirectory")?.Trim().Trim('"') ?? "") };
         }
+        if (definition is not null && new[] { definition.FileName, definition.WorkingDirectory }.Concat(definition.Arguments).Select(x => Variable().Match(x)).FirstOrDefault(x => x.Success) is { } left)
+            notes.Add($"{left.Value} is not replaced by Runner. Change the application after the import");
         var misfire = Text(settings, "StartWhenAvailable") == "true" ? "Coalesce" : "Skip";
         var timetables = new List<ImportedTimetable>(); var repeats = false;
         foreach (var trigger in Child(task, "Triggers")?.Elements() ?? [])
@@ -97,6 +99,11 @@ public static partial class TaskImport
         var restart = Child(settings, "RestartOnFailure"); var attempts = int.TryParse(Text(restart, "Count"), NumberStyles.None, CultureInfo.InvariantCulture, out var count) ? Math.Min(count, 19) + 1 : 1;
         return new(name, Text(settings, "Enabled") != "false", program, definition, limit <= TimeSpan.Zero ? 86400 : (int)Math.Clamp(limit.TotalSeconds, 1, 86400), attempts, timetables, notes, problem);
     }
+
+    /// <summary>Only well-known folders: the server's environment also holds secrets, which a file must not be able to read.</summary>
+    private static string Expand(string text) => Variable().Replace(text, x => KnownVariables.Contains(x.Groups[1].Value) ? Environment.GetEnvironmentVariable(x.Groups[1].Value) ?? x.Value : x.Value);
+    [GeneratedRegex("%([^%]+)%")] private static partial Regex Variable();
+    private static readonly HashSet<string> KnownVariables = new(["SystemRoot", "windir", "SystemDrive", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData", "CommonProgramFiles", "Public"], StringComparer.OrdinalIgnoreCase);
 
     /// <summary>A name without a folder is looked up as Windows would, so that <c>dotnet</c> becomes a full path.</summary>
     private static string Locate(string program)

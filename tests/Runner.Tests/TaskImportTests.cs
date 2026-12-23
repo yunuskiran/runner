@@ -67,6 +67,13 @@ public sealed class TaskImportTests
     [InlineData("""a "b c" d""", "a", "b c", "d")] [InlineData("""--path "C:\My Apps\\" x""", "--path", @"C:\My Apps\", "x")] [InlineData("""C:\a\b \"q\" "" """, @"C:\a\b", "\"q\"", "")] [InlineData("""a"b"" c d""", "ab\" c d")]
     public void Command_line_is_split_like_windows_does(string line, params string[] expected) => Assert.Equal(expected, TaskImport.SplitArguments(line));
 
+    [Fact] public void Server_environment_cannot_be_read_with_a_file()
+    {
+        Environment.SetEnvironmentVariable("TASK_IMPORT_SECRET", "hidden"); if (Environment.GetEnvironmentVariable("ProgramData") is null) Environment.SetEnvironmentVariable("ProgramData", "/data");
+        var task = One(Task(Calendar(Daily), action: "<Exec><Command>%ProgramData%/a</Command><Arguments>%TASK_IMPORT_SECRET%</Arguments></Exec>"));
+        Assert.Equal("%TASK_IMPORT_SECRET%", Assert.Single(task.Definition!.Arguments)); Assert.DoesNotContain("%", task.Definition.FileName); Assert.Contains(task.Notes, x => x.StartsWith("%TASK_IMPORT_SECRET%"));
+    }
+
     [Fact] public void Every_kind_of_export_is_read()
     {
         const string head = "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n"; var one = head + Task(Calendar(Daily), uri: @"\Ödeme raporu");
