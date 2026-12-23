@@ -63,6 +63,7 @@ jobs:
           SMOKE_SCRIPTING: "true"
           SMOKE_OPERATIONS: "true"
       - run: python3 scripts/samples_smoke.py
+      - run: python3 scripts/deploy_smoke.py
       - run: python3 scripts/package_smoke.py
       - run: python3 scripts/package_smoke.py
         env:
@@ -143,3 +144,13 @@ jobs:
             docs/images/calendar-schedules.png
             docs/images/audit-trail.png
             tests/Runner.Tests/TestResults/*.trx
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          global-json-file: global.json
+      - run: dotnet restore Runner.sln --locked-mode
+      - run: dotnet build Runner.sln -c Release --no-restore
+      - run: python scripts/deploy_smoke.py

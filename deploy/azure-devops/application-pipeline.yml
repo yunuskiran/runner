@@ -1,0 +1,41 @@
+# Example for one of your own applications that Runner starts, such as an earlier Task Scheduler program.
+# Copy it into the repository of the application and change the four parameters. Its files are replaced only while it is not running.
+trigger:
+  branches: { include: [main] }
+pr: none
+
+parameters:
+  - { name: application, displayName: Name of the application in Runner, type: string, default: DailyReport }
+  - { name: project, displayName: Project, type: string, default: src/DailyReport }
+  - { name: folder, displayName: Folder on the servers, type: string, default: 'C:\Apps\DailyReport' }
+  - { name: keep, displayName: Files that stay as they are on the server, type: string, default: appsettings.Production.json }
+  - { name: environment, displayName: Environment, type: string, default: runner-production }
+  - { name: runnerPath, displayName: Folder of Runner on the servers, type: string, default: 'C:\Runner' }
+  - { name: waitMinutes, displayName: Wait for a running application (minutes), type: number, default: 30 }
+
+stages:
+  - stage: Build
+    jobs:
+      - job: Build
+        pool: { vmImage: windows-latest }
+        steps:
+          - script: dotnet publish ${{ parameters.project }} -c Release -o "$(Build.ArtifactStagingDirectory)"
+            displayName: Publish
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: application
+  - stage: Deploy
+    jobs:
+      - deployment: Deploy
+        timeoutInMinutes: 0
+        environment: { name: '${{ parameters.environment }}', resourceType: VirtualMachine }
+        strategy:
+          rolling:
+            maxParallel: 1
+            deploy:
+              steps:
+                - download: current
+                  artifact: application
+                - powershell: |
+                    & '${{ parameters.runnerPath }}\setup.ps1' UpdateApplication -Name '${{ parameters.application }}' -Package "$(Pipeline.Workspace)\application" -Folder '${{ parameters.folder }}' -Keep '${{ parameters.keep }}' -DrainMinutes ${{ parameters.waitMinutes }}
+                    exit $LASTEXITCODE
+                  displayName: Wait until it is not running and replace it

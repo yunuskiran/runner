@@ -728,6 +728,8 @@ MSSQL versions of upgrades 2, 3, 4, 5 and 6 are included under `src/Runner.Engin
 
 ## Cloud and on-premises deployment
 
+**Windows servers:** `deploy/setup.ps1` installs, updates and stops Runner without interrupting jobs, and there is an Azure DevOps pipeline for it. See [deploy/README.md](deploy/README.md).
+
 The same host can run on Docker, Kubernetes, Linux systemd, or Azure Container Apps. The image is configured to run as the .NET non-root user. Deployment to a real cloud account has not been performed.
 
 ```bash
