@@ -14,7 +14,7 @@ while (-not (Test-Path -LiteralPath $stop)) {
   Set-Location -LiteralPath $release
   Write-Log "--- $([DateTime]::Now.ToString('s')) starting $release"
   # The full path lets setup.ps1 recognize the process of this installation.
-  & dotnet (Join-Path $release 'Runner.Host.dll') 2>&1 | ForEach-Object { Write-Log $_ }
+  & ([IO.File]::ReadAllText((Join-Path $root 'dotnet.txt')).Trim()) (Join-Path $release 'Runner.Host.dll') 2>&1 | ForEach-Object { Write-Log $_ }
   Write-Log "--- $([DateTime]::Now.ToString('s')) ended with exit code $LASTEXITCODE"
   [IO.File]::AppendAllText((Join-Path (Join-Path $root 'data') 'ended'), "$LASTEXITCODE" + [Environment]::NewLine)
   Set-Location -LiteralPath $root

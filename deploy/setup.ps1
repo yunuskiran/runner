@@ -38,6 +38,8 @@ param(
   [string]$Name, [string]$Folder, [string[]]$Keep = @()
 )
 $ErrorActionPreference = 'Stop'
+# Started from PowerShell 7, Windows PowerShell inherits a module path with modules it cannot load.
+if ($PSVersionTable.PSVersion.Major -lt 6) { $env:PSModulePath = (Join-Path $PSHOME 'Modules') + ';' + [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine') }
 foreach ($module in 'Common', 'Settings', 'Releases', 'Host', 'Api', 'Applications') { Import-Module (Join-Path (Join-Path $PSScriptRoot 'modules') "$module.psm1") -Force -DisableNameChecking }
 
 $installed = Test-Path -LiteralPath (Join-Path $PSScriptRoot 'settings.json')
@@ -76,7 +78,7 @@ function Install-Runner {
   $source = Get-Package
   if ($PSScriptRoot -eq $root) { throw "Unpack the package into another folder than $root, for example a temporary one." }
   # The rights of the folder are replaced, so it must be Runner's own. Parts of an interrupted installation may be there.
-  $foreign = @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin 'setup.lock', 'data', 'logs', 'releases', 'backup', 'modules', 'setup.ps1', 'run.ps1', 'account.txt', 'current.txt', 'previous.txt' })
+  $foreign = @(Get-ChildItem -LiteralPath $root -Force | Where-Object { $_.Name -notin 'setup.lock', 'data', 'logs', 'releases', 'backup', 'modules', 'setup.ps1', 'run.ps1', 'account.txt', 'dotnet.txt', 'current.txt', 'previous.txt' })
   if ($foreign.Count) { throw "$root contains other files ($($foreign[0].Name)). Choose an empty or new folder." }
   $settings = [ordered]@{}
   if ($env:RUNNER_API_KEY) { $settings['Security__ApiKey'] = $env:RUNNER_API_KEY }

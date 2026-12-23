@@ -35,6 +35,8 @@ function Register-HostTask($root, [string]$account, [pscredential]$credential) {
 
 function Start-RunnerHost($root) {
   foreach ($file in (Get-StopFile $root), (Join-Path (Join-Path $root 'data') 'ended')) { if (Test-Path -LiteralPath $file) { Remove-Item -LiteralPath $file } }
+  # The account of the task may have another search path than the administrator.
+  [IO.File]::WriteAllText((Join-Path $root 'dotnet.txt'), (Get-Command dotnet -CommandType Application | Select-Object -First 1).Source)
   $task = Get-HostTask $root
   if ($task) { $task | Enable-ScheduledTask | Out-Null; $task | Start-ScheduledTask; return }
   $shell = (Get-Process -Id $PID).Path; $launcher = Join-Path $root 'run.ps1'
