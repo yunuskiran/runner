@@ -22,7 +22,7 @@ public static class PlainJobCommands
         SET NOCOUNT ON; SET XACT_ABORT ON;
         BEGIN TRANSACTION;
         UPDATE [dbo].[Jobs] SET [State]=1,[LeaseToken]=@token,[LeaseUntilUtc]=@until,[ResultJson]=NULL,[Worker]=@worker,[Attempts]=[Attempts]+1
-        WHERE [Id]=@id AND [PackageId] IS NULL AND [CancellationRequested]=0 AND [Attempts]<[MaxAttempts]
+        WHERE [Id]=@id AND [PackageId] IS NULL AND [Resource] IS NULL AND [CancellationRequested]=0 AND [Attempts]<[MaxAttempts]
           AND [Attempts]=@attempts AND [State]=@state AND ([LeaseToken]=@old OR ([LeaseToken] IS NULL AND @old IS NULL))
           AND (([State]=0 AND [AvailableUtc]<=@now) OR ([State]=1 AND [LeaseUntilUtc]<=@now))
           AND (@checkNode=0 OR EXISTS (SELECT 1 FROM [dbo].[WorkerNodes] WHERE [Id]=@worker AND [DrainRequested]=0))
@@ -45,7 +45,7 @@ public static class PlainJobCommands
     private const string PostgresClaim = """
         WITH claimed AS (
           UPDATE "Jobs" SET "State"=1,"LeaseToken"=@token,"LeaseUntilUtc"=@until,"ResultJson"=NULL,"Worker"=@worker,"Attempts"="Attempts"+1
-          WHERE "Id"=@id AND "PackageId" IS NULL AND NOT "CancellationRequested" AND "Attempts"<"MaxAttempts"
+          WHERE "Id"=@id AND "PackageId" IS NULL AND "Resource" IS NULL AND NOT "CancellationRequested" AND "Attempts"<"MaxAttempts"
             AND "Attempts"=@attempts AND "State"=@state AND "LeaseToken" IS NOT DISTINCT FROM @old
             AND (("State"=0 AND "AvailableUtc"<=@now) OR ("State"=1 AND "LeaseUntilUtc"<=@now))
             AND (NOT @checkNode OR EXISTS (SELECT 1 FROM "WorkerNodes" WHERE "Id"=@worker AND NOT "DrainRequested"))
@@ -68,7 +68,7 @@ public static class PlainJobCommands
     public static async Task<bool> ClaimAsync(RunnerDb db, Job candidate, Guid token, string worker, DateTime now, DateTime until,
         bool checkNode, CancellationToken ct)
     {
-        if (candidate.PackageId is not null) throw new InvalidOperationException("Package jobs require the channel-locked path");
+        if (candidate.PackageId is not null || candidate.Resource is not null) throw new InvalidOperationException("Jobs with a package or a shared resource require the locked path");
         var sqlServer = db.Database.IsSqlServer();
         await using var command = await CreateAsync(db, sqlServer ? SqlServerClaim : PostgresClaim, ct);
         Add(command, "token", token); Add(command, "until", until); Add(command, "worker", worker);
@@ -135,9 +135,9 @@ public static class PlainJobCommands
         return Convert.ToInt32(await command.ExecuteScalarAsync(ct)) == 1;
     }
 
-    private const string JobColumns = "\"Id\",\"WorkflowId\",\"StepKey\",\"Queue\",\"Priority\",\"PriorityUtc\",\"PackageId\",\"PackageVersion\",\"Type\",\"Payload\",\"IdempotencyKey\",\"State\",\"Attempts\",\"MaxAttempts\",\"CreatedUtc\",\"AvailableUtc\",\"FinishedUtc\",\"LeaseUntilUtc\",\"LeaseToken\",\"Worker\",\"CancellationRequested\",\"ErrorCode\",\"ResultJson\",\"WakeRequested\"";
-    private const string SqlServerJobColumns = "[Id],[WorkflowId],[StepKey],[Queue],[Priority],[PriorityUtc],[PackageId],[PackageVersion],[Type],[Payload],[IdempotencyKey],[State],[Attempts],[MaxAttempts],[CreatedUtc],[AvailableUtc],[FinishedUtc],[LeaseUntilUtc],[LeaseToken],[Worker],[CancellationRequested],[ErrorCode],[ResultJson],[WakeRequested]";
-    private const string JobValues = "@id,@workflowId,@stepKey,@queue,@priority,@priorityUtc,@packageId,@packageVersion,@type,@payload,@key,@state,@attempts,@maxAttempts,@created,@available,NULL,NULL,NULL,NULL,@cancel,NULL,NULL,@wake";
+    private const string JobColumns = "\"Id\",\"WorkflowId\",\"StepKey\",\"Queue\",\"Priority\",\"PriorityUtc\",\"PackageId\",\"PackageVersion\",\"Type\",\"Payload\",\"IdempotencyKey\",\"State\",\"Attempts\",\"MaxAttempts\",\"CreatedUtc\",\"AvailableUtc\",\"FinishedUtc\",\"LeaseUntilUtc\",\"LeaseToken\",\"Worker\",\"CancellationRequested\",\"ErrorCode\",\"ResultJson\",\"WakeRequested\",\"Resource\"";
+    private const string SqlServerJobColumns = "[Id],[WorkflowId],[StepKey],[Queue],[Priority],[PriorityUtc],[PackageId],[PackageVersion],[Type],[Payload],[IdempotencyKey],[State],[Attempts],[MaxAttempts],[CreatedUtc],[AvailableUtc],[FinishedUtc],[LeaseUntilUtc],[LeaseToken],[Worker],[CancellationRequested],[ErrorCode],[ResultJson],[WakeRequested],[Resource]";
+    private const string JobValues = "@id,@workflowId,@stepKey,@queue,@priority,@priorityUtc,@packageId,@packageVersion,@type,@payload,@key,@state,@attempts,@maxAttempts,@created,@available,NULL,NULL,NULL,NULL,@cancel,NULL,NULL,@wake,@resource";
 
     private static readonly string SqlServerEnqueue = $"""
         SET NOCOUNT ON; SET XACT_ABORT ON;
@@ -192,7 +192,7 @@ public static class PlainJobCommands
         Add(command, "packageId", job.PackageId, DbType.String); Add(command, "packageVersion", job.PackageVersion, DbType.String);
         Add(command, "type", job.Type); Add(command, "payload", job.Payload); Add(command, "key", job.IdempotencyKey, DbType.String);
         Add(command, "state", (int)job.State); Add(command, "attempts", job.Attempts); Add(command, "maxAttempts", job.MaxAttempts);
-        Add(command, "created", job.CreatedUtc); Add(command, "available", job.AvailableUtc); Add(command, "cancel", job.CancellationRequested); Add(command, "wake", job.WakeRequested);
+        Add(command, "created", job.CreatedUtc); Add(command, "available", job.AvailableUtc); Add(command, "cancel", job.CancellationRequested); Add(command, "wake", job.WakeRequested); Add(command, "resource", job.Resource, DbType.String);
         Add(command, "limit", limit - 1);
     }
 

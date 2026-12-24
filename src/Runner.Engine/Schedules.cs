@@ -15,7 +15,7 @@ public sealed record RangeDay(DateOnly Day, IReadOnlyList<RunDates.Change> Value
 /// <summary>Editable part of a schedule. The job type never changes; create another schedule for another handler.</summary>
 public sealed record ScheduleEdit(string? Name, string Payload, string? PackageId, string? PackageVersion, int IntervalSeconds, string? Cron,
     string TimeZoneId, string MisfirePolicy, int? DeadlineSeconds, int? MaxAttempts = null, bool? WatchUnusual = null,
-    string? OverlapPolicy = null, string? Rule = null, string? HolidayCalendar = null, Guid? OnSuccessId = null, Guid? OnFailureId = null, string? ReadyBy = null);
+    string? OverlapPolicy = null, string? Rule = null, string? HolidayCalendar = null, Guid? OnSuccessId = null, Guid? OnFailureId = null, string? ReadyBy = null, string? Resource = null);
 /// <summary><see cref="Busy"/>: the previous run has not finished and the schedule does not allow a second one. <see cref="NeedsFile"/>: only an arriving file can start it.</summary>
 public enum ScheduleChange { Done, NotFound, Conflict, Busy, NeedsFile }
 
@@ -31,6 +31,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
     {
         if (schedule.Name is { } name && (string.IsNullOrWhiteSpace(name) || name.Length > 120)) throw new ArgumentException("Invalid schedule name");
         if (schedule.DeadlineSeconds is < MinDeadlineSeconds or > MaxDeadlineSeconds) throw new ArgumentException("Invalid deadline");
+        if (!SharedResource.Valid(schedule.Resource)) throw new ArgumentException("Invalid label: at most 64 characters");
         if (!RunForecast.Valid(schedule.ReadyBy)) throw new ArgumentException("Invalid time by which the result is needed");
         if (schedule.MaxAttempts is < 1 or > 20) throw new ArgumentException("Invalid attempt limit");
         if (schedule.Enabled && RunFiles.Any(schedule.Payload)) throw new ArgumentException(NeedsFileText);
@@ -92,7 +93,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         var updated = new Schedule { Id = id, Type = current.Type, Enabled = current.Enabled, Name = edit.Name, Payload = edit.Payload, PackageId = edit.PackageId,
             PackageVersion = edit.PackageVersion, IntervalSeconds = edit.IntervalSeconds, Cron = edit.Cron, TimeZoneId = edit.TimeZoneId,
             MisfirePolicy = edit.MisfirePolicy, DeadlineSeconds = edit.DeadlineSeconds, MaxAttempts = edit.MaxAttempts ?? current.MaxAttempts, WatchUnusual = edit.WatchUnusual ?? current.WatchUnusual,
-            OverlapPolicy = edit.OverlapPolicy ?? current.OverlapPolicy, Rule = edit.Rule, HolidayCalendar = edit.HolidayCalendar, OnSuccessId = edit.OnSuccessId, OnFailureId = edit.OnFailureId, ReadyBy = edit.ReadyBy };
+            OverlapPolicy = edit.OverlapPolicy ?? current.OverlapPolicy, Rule = edit.Rule, HolidayCalendar = edit.HolidayCalendar, OnSuccessId = edit.OnSuccessId, OnFailureId = edit.OnFailureId, ReadyBy = edit.ReadyBy, Resource = edit.Resource };
         var calendar = await WorkCalendar.LoadAsync(db, updated.HolidayCalendar, ct);
         Validate(updated, calendar);
         // Only a timing change moves the calendar; renaming a schedule must not postpone its next run.
@@ -114,7 +115,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
                 .SetProperty(x => x.DeadlineSeconds, updated.DeadlineSeconds).SetProperty(x => x.MaxAttempts, updated.MaxAttempts)
                 .SetProperty(x => x.WatchUnusual, updated.WatchUnusual).SetProperty(x => x.OverlapPolicy, updated.OverlapPolicy)
                 .SetProperty(x => x.Rule, updated.Rule).SetProperty(x => x.HolidayCalendar, updated.HolidayCalendar)
-                .SetProperty(x => x.OnSuccessId, updated.OnSuccessId).SetProperty(x => x.OnFailureId, updated.OnFailureId).SetProperty(x => x.ReadyBy, updated.ReadyBy).SetProperty(x => x.Revision, x => x.Revision + 1);
+                .SetProperty(x => x.OnSuccessId, updated.OnSuccessId).SetProperty(x => x.OnFailureId, updated.OnFailureId).SetProperty(x => x.ReadyBy, updated.ReadyBy).SetProperty(x => x.Resource, updated.Resource).SetProperty(x => x.Revision, x => x.Revision + 1);
             if (retimed) s.SetProperty(x => x.NextUtc, next);
         }, ct);
         // Switching off forgets what was learned, so switching on again starts afresh: useful after the work itself has changed.
@@ -214,7 +215,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
     /// <summary>A job of the schedule that works with the dates of one day.</summary>
     internal static async Task<Job> JobForAsync(RunnerDb db, Schedule schedule, DateOnly day, string key, DateTime now, CancellationToken ct, string? file = null, string? files = null) => new()
     {
-        CreatedUtc = now, Type = schedule.Type, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
+        CreatedUtc = now, Type = schedule.Type, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts, Resource = schedule.Resource,
         Payload = WithFile(RunDates.Any(schedule.Payload) ? RunDates.Resolve(schedule.Payload, day, await WorkCalendar.LoadAsync(db, schedule.HolidayCalendar, ct)) : schedule.Payload, file, files),
         IdempotencyKey = key, AvailableUtc = now, PriorityUtc = now
     };
@@ -293,6 +294,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         await db.RunMeasurements.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await db.RunBaselines.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await db.ScheduleForecasts.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
+        await db.ScheduleFailures.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await db.Schedules.Where(x => x.OnSuccessId == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.OnSuccessId, (Guid?)null), ct);
         await db.Schedules.Where(x => x.OnFailureId == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.OnFailureId, (Guid?)null), ct);
         await db.FileArrivals.Where(x => db.FileTriggers.Any(t => t.Id == x.TriggerId && t.ScheduleId == id)).ExecuteDeleteAsync(ct);

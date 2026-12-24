@@ -80,6 +80,12 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
         if (x.KeepVersions is not (null or KeepVersions.Button or KeepVersions.Automatic)) return "Choose what happens with the last working version";
         if (x.Check is { } check && (string.IsNullOrWhiteSpace(check.Connection) || string.IsNullOrWhiteSpace(check.CommandText) || check.CommandText.Length > ResultCheck.MaxLength || check.CommandText.Contains('\0')))
             return $"Choose a connection for the check of the result and write its SQL query, at most {ResultCheck.MaxLength} characters";
+        if (x.Before is { } before)
+        {
+            if (before.FreeGigabytes is < 1 or > 100000) return "The free disk space must be between 1 and 100,000 GB";
+            if (before.Folders is null || before.Databases is null || before.Folders.Length > 20 || before.Databases.Length > 10 || before.Databases.Any(string.IsNullOrWhiteSpace)) return "Check at most 20 folders and 10 databases before the start";
+            if (before.Folders.Any(f => f is null || f.Length > 1000 || !Path.IsPathFullyQualified(f) || f.Contains('\0'))) return "Write the folders to check before the start with their full path";
+        }
         if (x.Trial is { } trial)
         {
             if (trial.Settings is null || trial.SecretSettings is null) return "The new version is incomplete";

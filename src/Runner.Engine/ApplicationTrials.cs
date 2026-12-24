@@ -43,8 +43,8 @@ public sealed partial class ApplicationTrials(IDbContextFactory<RunnerDb> factor
         await Admission.LockAsync(db, ct);
         var key = Prefix(request.Application) + job.ToString("N");
         if (await db.Jobs.AnyAsync(x => x.IdempotencyKey == key, ct) || !await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return false;
-        if (await db.Jobs.Where(x => x.Id == job).Select(x => x.Queue).SingleOrDefaultAsync(ct) is not { } queue) return false;
-        var trial = new Job { Type = JobType, State = JobState.Blocked, Queue = queue, Priority = -10, MaxAttempts = 1, CreatedUtc = now, AvailableUtc = now, IdempotencyKey = key,
+        if (await db.Jobs.Where(x => x.Id == job).Select(x => new { x.Queue, x.Resource }).SingleOrDefaultAsync(ct) is not { } real) return false;
+        var trial = new Job { Type = JobType, State = JobState.Blocked, Queue = real.Queue, Resource = real.Resource, Priority = -10, MaxAttempts = 1, CreatedUtc = now, AvailableUtc = now, IdempotencyKey = key,
             Payload = JsonSerializer.Serialize(request with { TrialOf = job, Version = null }, JsonSerializerOptions.Web) };
         Admission.SetOrder(trial);
         db.Jobs.Add(trial); db.JobDependencies.Add(new JobDependency { JobId = trial.Id, DependsOnJobId = job });

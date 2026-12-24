@@ -228,10 +228,18 @@ public sealed partial class StoreTests
 #pragma warning disable EF1002 // fixed names only
     private static async Task UndoForesightAsync(RunnerDb db)
     {
+        await UndoFailuresAsync(db);
         await db.Database.ExecuteSqlRawAsync("DROP TABLE \"ScheduleForecasts\"");
         if (db.Database.IsSqlServer()) await db.Database.ExecuteSqlRawAsync("IF OBJECT_ID('DF_FileTriggers_Mode') IS NOT NULL ALTER TABLE \"FileTriggers\" DROP CONSTRAINT \"DF_FileTriggers_Mode\"");
         foreach (var (table, column) in new[] { ("Schedules", "ReadyBy"), ("ScheduleRuns", "InputFiles"), ("Alerts", "Detail"), ("FileTriggers", "Mode") })
             await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"");
+    }
+
+    private static async Task UndoFailuresAsync(RunnerDb db)
+    {
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"ScheduleFailures\"; DROP TABLE \"SharedResources\"");
+        await db.Database.ExecuteSqlRawAsync(db.Database.IsSqlServer() ? "DROP INDEX \"IX_Jobs_Resource\" ON \"Jobs\"" : "DROP INDEX \"IX_Jobs_Resource\"");
+        foreach (var table in new[] { "Jobs", "Schedules" }) await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" DROP COLUMN \"Resource\"");
     }
 
     private static async Task UndoAutomationAsync(RunnerDb db)

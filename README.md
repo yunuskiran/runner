@@ -143,7 +143,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13–19 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–20 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -458,6 +458,8 @@ Limits and points to check:
 - While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
 - Success is decided by the exit code. For an application that returns 0 although something went wrong, add rules under **Set up applications → When a run counts as failed**: a text in its output such as `ERROR` (upper and lower case count), or a file that the run has to write ([picture](docs/images/application-rules.png)). The errors are `output_shows_failure` and `expected_file_missing`; the job log names the rule. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these. A query can also [ask the database whether the work was done](docs/set-up.md#ask-the-database-whether-the-work-was-done).
 - Runner can [keep the last working version](docs/set-up.md#keep-the-last-working-version) and [try a new one beside the installed one](docs/set-up.md#try-a-new-version-first).
+- Before the start, Runner can [check the disk, folders and databases](docs/set-up.md#check-before-the-start) that a program needs.
+- Jobs that must not run together [share a label](docs/platform.md#never-at-the-same-time). A failed run of a schedule says [how often this happened before and what helped](docs/platform.md#the-same-error-again).
 - A schedule can [start another one](docs/platform.md#start-another-schedule-when-one-ends) after success or failure, and an [arriving file](docs/platform.md#start-when-a-file-arrives) can start a schedule.
 - A parameter can hold a [date that changes with the day](docs/platform.md#dates-that-change-with-the-day), such as yesterday, and a [range of days can run again](docs/platform.md#run-a-range-of-days-again).
 - When a scheduled run fails, the job details say [what changed since it last worked](docs/platform.md#what-changed-since-it-last-worked): program version, settings file, parameters or server.

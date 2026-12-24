@@ -21,8 +21,10 @@ public sealed class ApplicationVersionTests : IDisposable
 
     private string Install(string script, string folder = "app")
     {
-        Directory.CreateDirectory(Path.Combine(root, folder)); var path = Path.Combine(root, folder, "report"); File.WriteAllText(path, "#!/bin/sh\n" + script + "\n");
-        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.CreateDirectory(Path.Combine(root, folder)); var path = Path.Combine(root, folder, "report"); var text = "#!/bin/sh\n" + script + "\n";
+        if (OperatingSystem.IsWindows()) { File.WriteAllText(path, text); return path; }
+        // Written by another process: a program that some other test starts meanwhile would inherit the open file, and Linux refuses to run a file that is open for writing.
+        using var writer = System.Diagnostics.Process.Start("/bin/sh", ["-c", "printf %s \"$1\" > \"$2\" && chmod 700 \"$2\"", "sh", text, path]); writer.WaitForExit(); Assert.Equal(0, writer.ExitCode);
         return path;
     }
     private JobContext Context => new(Guid.NewGuid(), "{}", 1) { WriteLogAsync = (level, text, _) => { lock (logs) logs.Add(level + "|" + text); return Task.CompletedTask; }, InvokeHostAsync = (name, request, _) => { lock (calls) calls.Add((name, request)); return Task.FromResult("{}"); } };
@@ -58,6 +60,18 @@ public sealed class ApplicationVersionTests : IDisposable
         app.KeepVersions = KeepVersions.Automatic; await Run(); File.WriteAllText(app.FileName, "not a program"); Assert.Equal(("one", null), await Run());
         File.Delete(app.FileName); Assert.Equal(("one", null), await Run());
         Install("sleep 30"); await Assert.ThrowsAsync<JobExecutionException>(() => Commands.ExecuteAsync(new("app", TimeoutSeconds: 1), Context, default)); Assert.DoesNotContain(logs, x => x.Contains("process_timeout. Trying", StringComparison.Ordinal));
+    }
+
+    [Fact] public async Task A_program_is_not_started_when_something_it_needs_is_missing()
+    {
+        var started = Path.Combine(root, "started"); Install("touch " + started + "; echo one"); app.KeepVersions = null;
+        app.Before = new() { FreeGigabytes = 100000 }; Assert.Equal("start_disk_full", (await Run()).Code); Assert.Contains(logs, x => x.StartsWith("Error|The program was not started.", StringComparison.Ordinal) && x.Contains("GB free"));
+        app.Before = new() { Folders = [Path.Combine(root, "exchange")] }; Assert.Equal("start_folder_missing", (await Run()).Code); Assert.DoesNotContain(logs, x => x.Contains(root)); Assert.False(File.Exists(started));
+        // It comes back while Runner looks again.
+        var run = Run(); await Task.Delay(1000); Directory.CreateDirectory(Path.Combine(root, "exchange")); Assert.Equal(("one", null), await run); Assert.True(File.Exists(started));
+        app.Before = new() { FreeGigabytes = 1, Databases = ["gone"] }; Assert.Equal("start_database_unreachable", (await Run()).Code); Assert.DoesNotContain("Before", JsonSerializer.Serialize(new ApplicationDefinition()));
+        var catalog = new ApplicationCatalog(null!, Options.Create(options));
+        app.Before = new() { Folders = ["exchange"] }; Assert.NotNull(catalog.Problem("app", app)); app.Before = new() { FreeGigabytes = 0 }; Assert.NotNull(catalog.Problem("app", app));
     }
 
     [Fact] public async Task A_new_version_runs_with_the_values_of_the_real_run_and_its_own()

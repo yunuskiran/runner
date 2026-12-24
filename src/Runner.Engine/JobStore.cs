@@ -54,6 +54,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 (p.ExecutionMode == PluginExecutionMode.Parallel || p.ExecutionLeaseUtc == null || p.ExecutionLeaseUtc <= now) &&
                 (p.MaxConcurrency == null || db.Jobs.Count(j => j.PackageId == p.PackageId && j.State == JobState.Running && j.LeaseUntilUtc > now) < p.MaxConcurrency)))) &&
             ((x.State == JobState.Pending && x.AvailableUtc <= now) || (x.State == JobState.Running && x.LeaseUntilUtc <= now)) &&
+            (x.Resource == null || !db.Jobs.Any(j => j.Resource == x.Resource && j.Id != x.Id && j.State == JobState.Running && j.LeaseUntilUtc > now)) &&
             !db.MaintenanceWindows.Any(m => m.FromUtc <= now && m.ToUtc > now));
 
     private async Task<Job?> ClaimCoreAsync(string worker, DateTime now, TimeSpan lease, NodeCapabilities? capabilities,
@@ -78,7 +79,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         try
         {
             var bodies = new Dictionary<Guid, Job>();
-            var blockedPackages = new HashSet<string>(StringComparer.Ordinal);
+            var blockedPackages = new HashSet<string>(StringComparer.Ordinal); var busy = new HashSet<string>(StringComparer.Ordinal);
             var claimed = 0;
             var plain = PlainJobCommands.Supported(db);
             for (var index = 0; index < ids.Count; index++)
@@ -95,9 +96,10 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                 if (!bodies.Remove(ids[index], out var candidate)) continue;
                 now = clockNow();
                 if (candidate.PackageId is { } blockedId && blockedPackages.Contains(blockedId)) continue;
-                if (candidate.PackageId is null && plain)
+                if (candidate.Resource is { } used && busy.Contains(used)) continue;
+                if (candidate.PackageId is null && candidate.Resource is null && plain)
                 {
-                    // Package-free jobs have no channel row to lock: one fenced batch claims and journals atomically.
+                    // Jobs without a package or shared resource have no row to lock: one fenced batch claims and journals atomically.
                     if (mayClaim?.Invoke() == false) yield break;
                     now = clockNow();
                     var fastToken = Guid.NewGuid();
@@ -119,6 +121,12 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
                     if (!channel.Enabled || (channel.ExecutionMode == PluginExecutionMode.Sequential && channel.ExecutionLeaseUtc > now) ||
                         (channel.MaxConcurrency is { } limit && await db.Jobs.CountAsync(x => x.PackageId == packageId && x.State == JobState.Running && x.LeaseUntilUtc > now, ct) >= limit))
                     { blockedPackages.Add(packageId); continue; }
+                }
+                // After the channel, as in renewal. Everyone who wants the same resource waits here, then sees who has it.
+                if (candidate.Resource is { } resource)
+                {
+                    if (await SharedResource.LockAsync(db, resource, ct) == 0) continue;
+                    busy.Add(resource); // Whoever wins now, it is taken for the rest of this window.
                 }
                 var token = Guid.NewGuid();
                 if (mayClaim?.Invoke() == false) yield break;
@@ -157,20 +165,20 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     public async Task<bool> RenewAsync(Guid id, Guid token, DateTime now, TimeSpan lease, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        var packageId = await db.Jobs.Where(x => x.Id == id).Select(x => x.PackageId).SingleOrDefaultAsync(ct);
-        return await RenewCoreAsync(db, id, packageId, token, now, lease, ct);
+        var found = await db.Jobs.Where(x => x.Id == id).Select(x => new { x.PackageId, x.Resource }).SingleOrDefaultAsync(ct); var (packageId, resource) = (found?.PackageId, found?.Resource);
+        return await RenewCoreAsync(db, id, packageId, resource, token, now, lease, ct);
     }
 
     /// <summary>Renews with the claimed job's immutable package ID, skipping the lookup; package-free renewals are one fenced UPDATE.</summary>
     public async Task<bool> RenewAsync(Job job, DateTime now, TimeSpan lease, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        return await RenewCoreAsync(db, job.Id, job.PackageId, job.LeaseToken!.Value, now, lease, ct);
+        return await RenewCoreAsync(db, job.Id, job.PackageId, job.Resource, job.LeaseToken!.Value, now, lease, ct);
     }
 
-    private static async Task<bool> RenewCoreAsync(RunnerDb db, Guid id, string? packageId, Guid token, DateTime now, TimeSpan lease, CancellationToken ct)
+    private static async Task<bool> RenewCoreAsync(RunnerDb db, Guid id, string? packageId, string? resource, Guid token, DateTime now, TimeSpan lease, CancellationToken ct)
     {
-        if (packageId is null)
+        if (packageId is null && resource is null)
             return await db.Jobs.Where(x => x.Id == id && x.PackageId == null && x.State == JobState.Running && x.LeaseToken == token &&
                     x.LeaseUntilUtc > now && !x.CancellationRequested)
                 .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseUntilUtc, now + lease), ct) == 1;
@@ -180,8 +188,11 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             await PackageConcurrency.LockAsync(db, packageId, ct);
             if (!await PackageConcurrency.OwnsLeaseAsync(db, packageId, token, now, ct)) return false;
         }
+        if (resource is not null) await SharedResource.LockAsync(db, resource, ct);
+        // The time was taken before the wait for the lock: somebody may have found the lease expired and taken the resource meanwhile.
         var renewed = await db.Jobs.Where(x => x.Id == id && x.State == JobState.Running && x.LeaseToken == token &&
-                x.LeaseUntilUtc > now && !x.CancellationRequested)
+                x.LeaseUntilUtc > now && !x.CancellationRequested &&
+                (resource == null || !db.Jobs.Any(j => j.Resource == resource && j.Id != id && j.State == JobState.Running && j.LeaseUntilUtc > now)))
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.LeaseUntilUtc, now + lease), ct) == 1;
         if (!renewed) return false;
         if (packageId is not null)
@@ -303,7 +314,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             if (overlapped && (schedule.OverlapPolicy == OverlapPolicies.Wait || await ScheduleService.WaitingRunActiveAsync(db, schedule.Id, ct))) continue;
             emit &= !overlapped;
             if (emit && !await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) continue;
-            var job = !emit ? null : new Job { CreatedUtc = now, Type = schedule.Type, Payload = RunDates.Any(schedule.Payload) ? RunDates.Resolve(schedule.Payload, RunDates.DayOf(schedule, now, calendar), calendar) : schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
+            var job = !emit ? null : new Job { CreatedUtc = now, Type = schedule.Type, Payload = RunDates.Any(schedule.Payload) ? RunDates.Resolve(schedule.Payload, RunDates.DayOf(schedule, now, calendar), calendar) : schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts, Resource = schedule.Resource,
                 IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now };
             var newest = job?.Id;
             if (await db.Schedules.Where(x => x.Id == schedule.Id && x.Enabled && x.NextUtc == schedule.NextUtc && x.Revision == schedule.Revision &&
@@ -420,6 +431,8 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         await db.MaintenanceWindows.Where(x => x.ToUtc < cutoff).ExecuteDeleteAsync(ct);
         await db.FileArrivals.Where(x => x.GoneUtc < cutoff).ExecuteDeleteAsync(ct);
         await db.RunDifferences.Where(x => x.FinishedUtc < cutoff).ExecuteDeleteAsync(ct);
+        await db.ScheduleFailures.Where(x => x.FailedUtc < now.AddDays(-ScheduleFailure.KeptDays) || !db.Schedules.Any(s => s.Id == x.ScheduleId)).ExecuteDeleteAsync(ct);
+        await db.SharedResources.Where(x => !db.Jobs.Any(j => j.Resource == x.Name) && !db.Schedules.Any(s => s.Resource == x.Name)).ExecuteDeleteAsync(ct);
         await db.RunBaselines.Where(x => !db.Schedules.Any(s => s.Id == x.ScheduleId)).ExecuteDeleteAsync(ct);
         return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || deliveries.Length == 1000 || jobs.Length == 1000 || runs.Length == 1000;
     }

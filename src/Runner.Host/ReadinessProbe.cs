@@ -24,7 +24,7 @@ public sealed class ReadinessProbe(IDbContextFactory<RunnerDb> factory)
                       z."Routed", s."OverlapPolicy", s."HolidayCalendar", y."DatesJson", e."SecretsCipher", r."DefinitionJson", v."GroupKey",
                       u."Waiting", u."Day", bl."FactsJson", df."ItemsJson",
                       s."OnSuccessId", u."Follow", r."NextSummaryUtc", mw."ToUtc", ft."Folder", fa."Handled",
-                      s."ReadyBy", u."InputFiles", z."Detail", ft."Mode", fc."CheckUtc"
+                      s."ReadyBy", u."InputFiles", z."Detail", ft."Mode", fc."CheckUtc", s."Resource", sr."Claims", sf."Fingerprint"
                     FROM "Jobs" j LEFT JOIN "PluginPackages" p ON 1=0 LEFT JOIN "PluginChannels" c ON 1=0
                     LEFT JOIN "WorkerNodes" n ON 1=0 LEFT JOIN "JobDependencies" d ON 1=0 LEFT JOIN "Workflows" w ON 1=0
                     LEFT JOIN "AuditRecords" a ON 1=0 LEFT JOIN "ClusterLeases" l ON 1=0
@@ -32,7 +32,7 @@ public sealed class ReadinessProbe(IDbContextFactory<RunnerDb> factory)
                     LEFT JOIN "Schedules" s ON 1=0 LEFT JOIN "PackageChanges" h ON 1=0
                     LEFT JOIN "HolidayCalendars" y ON 1=0 LEFT JOIN "Connections" e ON 1=0 LEFT JOIN "AlertRoutes" r ON 1=0 LEFT JOIN "AlertDeliveries" v ON 1=0
                     LEFT JOIN "ScheduleRuns" u ON 1=0 LEFT JOIN "RunBaselines" bl ON 1=0 LEFT JOIN "RunDifferences" df ON 1=0
-                    LEFT JOIN "MaintenanceWindows" mw ON 1=0 LEFT JOIN "FileTriggers" ft ON 1=0 LEFT JOIN "FileArrivals" fa ON 1=0 LEFT JOIN "ScheduleForecasts" fc ON 1=0 WHERE 1=0
+                    LEFT JOIN "MaintenanceWindows" mw ON 1=0 LEFT JOIN "FileTriggers" ft ON 1=0 LEFT JOIN "FileArrivals" fa ON 1=0 LEFT JOIN "ScheduleForecasts" fc ON 1=0 LEFT JOIN "SharedResources" sr ON 1=0 LEFT JOIN "ScheduleFailures" sf ON 1=0 WHERE 1=0
                     """, ct);
                 ready = true;
             }
