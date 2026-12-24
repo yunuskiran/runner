@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Json;
 namespace Runner.Benchmarks;
@@ -5,8 +6,15 @@ namespace Runner.Benchmarks;
 public sealed class NodeProcess : IAsyncDisposable
 {
     private readonly Process process;
-    private readonly Task<string> errors;
-    private NodeProcess(Process process) { this.process = process; errors = process.StandardError.ReadToEndAsync(); }
+    private readonly ConcurrentQueue<string> errors = new();
+    private NodeProcess(Process process)
+    {
+        this.process = process;
+        process.ErrorDataReceived += (sender, e) => { if (e.Data is not null) { errors.Enqueue(e.Data); while (errors.Count > 200) errors.TryDequeue(out _); } };
+        process.BeginErrorReadLine();
+    }
+    /// <summary>The last lines the node wrote to stderr: warnings and errors of the framework under test.</summary>
+    public IReadOnlyList<string> Errors => errors.ToArray();
     public static async Task<NodeProcess> Start(NodeConfig config)
     {
         var start = new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = false, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true };
@@ -17,7 +25,7 @@ public sealed class NodeProcess : IAsyncDisposable
         {
             await node.process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(config)); await node.process.StandardInput.FlushAsync();
             var ready = await node.process.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(60));
-            if (ready != "READY") throw new InvalidOperationException("Worker did not start: " + await node.errors);
+            if (ready != "READY") throw new InvalidOperationException("Worker did not start: " + string.Join(Environment.NewLine, node.Errors));
             return node;
         }
         catch { await node.DisposeAsync(); throw; }

@@ -65,7 +65,8 @@ public sealed class Engine : IAsyncDisposable
             var options = new QuartzSchedulerOptions();
             quartzFactory = QuartzSchedulerBuilder.Create(q =>
             {
-                q.Services.AddLogging(l => l.ClearProviders());
+                // Warnings and errors only, so a run that does not drain can say why. NodeProcess keeps the last lines.
+                q.Services.AddLogging(l => { l.ClearProviders(); l.SetMinimumLevel(LogLevel.Warning); l.AddProvider(new StderrLog()); });
                 q.ConfigureScheduler(o => { o.InstanceName = "benchmark"; o.InstanceId = config.Name; if (config.Profile != "defaults") o.IdleWaitTime = TimeSpan.FromSeconds(1); });
                 q.UseDefaultThreadPool(config.Workers);
                 q.UsePersistentStore(s =>
@@ -112,4 +113,13 @@ public sealed class Engine : IAsyncDisposable
     { public Hangfire.Logging.ILog GetLogger(string name) => new QuietLog(); }
     private sealed class QuietLog : Hangfire.Logging.ILog
     { public bool Log(Hangfire.Logging.LogLevel level, Func<string>? message, Exception? exception = null) => false; }
+}
+internal sealed class StderrLog : ILoggerProvider, ILogger
+{
+    public ILogger CreateLogger(string categoryName) => this;
+    public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+    public bool IsEnabled(LogLevel logLevel) => logLevel >= LogLevel.Warning;
+    public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception, Func<TState, Exception?, string> formatter) =>
+        Console.Error.WriteLine($"{DateTime.UtcNow:HH:mm:ss.fff} {logLevel} {formatter(state, exception)} {exception}");
+    public void Dispose() { }
 }
