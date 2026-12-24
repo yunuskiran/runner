@@ -87,6 +87,10 @@ public sealed class ScheduleRun
     public bool Missed { get; set; }
     /// <summary>Left out because the previous run had not finished.</summary>
     public bool Overlapped { get; set; }
+    /// <summary>The day this run stands for when somebody asked to run a range of days again.</summary>
+    public DateOnly? Day { get; set; }
+    /// <summary>A day of such a range whose turn has not come: its runs start one after the other.</summary>
+    public bool Waiting { get; set; }
 }
 
 public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(options)
@@ -100,6 +104,8 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<Schedule> Schedules => Set<Schedule>();
     public DbSet<ScheduleRun> ScheduleRuns => Set<ScheduleRun>();
     public DbSet<RunMeasurement> RunMeasurements => Set<RunMeasurement>();
+    public DbSet<RunBaseline> RunBaselines => Set<RunBaseline>();
+    public DbSet<RunDifference> RunDifferences => Set<RunDifference>();
     public DbSet<PackageChange> PackageChanges => Set<PackageChange>();
     public DbSet<PluginPackage> PluginPackages => Set<PluginPackage>();
     public DbSet<PluginChannel> PluginChannels => Set<PluginChannel>();
@@ -162,6 +168,12 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<ScheduleRun>().HasIndex(x => new { x.ScheduleId, x.DueUtc, x.Manual }).IsUnique();
         b.Entity<ScheduleRun>().HasIndex(x => x.CheckUtc);
         b.Entity<ScheduleRun>().HasIndex(x => x.DueUtc);
+        b.Entity<ScheduleRun>().HasIndex(x => new { x.Waiting, x.DueUtc });
+        b.Entity<RunBaseline>().HasKey(x => x.ScheduleId);
+        b.Entity<RunBaseline>().Property(x => x.ScheduleId).ValueGeneratedNever();
+        b.Entity<RunDifference>().HasKey(x => x.JobId);
+        b.Entity<RunDifference>().Property(x => x.JobId).ValueGeneratedNever();
+        b.Entity<RunDifference>().HasIndex(x => x.FinishedUtc);
         b.Entity<RunMeasurement>().HasKey(x => x.JobId);
         b.Entity<RunMeasurement>().Property(x => x.JobId).ValueGeneratedNever();
         b.Entity<RunMeasurement>().HasIndex(x => new { x.ScheduleId, x.FinishedUtc });

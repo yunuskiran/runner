@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies core versions 2–7 and 13–16 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13–17 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -199,6 +199,49 @@ A plugin or handler reports its own numbers (at most 20, not negative):
 ```csharp
 await context.InvokeHostAsync!("run.measure", """{"measures":{"rows imported":1250}}""", cancellationToken);
 ```
+
+### Dates that change with the day
+
+A daily report usually wants "yesterday", not a fixed date. Next to every parameter of an application, choose **Yesterday**, **Previous working day**, **First day of last month** and so on instead of **Fixed value**, and pick how the date is written. The application receives an ordinary text such as `23.12.2026`.
+
+![A parameter with a changing date](images/date-parameter.png)
+
+- The date is counted from the day of the occurrence in the time zone of the schedule, not from the moment the job runs. A run that starts late, a retry and a `CatchUp` run therefore work with the right day. With `Coalesce`, one run makes up for all missed ones and takes the newest day.
+- **Previous working day** uses the holiday calendar of the schedule, or Monday to Friday without one.
+- The date is written into the job when it is created, so the job shows exactly what the application received.
+
+Behind the screen the value is `{date:yesterday}` or `{date:yesterday|dd.MM.yyyy}`. It works inside any text value of the payload of every job type, for schedules, single jobs and workflow steps: `today`, `yesterday`, `tomorrow`, `today-N`, `previous-workday`, `week-start`, `last-week-start`, `last-week-end`, `month-start`, `month-end`, `last-month-start`, `last-month-end`, `year-start`. Formats use `y`, `M`, `d` and separators. Single jobs and workflow steps take the day from their `timeZoneId` (default UTC). Unknown names are refused when saving. SQL text is never changed: use a parameter.
+
+### Run a range of days again
+
+A mistake was corrected and the first half of December must be calculated again: open the schedule, choose **Run again for a range of days**, enter the first and last day and press **Show the runs**. Runner lists every day with the values it will use; nothing starts before you confirm.
+
+![Days that run again](images/run-days.png)
+
+- Each day is a separate run, oldest first, and the next one starts when the one before has ended. A failed day does not stop the others; it stays visible and can be retried.
+- Only days on which the schedule runs are taken, unless you tick the other days too. At most 100 runs can be requested at once, and only one range per schedule at a time.
+- Unless the schedule allows overlapping runs, a normal occurrence that becomes due meanwhile waits for the current day and then goes first.
+- **Stop after the current day** gives up the rest.
+- At least one parameter must hold a changing date. Otherwise every run would do the same work, and Runner says so.
+
+API: `GET /api/schedules/{id}/days?from=2026-12-01&to=2026-12-15` shows the runs, `POST` with `{"from":"2026-12-01","to":"2026-12-15"}` starts them and `DELETE` stops the rest. Starting and stopping need the Operator role and are audited.
+
+### What changed since it last worked
+
+When a run of a schedule fails, Runner compares it with the last successful run and names the differences. This needs no setting and no change in the application.
+
+![What changed before a failure](images/what-changed.png)
+
+| Compared | Example |
+|---|---|
+| Program and the files next to it (`.exe`, `.dll`, `.config`, `appsettings*.json`, files named in fixed arguments) | *DailyReport.exe changed (1.4.0.0 → 1.5.0.0)*, *appsettings.json changed* |
+| Parameters, setup of the application, stored connections and secrets | *Parameter Report:Branch changed*, *The stored value "ERP" was changed* |
+| Server, operating system, plugin version | *Ran on another server (SRV1 → SRV2)* |
+
+- The list is in the job details, in the run history and in messages to alert recipients. It says that something changed, never what is in it: only names, versions and fingerprints are stored.
+- *Nothing that Runner can see* is an answer too: then look at the data and the systems the job uses.
+- A difference is a hint, not a proof. Files in subfolders, files over 32 MB with the same size, and changes inside databases or web services are not noticed. Files are compared for applications; other job types compare parameters, server and version.
+- A parameter with a changing date does not count as changed.
 
 ## 7. Dependency workflows
 

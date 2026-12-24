@@ -98,14 +98,17 @@ loadCalendars().catch(e=>status(e.message,true));
 const minutes=id=>$(id).value===''?null:Math.round(Number($(id).value)*60);
 // ---- Schedule details: edit form, next occurrences and run history ----
 let openedSchedule=null,runPage=0;
+const changedTitle=x=>`What changed since the last success (${new Date(x.sinceUtc).toLocaleString()})`;
+const dayText=x=>new Date(x+'T00:00').toLocaleDateString();
 const measured=m=>Object.entries(m).filter(([name,value])=>name!=='duration'&&(value||name==='sqlCommands')).map(([name,value])=>`${value.toLocaleString()} ${{logLines:'log lines',sqlCommands:'SQL',httpRequests:'HTTP'}[name]||name}`).join(' · ');
 $('schedule-runs').onclick=e=>{const b=e.target.closest('[data-normal]');if(b)act(async()=>{await api(`/schedules/${openedSchedule.id}/runs/${b.dataset.normal}/normal`,'POST');await loadRuns();},'Noted. Similar runs no longer raise a warning.');};
 async function loadRuns() {
-  const {schedule,upcoming,runs,learnedRuns,neededRuns,waitingFor}=await api(`/schedules/${openedSchedule.id}?page=${runPage}`);
+  const {schedule,upcoming,runs,learnedRuns,neededRuns,waitingFor,daysWaiting}=await api(`/schedules/${openedSchedule.id}?page=${runPage}`);
   $('schedule-upcoming').textContent=waitingFor?'The next run is due and starts when the previous one ends.':schedule.enabled?'Next: '+upcoming.map(x=>new Date(x).toLocaleString()).join(' · '):'Paused. No upcoming runs.';
   $('edit-learning').textContent=!schedule.watchUnusual?'Runner learns how long successful runs take and how much they do, then warns when one differs. No rules are needed.'
     :learnedRuns<neededRuns?`Learning: ${learnedRuns} of ${neededRuns} runs seen. No warnings yet.`:`Compared with the last ${learnedRuns} usual runs. Switch this off and on to learn again after the work has changed.`;
-  $('schedule-runs').innerHTML=runs.map(r=>`<tr><td>${esc(new Date(r.dueUtc).toLocaleString())}${r.manual?'<small>Run now</small>':''}</td><td><span class="badge ${esc(r.outcome.toLowerCase())}">${esc({NotStarted:'Not started',Expired:'Job removed by retention',Skipped:'Left out: the previous run had not finished'}[r.outcome]||r.outcome)}</span>${r.missed?'<small class="missed">Missed its deadline</small>':''}${r.errorCode?`<small>${esc(r.errorCode)}</small>`:''}${(r.unusual||[]).map(x=>`<small class="${r.accepted?'':'missed'}">${esc(x)}</small>`).join('')}${r.unusual?(r.accepted?'<small>Accepted as normal</small>':`<button class="text" type="button" data-normal="${r.jobId}">This was normal</button>`):''}</td><td>${r.finishedUtc?esc(new Date(r.finishedUtc).toLocaleString()):'—'}</td><td>${r.durationMilliseconds==null?'—':Math.round(r.durationMilliseconds)+' ms'}${r.measures?`<small>${esc(measured(r.measures))}</small>`:''}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">No runs recorded yet.</td></tr>';
+  $('days-waiting').hidden=!daysWaiting;$('days-waiting').firstElementChild.textContent=`${daysWaiting} ${daysWaiting===1?'day is':'days are'} still to run.`;
+  $('schedule-runs').innerHTML=runs.map(r=>`<tr><td>${esc(new Date(r.dueUtc).toLocaleString())}${r.day?`<small>For ${esc(dayText(r.day))}</small>`:r.manual?'<small>Run now</small>':''}</td><td><span class="badge ${esc(r.outcome.toLowerCase())}">${esc({NotStarted:'Not started',Expired:'Job removed by retention',Skipped:'Left out: the previous run had not finished',Waiting:'Waiting for its turn'}[r.outcome]||r.outcome)}</span>${r.missed?'<small class="missed">Missed its deadline</small>':''}${r.errorCode?`<small>${esc(r.errorCode)}</small>`:''}${r.changes?`<small>${esc(changedTitle(r.changes))}:</small>${(r.changes.items.length?r.changes.items:['Nothing that Runner can see']).map(x=>`<small class="missed">${esc(x)}</small>`).join('')}`:''}${(r.unusual||[]).map(x=>`<small class="${r.accepted?'':'missed'}">${esc(x)}</small>`).join('')}${r.unusual?(r.accepted?'<small>Accepted as normal</small>':`<button class="text" type="button" data-normal="${r.jobId}">This was normal</button>`):''}</td><td>${r.finishedUtc?esc(new Date(r.finishedUtc).toLocaleString()):'—'}</td><td>${r.durationMilliseconds==null?'—':Math.round(r.durationMilliseconds)+' ms'}${r.measures?`<small>${esc(measured(r.measures))}</small>`:''}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">No runs recorded yet.</td></tr>';
   $('runs-page').textContent=`Page ${runPage+1}`;$('runs-prev').disabled=runPage===0;$('runs-next').disabled=runs.length<20;
   return schedule;
 }
@@ -118,8 +121,25 @@ async function openSchedule(id) {
   // A module may draw fields for its job type in #edit-fields and keep the JSON box up to date.
   $('edit-fields').hidden=true;$('edit-fields').replaceChildren();$('edit-fields').oninput=null;$('edit-payload').closest('label').hidden=false;
   document.dispatchEvent(new CustomEvent('runner:schedule-detail',{detail:{schedule:s,box:$('edit-fields'),json:$('edit-payload')}}));
+  $('days').open=false;$('days-list').replaceChildren();$('days-start').hidden=true;
   if(!$('schedule-detail').open)$('schedule-detail').showModal();
 }
+// ---- A range of days again: show the runs first, then start exactly those ----
+let shownDays=null;
+const daysChanged=()=>{shownDays=null;$('days-start').hidden=true;$('days-list').replaceChildren();};
+for(const id of ['days-from','days-to','days-every'])$(id).oninput=daysChanged;
+const listDays=lines=>$('days-list').replaceChildren(...lines.map(x=>Object.assign(document.createElement('li'),{textContent:x})));
+$('days-show').onclick=async()=>{daysChanged();
+  try {
+    const range={from:$('days-from').value,to:$('days-to').value,every:$('days-every').checked};if(!range.from||!range.to)throw Error('Choose the first and the last day.');
+    const days=await api(`/schedules/${openedSchedule.id}/days?`+new URLSearchParams(range));
+    listDays(days.map(x=>`${dayText(x.day)}: ${x.values.map(v=>`${v.path.replace(/^(settings|parameters)\./,'').replace(/^arguments\.(\d+)$/,'Argument $1')} = ${v.value}`).join(', ')}`));
+    shownDays=range;$('days-start').textContent=days.length===1?'Start this run':`Start these ${days.length} runs`;$('days-start').hidden=false;
+  } catch(error){listDays([error.message]);}
+};
+$('days-start').onclick=async()=>{const range=shownDays;if(!range)return;daysChanged();
+  try{const {days}=await api(`/schedules/${openedSchedule.id}/days`,'POST',range);runPage=0;await loadRuns();listDays([`${days} ${days===1?'run was':'runs were'} requested. The results appear below.`]);}catch(error){listDays([error.message]);}};
+$('days-stop').onclick=async()=>{try{await api(`/schedules/${openedSchedule.id}/days`,'DELETE');await loadRuns();}catch(error){listDays([error.message]);}};
 $('schedule-edit').onsubmit=async e=>{e.preventDefault();const box=$('schedule-edit-status');
   try {
     const s=openedSchedule;
@@ -175,6 +195,9 @@ $('job-detail').addEventListener('close',()=>{logRun++;$('job-log-box').hidden=t
 function showWhy(why){if(!why){$('job-why').hidden=true;return;}const box=$('job-why'),category={finished:'finished',running:'running',lease_expired:'running',ready:'waiting',not_due:'waiting',waiting_for_dependency:'waiting'}[why.code]||'blocked';
   box.className='why why-'+category;$('job-why-message').textContent=why.message;const list=$('job-why-blockers');list.replaceChildren();
   if(why.blockers.length>1)for(const blocker of why.blockers.slice(1)){const li=document.createElement('li');li.textContent=blocker.message;list.append(li);}
+  const changes=$('job-changes');changes.hidden=!why.changes;
+  if(why.changes){const items=why.changes.items;changes.querySelector('strong').textContent=changedTitle(why.changes);
+    changes.querySelector('ul').replaceChildren(...(items.length?items:['Nothing that Runner can see. Look at the data and the systems the job uses.']).map(x=>Object.assign(document.createElement('li'),{textContent:x})));}
   box.hidden=false;}
 
 async function refreshOperations() {

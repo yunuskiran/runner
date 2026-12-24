@@ -177,7 +177,8 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
             if (route is not { Enabled: true } || alert is null) { await FinishAsync(delivery, "no longer wanted", true, now, ct); continue; }
             var id = alert.ScheduleId ?? await ScheduleOfAsync(db, alert, ct);
             var schedule = id is null ? null : await db.Schedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
-            return (delivery, route, Compose(alert, schedule, delivery.Similar, Read(route).DashboardUrl));
+            var changes = alert.JobId == Guid.Empty ? null : await db.RunDifferences.AsNoTracking().SingleOrDefaultAsync(x => x.JobId == alert.JobId, ct) is { } found ? RunChanges.From(found) : null;
+            return (delivery, route, Compose(alert, schedule, delivery.Similar, Read(route).DashboardUrl, changes));
         }
         return null;
     }
@@ -194,10 +195,11 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
     }
 
     /// <summary>Names and codes only: payloads, results and log lines can hold secrets and stay in Runner.</summary>
-    public static AlertMessage Compose(JobAlert alert, Schedule? schedule, int similar, string? dashboard)
+    public static AlertMessage Compose(JobAlert alert, Schedule? schedule, int similar, string? dashboard, RunChanges? changes = null)
     {
         var name = string.Concat((schedule?.Name ?? alert.JobType).Select(x => char.IsControl(x) ? ' ' : x));
         var zone = schedule is not null && TimeZoneInfo.TryFindSystemTimeZoneById(schedule.TimeZoneId, out var found) ? found : TimeZoneInfo.Utc;
+        string Local(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
         var facts = new List<(string, string)>
         {
             ("What happened", Category(alert) switch
@@ -206,9 +208,14 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
                 "unusual" => "It succeeded, but this run differs from the usual ones",
                 _ => "It failed and is not tried again. Reason: " + alert.ErrorCode
             }),
-            ("When", $"{TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(alert.CreatedUtc, DateTimeKind.Utc), zone):yyyy-MM-dd HH:mm} ({zone.Id})"),
+            ("When", $"{Local(alert.CreatedUtc)} ({zone.Id})"),
             ("Job type", alert.JobType)
         };
+        if (changes is not null && Category(alert) == "failed")
+        {
+            facts.Add(("Last success", Local(changes.SinceUtc)));
+            facts.Add(("Changed since then", changes.Items.Count == 0 ? "Nothing that Runner can see" : string.Join("; ", changes.Items)));
+        }
         if (alert.JobId != Guid.Empty) facts.Add(("Job", alert.JobId.ToString()));
         if (similar > 0) facts.Add(("Similar alerts", $"{similar} more since the last message"));
         return new(Category(alert) switch { "missed" => $"{name} missed its deadline", "unusual" => $"{name}: unusual run", _ => $"{name} failed" }, facts,

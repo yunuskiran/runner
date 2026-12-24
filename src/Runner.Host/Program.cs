@@ -67,6 +67,7 @@ builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
 HostModules.Register(builder);
 builder.Services.AddSingleton<RunMeasures>(); builder.Services.AddSingleton<IHostOperation, RunMeasureOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, UsualRunParticipant>();
+builder.Services.AddSingleton<IHostOperation, RunFactsOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, RunChangesParticipant>();
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
 builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
@@ -108,7 +109,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13–16 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–17 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -234,12 +235,14 @@ api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageMana
     if (!JobInput.Valid(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
         input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || Admission.ReservedKey(input.IdempotencyKey))
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
+    if (!TimeZoneInfo.TryFindSystemTimeZoneById(input.TimeZoneId ?? "UTC", out var zone)) return Results.BadRequest(new { error = "Unknown time zone" });
     await using var db = await factory.CreateDbContextAsync(ct);
     if (await HostModules.PayloadErrorAsync(app.Services, input.Type, input.Payload, db, ct) is { } moduleError) return Results.BadRequest(new { error = moduleError });
     PluginRequest? plugin = null;
     try { if (input.Type == PackageJobHandler.JobType) plugin = await packages.PinAsync(input.Payload, ct); }
     catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }
     var normalizedPayload = plugin is null ? input.Payload.GetRawText() : JsonSerializer.Serialize(plugin, JsonSerializerOptions.Web);
+    if (RunDates.Any(normalizedPayload)) normalizedPayload = RunDates.Resolve(normalizedPayload, CalendarSchedule.LocalDate(clock.UtcNow, zone));
     var key = string.IsNullOrWhiteSpace(input.IdempotencyKey) ? null : input.IdempotencyKey;
     if (key is not null && await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct) is { } existing)
         return existing.Type == input.Type && existing.Payload == normalizedPayload ? Results.Ok(existing) : Results.Conflict(new { error = "Key already used with a different job" });
@@ -301,6 +304,6 @@ api.MapPost("/jobs/{id:guid}/retry", async (Guid id, CancellationToken ct) =>
 _ = app.Services.GetRequiredService<HandlerCatalog>();
 await app.RunAsync();
 
-public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0);
+public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0, string? TimeZoneId = null);
 
 public sealed record JobStateCount(JobState State, int Count);

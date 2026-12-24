@@ -17,6 +17,13 @@ public static class ScheduleEndpoints
 
     public static void MapSchedules(this RouteGroupBuilder api)
     {
+        // The dates a parameter can hold, with their values for today: the screen offers them without knowing the rules.
+        api.MapGet("/run-dates", (string? timeZoneId, ClusterClock clock) =>
+        {
+            if (!TimeZoneInfo.TryFindSystemTimeZoneById(timeZoneId ?? "UTC", out var zone)) zone = TimeZoneInfo.Utc;
+            var today = CalendarSchedule.LocalDate(clock.UtcNow, zone);
+            return new { RunDates.Formats, Dates = RunDates.Names.Select(x => new { x.Name, x.Title, Examples = RunDates.Formats.Select(f => RunDates.Text(RunDates.Date(x.Name, today, null)!.Value, f)) }) };
+        });
         var schedules = api.MapGroup("/schedules");
         schedules.MapGet("/", async (IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         { await using var db = await factory.CreateDbContextAsync(ct); return await db.Schedules.AsNoTracking().OrderBy(x => x.NextUtc).Take(100).ToListAsync(ct); });
@@ -69,6 +76,31 @@ public static class ScheduleEndpoints
                 (ScheduleChange.Busy, _) => Results.Conflict(new { error = "The previous run has not finished, and this schedule does not run twice at the same time" }),
                 _ => Results.Conflict(new { error = "Outstanding job capacity reached" })
             }).RequireRateLimiting("submission");
+        // One run for each day of a range, for example after a mistake was corrected. The first request only shows what would run.
+        schedules.MapGet("/{id:guid}/days", async (Guid id, DateOnly from, DateOnly to, bool? every, ScheduleService service, ClusterClock clock, CancellationToken ct) =>
+        {
+            try { return await service.RangeAsync(id, from, to, every ?? false, clock.UtcNow, ct) is { } days ? Results.Ok(days) : Results.NotFound(); }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        });
+        schedules.MapPost("/{id:guid}/days", async (Guid id, RunDays input, ScheduleService service, ClusterClock clock, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { schedule = id, action = "run-days", input.From, input.To, input.Every };
+            try
+            {
+                return await service.RunRangeAsync(id, input.From, input.To, input.Every, clock.UtcNow, ct) switch
+                {
+                    (ScheduleChange.Done, var days) => Results.Ok(new { days }),
+                    (ScheduleChange.NotFound, _) => Results.NotFound(),
+                    _ => Results.Conflict(new { error = "The days requested before have not finished" })
+                };
+            }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        }).RequireRateLimiting("submission");
+        schedules.MapDelete("/{id:guid}/days", async (Guid id, ScheduleService service, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { schedule = id, action = "stop-days" };
+            return Results.Ok(new { stopped = await service.StopRangeAsync(id, ct) });
+        });
         schedules.MapPost("/{id:guid}/runs/{jobId:guid}/normal", async (Guid id, Guid jobId, ScheduleService service, HttpContext http, CancellationToken ct) =>
         {
             http.Items["RunnerAudit"] = new { schedule = id, job = jobId, action = "accept-unusual-run" };
@@ -108,3 +140,4 @@ public sealed record UpdateSchedule(JsonElement Payload, int Revision, int Inter
     string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null, bool? WatchUnusual = null,
     string? OverlapPolicy = null, CalendarRule? Rule = null, string? HolidayCalendar = null);
 public sealed record ToggleSchedule(bool Enabled);
+public sealed record RunDays(DateOnly From, DateOnly To, bool Every = false);

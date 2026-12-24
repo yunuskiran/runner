@@ -143,7 +143,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13–16 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–17 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -457,6 +457,8 @@ Limits and points to check:
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
 - While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
 - Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these.
+- A parameter can hold a [date that changes with the day](docs/platform.md#dates-that-change-with-the-day), such as yesterday, and a [range of days can run again](docs/platform.md#run-a-range-of-days-again).
+- When a scheduled run fails, the job details say [what changed since it last worked](docs/platform.md#what-changed-since-it-last-worked): program version, settings file, parameters or server.
 - Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
 - Span names and tags are allow-listed: SQL text, URLs and parameter values are not recorded. While tracing is on, the application's outgoing HTTP requests carry a `traceparent` header.
 - The application runs as the user of the Runner service and does not inherit its environment. Set variables it needs under `Environment`, and disable the old Task Scheduler entry after moving it.

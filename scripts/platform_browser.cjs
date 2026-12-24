@@ -111,6 +111,7 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await page.locator('#close-schedule').click();
   // Unusual runs: ten runs print three lines, the next one succeeds without printing anything.
   const call=async(method,url,data)=>{const r=await page.request[method](base+url,{headers:{'X-Runner-Request':'1'},data});if(!r.ok())throw Error(url+' '+r.status()+' '+await r.text());return r;};
+  const get=async url=>(await page.request.get(base+url)).json();
   const watched=await (await call('post','/api/schedules',{type:'runner.process',name:'Watched application',cron:'0 3 1 1 *',maxAttempts:1,watchUnusual:true,payload:{application:'echo',arguments:['%s\\n','one','two','three']}})).json();
   for(let i=0;i<10;i++)await call('post',`/api/schedules/${watched.id}/run`);
   const measuredRuns=n=>until(async([id,n])=>(await (await fetch('/api/schedules/'+id)).json()).runs.filter(r=>r.measures).length===n,[watched.id,n]);
@@ -123,6 +124,40 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   if(!(await page.evaluate(async()=>(await (await fetch('/api/alerts')).json()).some(a=>a.errorCode==='unusual_run'&&!a.acknowledged))))throw Error('No alert for the unusual run');
   await page.getByRole('button',{name:'This was normal'}).click();await page.getByText('Accepted as normal').waitFor();await page.locator('#close-schedule').click();
   if(!(await page.evaluate(async()=>(await (await fetch('/api/alerts')).json()).every(a=>a.errorCode!=='unusual_run'||a.acknowledged))))throw Error('Accepted run still alerts');
+  // Changing dates: chosen on the screen, one run per day of a range, and what changed before a failure.
+  const folder=fs.mkdtempSync(path.join(require('os').tmpdir(),'runner-dates-')),dailyProgram=path.join(folder,'DailyReport');
+  try {
+    fs.writeFileSync(dailyProgram,'#!/bin/sh\necho "day=$Report__Day"\n',{mode:0o755});fs.writeFileSync(path.join(folder,'appsettings.json'),'{"Report":{"Day":""}}');
+    await call('put','/api/applications/daily-report',{revision:0,definition:{fileName:dailyProgram,allowedSettings:['Report:Day','Report:Branch']}});
+    await page.evaluate(()=>document.dispatchEvent(new CustomEvent('runner:setup-changed')));await page.waitForFunction(()=>[...document.getElementById('process-application').options].some(x=>x.value==='daily-report'));
+    await page.locator('#process-application').selectOption('daily-report');await page.locator('#process-parameters [data-date="Report:Day"]').selectOption('yesterday');await page.locator('#process-parameters [data-format="Report:Day"]').selectOption('dd.MM.yyyy');
+    if(await page.locator('#process-parameters [data-setting="Report:Day"]').isVisible())throw Error('The stored text of a date is shown');
+    const dayBefore=new Date(Date.now()-864e5),expected=new Intl.DateTimeFormat('de-DE',{day:'2-digit',month:'2-digit',year:'numeric',timeZone:await page.evaluate(()=>Intl.DateTimeFormat().resolvedOptions().timeZone)}).format(dayBefore);
+    if(!(await page.locator('#process-parameters').textContent()).includes('receives '+expected))throw Error('Wrong example, expected '+expected);
+    await page.locator('#process-operation').screenshot({path:path.join(output,'date-parameter.png')});
+    const once=page.waitForResponse(r=>r.url().endsWith('/api/jobs')&&r.request().method()==='POST');await page.locator('#process-submit').click();
+    if(JSON.parse((await (await once).json()).payload).settings['Report:Day']!==expected)throw Error('The job did not receive the date');
+    await page.locator('#process-schedule-name').fill('Daily report');await page.locator('#process-repeat').selectOption('daily');await page.locator('#process-time').fill('03:00');
+    const added=page.waitForResponse(r=>r.url().endsWith('/api/schedules')&&r.request().method()==='POST');await page.locator('#process-schedule').click();const daily=await (await added).json();
+    if(JSON.parse(daily.payload).settings['Report:Day']!=='{date:yesterday|dd.MM.yyyy}')throw Error('Unexpected payload '+daily.payload);
+    await until(async()=>{await refresh();return true;});await page.locator('.schedule-item',{hasText:'Daily report'}).getByRole('button',{name:'Open'}).click();await page.waitForSelector('#schedule-detail[open]');
+    if(await page.locator('#edit-fields [data-date="Report:Day"]').inputValue()!=='yesterday'||await page.locator('#edit-fields [data-format="Report:Day"]').inputValue()!=='dd.MM.yyyy')throw Error('The chosen date is not shown again');
+    await page.locator('#days summary').click();await page.locator('#days-from').fill('2025-12-01');await page.locator('#days-to').fill('2025-12-03');await page.locator('#days-show').click();
+    await page.getByText('Start these 3 runs').waitFor();if(!(await page.locator('#days-list').textContent()).includes('Report:Day = 30.11.2025'))throw Error('Preview does not show the values');
+    await page.locator('#days').scrollIntoViewIfNeeded();await page.locator('#schedule-detail').screenshot({path:path.join(output,'run-days.png')});await page.locator('#days-start').click();await page.getByText('3 runs were requested').waitFor();
+    const finished=n=>until(async([id,n])=>(await (await fetch('/api/schedules/'+id)).json()).runs.filter(r=>r.finishedUtc).length===n,[daily.id,n]);await finished(3);
+    const days=(await get('/api/schedules/'+daily.id)).runs;if(days.map(x=>x.day+x.outcome).join()!=='2025-12-03Succeeded,2025-12-02Succeeded,2025-12-01Succeeded')throw Error('Unexpected days '+JSON.stringify(days));
+    if(JSON.parse((await get('/api/jobs/'+days[2].jobId)).payload).settings['Report:Day']!=='30.11.2025')throw Error('A day received another date');
+    // A new version of the program and its settings file, then a failure.
+    fs.writeFileSync(dailyProgram,'#!/bin/sh\necho "cannot read the input"\nexit 3\n',{mode:0o755});fs.writeFileSync(path.join(folder,'appsettings.json'),'{"Report":{"Day":"","Password":"never-shown"}}');
+    await page.locator('#edit-fields [data-setting="Report:Branch"]').fill('34');await page.locator('#schedule-edit button').first().click();await page.waitForFunction(()=>document.getElementById('schedule-edit-status').textContent==='Saved.');
+    const failed=await (await call('post',`/api/schedules/${daily.id}/run`)).json();await finished(4);await page.evaluate(id=>openSchedule(id),daily.id);
+    await page.locator('#schedule-runs').getByText('DailyReport changed').waitFor();const why=await get(`/api/jobs/${failed.id}/why`);
+    if(why.changes.items.join()!=='DailyReport changed,appsettings.json changed,Parameter Report:Branch changed')throw Error('Unexpected changes '+JSON.stringify(why));
+    await page.locator('#close-schedule').click();await until(async()=>{await refresh();return true;});await page.locator(`[data-action="details"][data-id="${failed.id}"]`).click();
+    await page.locator('#job-changes').getByText('Parameter Report:Branch changed').waitFor();await page.locator('#job-detail').screenshot({path:path.join(output,'what-changed.png')});await page.locator('#close-detail').click();
+    const refused=await page.request.post(base+'/api/jobs',{headers:{'X-Runner-Request':'1'},data:{type:'runner.process',payload:{application:'daily-report',settings:{'Report:Day':'{date:someday}'}}}});if(refused.status()!==400||!(await refused.text()).includes('someday'))throw Error('An unknown date was accepted');
+  } finally { fs.rmSync(folder,{recursive:true,force:true}); }
   // Schedule operations: run now, history, edit, pause and resume.
   const item=page.locator('.schedule-item',{hasText:'Morning report'});
   await item.getByRole('button',{name:'Run now'}).click();
