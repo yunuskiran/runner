@@ -6,7 +6,7 @@ The **Set up** screen covers what used to need environment variables or JSON fil
 
 | Part | Who may use it |
 |---|---|
-| Connections and secret values, alert recipients, outside monitor | Admin, reading included |
+| Connections and secret values, alert recipients, folders to watch, outside monitor | Admin, reading included |
 | Holidays and days off | Operator |
 
 ## Connections and secret values
@@ -42,7 +42,26 @@ Each recipient is a list of e-mail addresses or a Teams channel. Choose what it 
 - Messages contain the names, times, error code and a link, but no payload, output or SQL.
 - Delivery is at least once: after a crash a message can arrive twice. After eight failed attempts it is given up, and the screen shows why.
 
+### Daily summary
+
+Tick **Daily summary** and choose a time. The recipient gets one message a day: how many runs ended yesterday and how, which failed, missed their deadline or were unusual, what runs today and whether maintenance is planned. With **Only these schedules** it covers just those. **Send the summary now** shows what it looks like. A recipient may have only the summary and no alerts. After a longer stop of Runner there is one summary, not one for each missed day. It is sent at least once, like alerts.
+
 The signed webhook from `Alerts__WebhookUrl` works as before, independently of the recipients. `Alerts__DeliveryEnabled=false` stops both.
+
+## Start when a file arrives
+
+![Watching a folder](images/setup-files.png)
+
+Choose the schedule, the folder and the names to look for, for example `*.csv;*.txt`. Every new file starts the schedule once. How the application receives the file is described under [Start when a file arrives](platform.md#start-when-a-file-arrives).
+
+- A file counts as complete when its size and time have not changed for the chosen number of seconds and no program has it open for writing. On Linux and on some network folders an open file cannot be noticed, so choose a longer time there, or let the sender rename the file at the end. Names ending in `.tmp`, `.part`, `.partial`, `.filepart` and `.crdownload` are ignored.
+- Files that are already there when you save are left alone, unless you tick the option. The same applies after changing the folder or names and after switching on again.
+- Runner does not move or delete files. It remembers them by name, size and time: the same name with new contents starts again.
+- Several files start one after the other, oldest first. If the schedule allows overlapping runs, they start together.
+- Only the folder itself is watched, not its subfolders, and it may hold at most 10,000 matching files.
+- With several servers, one of them watches. All of them must reach the folder under the same path, so use a network folder there. If the folder cannot be read, the reason is shown in the list.
+
+`Operations__FileFolders__0` limits the folders that can be chosen; without it, the limit for programs (`Operations__ApplicationFolders__0`) applies.
 
 ## Notice when Runner itself stops
 

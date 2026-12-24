@@ -17,6 +17,8 @@ public sealed class AlertRoute
     public bool Enabled { get; set; } = true;
     /// <summary>When it was set up, or last switched on. Older alerts are not sent to it.</summary>
     public DateTime CreatedUtc { get; set; }
+    /// <summary>When the next daily summary is due; null without one.</summary>
+    public DateTime? NextSummaryUtc { get; set; }
     public int Revision { get; set; }
 }
 
@@ -25,8 +27,9 @@ public sealed class AlertRoute
 /// <param name="Schedules">Only alerts of these schedules; empty means every job and schedule.</param>
 /// <param name="QuietMinutes">After a message, further alerts of the same schedule and kind are only counted for this long.</param>
 /// <param name="DashboardUrl">Address of the dashboard for the link in messages.</param>
+/// <param name="Summary">Local time (<c>HH:mm</c>) of a daily summary; null for none.</param>
 public sealed record AlertRouteDefinition(string Kind, string[]? Recipients = null, string? Connection = null, Guid[]? Schedules = null,
-    bool Failed = true, bool Missed = true, bool Unusual = true, int QuietMinutes = 15, string? DashboardUrl = null);
+    bool Failed = true, bool Missed = true, bool Unusual = true, int QuietMinutes = 15, string? DashboardUrl = null, string? Summary = null, string? TimeZoneId = null);
 
 /// <summary>One alert for one recipient. Delivery is at least once: a crash after sending repeats the message.</summary>
 public sealed class AlertDelivery
@@ -82,7 +85,8 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
     {
         static void Need(bool valid, string message) { if (!valid) throw new ArgumentException(message); }
         Need(name is { Length: >= 1 and <= 120 } && !name.Any(char.IsControl), "Enter a name of at most 120 characters");
-        Need(x.Failed || x.Missed || x.Unusual, "Choose at least one kind of alert");
+        Need(x.Failed || x.Missed || x.Unusual || x.Summary is not null, "Choose at least one kind of message");
+        Need(x.Summary is null || (DailySummary.Time(x) is not null && x.TimeZoneId is { Length: <= 120 } && TimeZoneInfo.TryFindSystemTimeZoneById(x.TimeZoneId, out _)), "Choose the time and the time zone of the daily summary");
         Need(x.QuietMinutes is >= 0 and <= 1440, "The pause between messages must be between 0 and 1440 minutes");
         Need((x.Schedules?.Length ?? 0) <= 100, "At most 100 schedules can be chosen. Choose all instead");
         Need(x.DashboardUrl is null || (Uri.TryCreate(x.DashboardUrl, UriKind.Absolute, out var dashboard) && dashboard.Scheme is "https" or "http" && x.DashboardUrl.Length <= 300), "The dashboard address is not valid");
@@ -104,12 +108,13 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         }
         var json = JsonSerializer.Serialize(x, JsonSerializerOptions.Web);
         // A recipient that is switched on again is not sent what happened in the meantime.
+        var summary = enabled ? DailySummary.Next(x, now) : null;
         var since = current is null || (enabled && !current.Enabled) ? now : current.CreatedUtc;
         if (current is not null)
             return await db.AlertRoutes.Where(r => r.Id == id && r.Revision == revision).ExecuteUpdateAsync(s => s.SetProperty(r => r.Name, name).SetProperty(r => r.DefinitionJson, json)
-                .SetProperty(r => r.SecretCipher, cipher).SetProperty(r => r.Enabled, enabled).SetProperty(r => r.CreatedUtc, since).SetProperty(r => r.Revision, r => r.Revision + 1), ct) == 1 ? ConnectionChange.Done : ConnectionChange.Conflict;
+                .SetProperty(r => r.SecretCipher, cipher).SetProperty(r => r.Enabled, enabled).SetProperty(r => r.CreatedUtc, since).SetProperty(r => r.NextSummaryUtc, summary).SetProperty(r => r.Revision, r => r.Revision + 1), ct) == 1 ? ConnectionChange.Done : ConnectionChange.Conflict;
         if (await db.AlertRoutes.CountAsync(ct) >= MaxRoutes) return ConnectionChange.Full;
-        db.AlertRoutes.Add(new AlertRoute { Id = id, Name = name, DefinitionJson = json, SecretCipher = cipher, Enabled = enabled, CreatedUtc = now, Revision = 1 });
+        db.AlertRoutes.Add(new AlertRoute { Id = id, Name = name, DefinitionJson = json, SecretCipher = cipher, Enabled = enabled, CreatedUtc = now, NextSummaryUtc = summary, Revision = 1 });
         await db.SaveChangesAsync(ct);
         return ConnectionChange.Done;
     }
@@ -133,6 +138,15 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         await using var db = await factory.CreateDbContextAsync(ct);
         var routes = (await db.AlertRoutes.AsNoTracking().Where(x => x.Enabled).OrderBy(x => x.Id).Take(MaxRoutes).ToListAsync(ct)).Select(x => (Route: x, Definition: Read(x))).ToList();
         if (routes.Count == 0) return false;
+        // Moving the time and adding the delivery commit together. After a longer stop there is one summary, not one for each day.
+        foreach (var (route, definition) in routes.Where(x => x.Route.NextSummaryUtc <= now))
+        {
+            await using var tx = await db.Database.BeginTransactionAsync(ct);
+            var next = DailySummary.Next(definition, now); var day = CalendarSchedule.LocalDate(now, DailySummary.Zone(definition));
+            if (await db.AlertRoutes.Where(x => x.Id == route.Id && x.Enabled && x.Revision == route.Revision && x.NextSummaryUtc == route.NextSummaryUtc).ExecuteUpdateAsync(s => s.SetProperty(x => x.NextSummaryUtc, next), ct) == 0) continue;
+            db.AlertDeliveries.Add(new AlertDelivery { AlertId = Guid.NewGuid(), RouteId = route.Id, GroupKey = DailySummary.GroupPrefix + day.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), CreatedUtc = now, NextUtc = now });
+            await db.SaveChangesAsync(ct); await tx.CommitAsync(ct);
+        }
         var alerts = await db.Alerts.AsNoTracking().Where(x => !x.Routed).OrderBy(x => x.CreatedUtc).Take(100).ToListAsync(ct);
         foreach (var alert in alerts)
         {
@@ -173,6 +187,8 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
                 .SetProperty(x => x.LeaseUtc, spent ? null : now.AddSeconds(LeaseSeconds)).SetProperty(x => x.Attempts, x => spent ? x.Attempts : x.Attempts + 1), ct) == 0 || spent) continue;
             delivery.Token = token; delivery.Attempts++;
             var route = await db.AlertRoutes.AsNoTracking().SingleOrDefaultAsync(x => x.Id == delivery.RouteId, ct);
+            if (route is { Enabled: true } && delivery.GroupKey.StartsWith(DailySummary.GroupPrefix, StringComparison.Ordinal))
+                return (delivery, route, await DailySummary.ComposeAsync(db, Read(route), DateOnly.ParseExact(delivery.GroupKey[DailySummary.GroupPrefix.Length..], "yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture), now, ct));
             var alert = await db.Alerts.AsNoTracking().SingleOrDefaultAsync(x => x.Id == delivery.AlertId, ct);
             if (route is not { Enabled: true } || alert is null) { await FinishAsync(delivery, "no longer wanted", true, now, ct); continue; }
             var id = alert.ScheduleId ?? await ScheduleOfAsync(db, alert, ct);
@@ -182,6 +198,10 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         }
         return null;
     }
+
+    /// <summary>The summary a recipient would get now.</summary>
+    public async Task<AlertMessage> SummaryAsync(AlertRoute route, DateTime now, CancellationToken ct)
+    { await using var db = await factory.CreateDbContextAsync(ct); var definition = Read(route); return await DailySummary.ComposeAsync(db, definition, CalendarSchedule.LocalDate(now, DailySummary.Zone(definition)), now, ct); }
 
     /// <param name="problem">What went wrong, or null when the message was sent.</param>
     /// <param name="final">Trying again cannot help.</param>

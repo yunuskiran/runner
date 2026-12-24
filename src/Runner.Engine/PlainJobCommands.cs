@@ -25,7 +25,8 @@ public static class PlainJobCommands
         WHERE [Id]=@id AND [PackageId] IS NULL AND [CancellationRequested]=0 AND [Attempts]<[MaxAttempts]
           AND [Attempts]=@attempts AND [State]=@state AND ([LeaseToken]=@old OR ([LeaseToken] IS NULL AND @old IS NULL))
           AND (([State]=0 AND [AvailableUtc]<=@now) OR ([State]=1 AND [LeaseUntilUtc]<=@now))
-          AND (@checkNode=0 OR EXISTS (SELECT 1 FROM [dbo].[WorkerNodes] WHERE [Id]=@worker AND [DrainRequested]=0));
+          AND (@checkNode=0 OR EXISTS (SELECT 1 FROM [dbo].[WorkerNodes] WHERE [Id]=@worker AND [DrainRequested]=0))
+          AND NOT EXISTS (SELECT 1 FROM [dbo].[MaintenanceWindows] WHERE [FromUtc]<=@now AND [ToUtc]>@now);
         IF @@ROWCOUNT=1
         BEGIN
           INSERT INTO [dbo].[Attempts]([Id],[JobId],[JobType],[Attempt],[Worker],[StartedUtc],[FinishedUtc],[Outcome],[DurationMilliseconds],[ErrorCode])
@@ -48,6 +49,7 @@ public static class PlainJobCommands
             AND "Attempts"=@attempts AND "State"=@state AND "LeaseToken" IS NOT DISTINCT FROM @old
             AND (("State"=0 AND "AvailableUtc"<=@now) OR ("State"=1 AND "LeaseUntilUtc"<=@now))
             AND (NOT @checkNode OR EXISTS (SELECT 1 FROM "WorkerNodes" WHERE "Id"=@worker AND NOT "DrainRequested"))
+            AND NOT EXISTS (SELECT 1 FROM "MaintenanceWindows" WHERE "FromUtc"<=@now AND "ToUtc">@now)
           RETURNING "Id"),
         attempt AS (
           INSERT INTO "Attempts"("Id","JobId","JobType","Attempt","Worker","StartedUtc","FinishedUtc","Outcome","DurationMilliseconds","ErrorCode")

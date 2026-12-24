@@ -50,14 +50,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     private ApplicationDefinition? Read(ApplicationRecord record) =>
         JsonSerializer.Deserialize<ApplicationDefinition>(record.DefinitionJson, JsonSerializerOptions.Web) is { } definition && Permitted(definition.FileName) ? definition : null;
 
-    public bool Permitted(string path)
-    {
-        var folders = options.Value.ApplicationFolders;
-        if (folders.Length == 0) return true;
-        var full = Path.GetFullPath(path); var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-        return folders.Select(x => Path.TrimEndingDirectorySeparator(Path.GetFullPath(x)))
-            .Any(x => full.Equals(x, comparison) || full.StartsWith(Path.EndsInDirectorySeparator(x) ? x : x + Path.DirectorySeparatorChar, comparison));
-    }
+    public bool Permitted(string path) => OperationOptions.Inside(options.Value.ApplicationFolders, path);
 
     /// <summary>What is wrong with a definition entered in the dashboard, or null.</summary>
     public string? Problem(string name, ApplicationDefinition x)
@@ -78,6 +71,16 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
         if (x.Environment.Any(e => !VariableName().IsMatch(e.Key) || e.Value is null || e.Value.Contains('\0'))) return "An environment variable is not valid";
         var folder = x.WorkingDirectory.Length > 0 ? x.WorkingDirectory : Path.GetDirectoryName(x.FileName)!;
         if (x.SettingsFile.Length > 0 && (Path.IsPathRooted(x.SettingsFile) || x.SettingsFile.Split('/', '\\').Contains("..") || !File.Exists(Path.Combine(folder, x.SettingsFile)))) return "The settings file was not found in the application's folder";
+        if (x.FailOnOutput?.Length > 20 || x.FailOnOutput?.Any(t => t is null || t.Length is 0 or > 200 || t.Any(char.IsControl)) == true) return "At most 20 texts with 200 characters each can mark a run as failed";
+        if (x.RequiredFiles?.Length > 10 || x.RequiredFiles?.Any(f => f is null || f.Length is 0 or > 400 || f.Any(char.IsControl)) == true) return "At most 10 expected files are possible";
+        foreach (var file in x.RequiredFiles ?? [])
+        {
+            var parts = file.Split('/', '\\'); if (parts.Contains("..")) return "An expected file cannot be written with \"..\"";
+            if (parts[..^1].Any(p => p.AsSpan().ContainsAny('*', '?'))) return "In an expected file, * and ? work in the name only, not in the folder";
+            if (file.Contains('{')) return "Write * for the part of an expected file that changes; only files written by the run itself count";
+            // The copy is removed after the run, and the file with it.
+            if (x.SettingsFile.Length > 0 && !Path.IsPathFullyQualified(file)) return "Write the full path of the expected file: this application runs in a temporary copy of its folder";
+        }
         return JsonSerializer.Serialize(x, JsonSerializerOptions.Web).Length > MaxDefinitionLength ? "The definition is too long" : null;
     }
 

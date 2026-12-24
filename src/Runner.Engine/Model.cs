@@ -61,6 +61,11 @@ public sealed class Schedule
     public string? Rule { get; set; }
     /// <summary>Name of the <see cref="HolidayCalendar"/> on whose days off this schedule does not run.</summary>
     public string? HolidayCalendar { get; set; }
+    /// <summary>The schedule that starts when a run of this one succeeds.</summary>
+    public Guid? OnSuccessId { get; set; }
+    /// <summary>The schedule that starts when a run of this one fails for good.</summary>
+    public Guid? OnFailureId { get; set; }
+    [System.Text.Json.Serialization.JsonIgnore, System.ComponentModel.DataAnnotations.Schema.NotMapped] public bool HasFollowUp => OnSuccessId is not null || OnFailureId is not null;
     public int Revision { get; set; }
 }
 
@@ -89,9 +94,19 @@ public sealed class ScheduleRun
     public bool Overlapped { get; set; }
     /// <summary>The day this run stands for when somebody asked to run a range of days again.</summary>
     public DateOnly? Day { get; set; }
-    /// <summary>A day of such a range whose turn has not come: its runs start one after the other.</summary>
+    /// <summary>A day of such a range, a file or a follow-up whose turn has not come: they start one after the other.</summary>
     public bool Waiting { get; set; }
+    /// <summary>What started this run apart from the timetable and people: one of <see cref="RunCauses"/>. Such a run has a <see cref="Day"/> too.</summary>
+    public string? Cause { get; set; }
+    /// <summary>The schedule that this run follows.</summary>
+    public Guid? CauseId { get; set; }
+    /// <summary>Full path of the file that arrived; follow-ups receive it as well.</summary>
+    public string? InputFile { get; set; }
+    /// <summary>When the job has ended, the schedule may start another one. Cleared together with that decision.</summary>
+    public bool Follow { get; set; }
 }
+
+public static class RunCauses { public const string File = "file", After = "after"; }
 
 public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(options)
 {
@@ -117,6 +132,9 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<ConnectionRecord> Connections => Set<ConnectionRecord>();
     public DbSet<AlertRoute> AlertRoutes => Set<AlertRoute>();
     public DbSet<AlertDelivery> AlertDeliveries => Set<AlertDelivery>();
+    public DbSet<MaintenanceWindow> MaintenanceWindows => Set<MaintenanceWindow>();
+    public DbSet<FileTrigger> FileTriggers => Set<FileTrigger>();
+    public DbSet<FileArrival> FileArrivals => Set<FileArrival>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
@@ -195,6 +213,13 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<AlertDelivery>().HasIndex(x => new { x.State, x.NextUtc });
         b.Entity<AlertDelivery>().HasIndex(x => new { x.RouteId, x.GroupKey, x.CreatedUtc });
         b.Entity<AlertDelivery>().HasIndex(x => x.CreatedUtc);
+        b.Entity<ScheduleRun>().Property(x => x.Cause).HasMaxLength(16);
+        b.Entity<ScheduleRun>().HasIndex(x => new { x.Follow, x.DueUtc });
+        b.Entity<MaintenanceWindow>().Property(x => x.Note).HasMaxLength(200);
+        b.Entity<MaintenanceWindow>().HasIndex(x => x.ToUtc);
+        b.Entity<FileTrigger>().HasIndex(x => x.ScheduleId);
+        b.Entity<FileArrival>().HasKey(x => new { x.TriggerId, x.Name });
+        b.Entity<FileArrival>().Property(x => x.Name).HasMaxLength(FileArrival.MaxName);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });
         b.Entity<JobCheckpoint>().Property(x => x.Key).HasMaxLength(400);
         // Module entities are added before provider conventions so they get the same collation/UTC handling.

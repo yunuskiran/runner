@@ -15,6 +15,9 @@ The eight requested areas now have implementations and automated validation path
 | Unusual runs | Learns duration, log, SQL and HTTP counts per schedule and alerts when a successful run clearly differs. | Three-provider store tests, hook test and browser check. |
 | Changing dates, days again | Dates in parameters that follow the occurrence; one run per day of a range, in order, with preview and stop. | Date, DST and three-provider store tests and browser check. |
 | What changed | Compares files, parameters, setup, stored values and server of a failed run with the last success. | Comparison, file and three-provider store tests and browser check. |
+| Follow-ups and files | Start another schedule after success or failure; start a schedule for every complete new file in a folder. | Three-provider store tests with competing nodes and browser check. |
+| Maintenance, daily summary | Time windows in which nothing starts; one message a day about yesterday and today. | Three-provider store tests and browser check. |
+| Success rules | Output texts and expected files decide whether an application failed. | Tests with a real application and browser check. |
 | Job search/bulk retry | Filters by state, type, queue and time; bounded bulk retry. | Three-provider tests and browser check. |
 | Plugin payload forms | Optional manifest `payloadSchema`: dashboard form plus server-side validation when a version is pinned. | Schema tests and package browser check. |
 | Durable flow steps | Delay, retry, scope, switch, parallel, variables, waits/signals, child flows, run endpoint and signed webhooks; suspended runs hold no worker. | Interpreter and three-provider store tests, designer browser check, two-host resume after a node kill. |

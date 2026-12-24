@@ -46,6 +46,31 @@ public sealed class ApplicationTests
         await Run(Apps(x => x.Attach = false), "plain"); Assert.False(reported.GetProperty("measures").TryGetProperty("sqlCommands", out _)); // unknown is not zero
     }
 
+    [Fact] public async Task Rules_of_an_application_turn_a_run_without_an_error_code_into_a_failure()
+    {
+        async Task<string?> Code(Action<ApplicationDefinition> rule, string mode = "plain", params string[] more) { logs.Clear(); try { await Run(Apps(rule), mode, null, 60, more); return null; } catch (JobExecutionException e) { return e.Code; } }
+        foreach (var attach in new[] { true, false }) Assert.Equal("output_shows_failure", await Code(x => { x.Attach = attach; x.FailOnOutput = ["never", "is missing"]; }));
+        Assert.Contains(logs, x => x.Level == "Error" && x.Message.Contains("\"is missing\"") && x.Message.Contains("file is missing"));
+        Assert.Null(await Code(x => x.FailOnOutput = ["FILE IS MISSING"])); // Upper and lower case count.
+        Assert.Equal("process_exit_3", await Code(x => x.FailOnOutput = ["very last"], "chatty")); // The program's own answer comes first.
+
+        var folder = Directory.CreateTempSubdirectory("runner-rules-").FullName;
+        try
+        {
+            await File.WriteAllTextAsync(Path.Combine(folder, "report-old.txt"), "old");
+            Assert.Equal("expected_file_missing", await Code(x => x.RequiredFiles = [Path.Combine(folder, "report-*.txt")])); Assert.Contains("report-*.txt", Log); // The one of yesterday does not count.
+            Assert.Null(await Code(x => { x.WorkingDirectory = folder; x.RequiredFiles = ["report-*.txt"]; }, "factory", Path.Combine(folder, "report-new.txt")));
+            Assert.Equal("expected_file_missing", await Code(x => x.RequiredFiles = [Path.Combine(folder, "no-such-folder", "x.txt")]));
+        }
+        finally { Directory.Delete(folder, true); }
+
+        var catalog = new ApplicationCatalog(null!, Options.Create(new OperationOptions())); var valid = new ApplicationDefinition { FileName = Path.Combine(AppFolder, "Runner.TestApp") };
+        string? Problem(Action<ApplicationDefinition> change) { var x = JsonSerializer.Deserialize<ApplicationDefinition>(JsonSerializer.Serialize(valid))!; change(x); return catalog.Problem("app", x); }
+        Assert.Null(Problem(x => { x.FailOnOutput = ["ERROR"]; x.RequiredFiles = ["out/*.csv"]; })); Assert.Contains("texts", Problem(x => x.FailOnOutput = [""]));
+        foreach (var file in new[] { "../x", "*/x.txt", "{date:today}.txt" }) Assert.NotNull(Problem(x => x.RequiredFiles = [file])); Assert.Contains("full path", Problem(x => { x.SettingsFile = "appsettings.json"; x.RequiredFiles = ["x.txt"]; }));
+        Assert.DoesNotContain("FailOnOutput", JsonSerializer.Serialize(valid)); // The fingerprint of applications without rules stays the same.
+    }
+
     [Fact] public async Task Attached_application_gets_settings_and_its_ilogger_messages_reach_the_job()
     {
         await Run(Apps(), "host", Set(("Report:Day", "2026-12-22")));

@@ -38,8 +38,15 @@ public static class HostModules
     }
 
     /// <summary>Runs every module validator that handles the job type; returns the first operator-facing error.</summary>
-    public static async Task<string?> PayloadErrorAsync(IServiceProvider services, string type, System.Text.Json.JsonElement payload, RunnerDb db, CancellationToken ct)
+    public static async Task<string?> PayloadErrorAsync(IServiceProvider services, string type, System.Text.Json.JsonElement payload, RunnerDb db, CancellationToken ct, bool schedule = false)
     {
+        if (payload.GetRawText() is var raw && RunFiles.Any(raw))
+        {
+            if (!schedule) return "The name of an arrived file is only known to a schedule that a file starts";
+            if (RunFiles.Problem(raw) is { } wrong) return wrong;
+            using var sample = System.Text.Json.JsonDocument.Parse(RunFiles.Resolve(raw, Path.Combine(Path.GetTempPath(), "file.txt")));
+            payload = sample.RootElement.Clone();
+        }
         // Validators see what a job would receive: a changing date must be valid where it is used.
         if (payload.GetRawText() is var text && RunDates.Any(text))
         {

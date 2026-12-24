@@ -32,7 +32,7 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   check(!JSON.stringify(await get('/connections')).includes(secret),'The API returned a secret');
 
   // Recipients, the outside monitor and a calendar.
-  await $('[data-route-new=Mail]').click();await $('#route-name').fill('Operations team');await $('#route-recipients').fill('ops@example.com\nnight@example.com');await $('#route-dialog').screenshot({path:path.join(output,'setup-alerts.png')});await save('route-dialog','route-form');
+  await $('[data-route-new=Mail]').click();await $('#route-name').fill('Operations team');await $('#route-recipients').fill('ops@example.com\nnight@example.com');await save('route-dialog','route-form');
   await item('route-list','Operations team').getByRole('button',{name:'Send a test'}).click();await saidBy('status','message was sent');
   await $('[data-route-new=Teams]').click();await $('#route-name').fill('Channel');await $('#route-address').fill('https://127.0.0.1:1/?sig='+secret);await $('#route-scope').selectOption('all');await save('route-dialog','route-form');
   await item('route-list','Channel').getByRole('button',{name:'Send a test'}).click();await page.waitForFunction(()=>document.getElementById('status').className.includes('error'));check(!(await $('#status').textContent()).includes(secret),'The address was shown');
@@ -79,14 +79,54 @@ const {chromium}=require('playwright'),fs=require('fs'),path=require('path');
   await until(mail,'alert by mail');check((await seen()).mails.some(x=>x.includes('failed')||x.includes('Runner')),'Unexpected mail');
   await until(async()=>(await seen()).beats>=2,'own signal to the monitor');
 
+  // An arriving file starts a schedule; what follows depends on the result, and a rule on the output decides what a failure is.
+  const folder=fs.mkdtempSync(path.join(require('os').tmpdir(),'runner-arrivals-'));
+  try{
+    r=await page.request.put(base+'/api/applications/import',{headers,data:{revision:0,definition:{fileName:'/bin/cat',allowAdditionalArguments:true}}});check(r.ok(),'Application refused '+await r.text());
+    await $('#application-setup').click();await page.locator('[data-application=import]').first().click();await $('#application-fail').fill('ERROR\nmissing column');await $('#application-files').fill('/tmp/*/x');
+    await $('#application-form button[type=submit]').click();await saidBy('application-status','work in the name only');await $('#application-files').fill('');
+    await $('#application-fail').scrollIntoViewIfNeeded();await $('#application-dialog').screenshot({path:path.join(output,'application-rules.png')});
+    await $('#application-form button[type=submit]').click();await page.waitForFunction(()=>!document.getElementById('application-dialog').open);
+    check((await get('/applications')).applications.find(x=>x.name==='import').definition.failOnOutput.join()==='ERROR,missing column','Rules were not saved');
+    const plan=async(application,name,fields)=>{await $('#process-application').selectOption(application);await $('#process-schedule-name').fill(name);await $('#process-repeat').selectOption('none');await fields?.();await $('#process-schedule').click();
+      await page.waitForFunction(name=>document.getElementById('schedule-list').textContent.includes(name),name);return (await get('/schedules')).find(x=>x.name===name);};
+    const good=await plan('env','Send the result'),bad=await plan('env','Tell the support team');check(!good.enabled,'A schedule without a timetable is active');
+    const files=await plan('import','Import orders',async()=>{await $('#process-parameters [data-arguments]').fill('{file:path}');await $('#process-success').selectOption(good.id);await $('#process-failure').selectOption(bad.id);await $('#process-operation').screenshot({path:path.join(output,'schedule-followup.png')});});
+    check(files.onSuccessId===good.id&&files.onFailureId===bad.id,'Follow-ups were not saved');await page.locator('.schedule-item',{hasText:'Import orders'}).getByText('No timetable · started by a file').waitFor();
+    fs.mkdirSync(path.join(folder,'orders'));fs.writeFileSync(path.join(folder,'orders','old.csv'),'old');
+    await page.reload();await page.waitForFunction(()=>document.getElementById('file-list').textContent.includes('No folder'));await $('#file-new').click();check(await $('#file-schedule').inputValue()===files.id&&!await $('#file-hint').isVisible(),'The schedule with the file is not offered first');
+    await $('#file-folder').fill(folder);await $('#file-browse').click();await $('#file-picker').getByText('orders').click();await page.waitForFunction(x=>document.getElementById('file-folder').value===x,path.join(folder,'orders'));
+    await $('#file-pattern').fill('*.csv');await $('#file-settle').fill('1');await $('#file-dialog').screenshot({path:path.join(output,'setup-files.png')});await save('file-dialog','file-form');
+    await until(async()=>(await get('/file-triggers')).triggers[0].ready,'first look at the folder');
+    const history=async id=>(await get('/schedules/'+id)).runs,ended=(id,n)=>until(async()=>(await history(id)).filter(x=>x.finishedUtc).length===n,'run of '+id);
+    fs.writeFileSync(path.join(folder,'orders','monday.csv'),'a;b');fs.writeFileSync(path.join(folder,'orders','notes.txt'),'x');await ended(files.id,1);await ended(good.id,1);
+    fs.writeFileSync(path.join(folder,'orders','tuesday.csv'),'ERROR: no data');await ended(files.id,2);await ended(bad.id,1);
+    const runs=await history(files.id);check(runs.map(x=>x.file+x.outcome+x.errorCode).join()==='tuesday.csvDeadLetteroutput_shows_failure,monday.csvSucceedednull','Unexpected runs '+JSON.stringify(runs));check((await history(good.id)).length===1,'The wrong schedule followed');
+    await page.evaluate(id=>openSchedule(id),files.id);await page.locator('#schedule-runs').getByText('File tuesday.csv').waitFor();check(await $('#edit-failure').inputValue()===bad.id,'The editor lost the follow-up');await $('#schedule-runs').scrollIntoViewIfNeeded();await $('#schedule-detail').screenshot({path:path.join(output,'file-runs.png')});
+    await $('#edit-success').selectOption(files.id);await $('#schedule-edit button').first().click();await saidBy('schedule-edit-status','in a circle');await $('#close-schedule').click();
+    r=await page.request.post(`${base}/api/schedules/${files.id}/run`,{headers});check(r.status()===409,'A schedule was started without its file');r=await page.request.delete(`${base}/api/schedules/${bad.id}`,{headers});check(r.status()===409&&(await r.text()).includes('Import orders'),'A linked schedule was deleted');
+
+    // Maintenance: nothing starts until it ends.
+    await $('#maintenance summary').click();const local=await page.evaluate(()=>{const d=new Date(Date.now()+36e5);return new Date(d-d.getTimezoneOffset()*6e4).toISOString().slice(0,16);});
+    await $('#maintenance-to').fill(local);await $('#maintenance-note').fill('Server updates');await $('#maintenance-form button').click();await page.locator('#maintenance-now',{hasText:'Server updates'}).waitFor();
+    await $('#maintenance').screenshot({path:path.join(output,'maintenance.png')});r=await page.request.post(base+'/api/jobs',{headers,data:{type:'runner.process',payload:{application:'env',arguments:[]},maxAttempts:1}});const held=(await r.json()).id;
+    await page.waitForTimeout(3000);check((await get('/jobs/'+held)).state==='Pending'&&(await get(`/jobs/${held}/why`)).code==='maintenance','A job started during maintenance');
+    await page.locator('[data-maintenance]').click();await until(async()=>(await get('/jobs/'+held)).state==='Succeeded','job after maintenance');await page.waitForFunction(()=>document.getElementById('maintenance-now').hidden);
+
+    // Daily summary: sent at once for a look.
+    await item('route-list','Operations team').getByRole('button',{name:'Edit'}).click();await $('#route-summary').check();await $('#route-time').fill('07:30');await $('#route-dialog').screenshot({path:path.join(output,'setup-alerts.png')});await save('route-dialog','route-form');
+    await item('route-list','Operations team').getByText('daily summary at 07:30').waitFor();await item('route-list','Operations team').getByRole('button',{name:'Send the summary now'}).click();await saidBy('status','summary was sent');
+    check((await seen()).mails.some(x=>x.includes('Daily summary')),'No summary mail');
+  }finally{fs.rmSync(folder,{recursive:true,force:true});}
+
   // Operators plan with calendars but never see the set-up of connections and recipients.
   const other=await open(read('RUNNER_OPERATOR_KEY_FILE'));await other.waitForFunction(()=>document.getElementById('calendar-list').textContent.includes('Office'));
   check(!await other.locator('#setup-admin').isVisible(),'Operator sees the administrator set-up');
-  for(const x of ['/connections','/alert-routes'])check((await other.request.get(base+'/api'+x)).status()===403,x+' was readable for an operator');
+  for(const x of ['/connections','/alert-routes','/file-triggers'])check((await other.request.get(base+'/api'+x)).status()===403,x+' was readable for an operator');
   check(!JSON.stringify(await get('/audit')).includes(secret),'The audit trail holds a secret');
 
   await page.setViewportSize({width:390,height:844});check(!await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth+1),'Mobile overflow');
   if(errors.length)throw Error(errors.join('\n'));
-  console.log('PASS: connections, tests, recipients, monitor, calendars, stored application values, calendar rules, overlap choice, alert mail, roles and mobile layout; screenshots captured.');
+  console.log('PASS: connections, tests, recipients, monitor, calendars, stored application values, calendar rules, overlap choice, alert mail, arriving files, follow-ups, output rules, maintenance, daily summary, roles and mobile layout; screenshots captured.');
  }catch(error){try{const p=browser.contexts()[0].pages()[0];console.error('Status: '+await p.locator('#status').textContent());await p.screenshot({path:process.env.FAILURE_SCREENSHOT||path.join(require('os').tmpdir(),'setup-failure.png')});}catch{}throw error;}finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

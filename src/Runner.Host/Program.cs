@@ -69,7 +69,7 @@ HostModules.Register(builder);
 builder.Services.AddSingleton<RunMeasures>(); builder.Services.AddSingleton<IHostOperation, RunMeasureOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, UsualRunParticipant>();
 builder.Services.AddSingleton<IHostOperation, RunFactsOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, RunChangesParticipant>();
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
-builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<BulkRetryService>();
+builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<FileTriggerService>(); builder.Services.AddSingleton<MaintenanceService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
 PluginLoader.AddPlugins(builder.Services, (builder.Configuration.GetSection("Plugins").Get<string[]>() ?? [])
     .Select(p => Path.Combine(AppContext.BaseDirectory, p)));
@@ -109,7 +109,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13–17 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–18 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -297,6 +297,7 @@ api.MapPost("/jobs/{id:guid}/retry", async (Guid id, CancellationToken ct) =>
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, blocked ? JobState.Blocked : JobState.Pending).SetProperty(x => x.Attempts, 0)
             .SetProperty(x => x.AvailableUtc, clock.UtcNow).SetProperty(x => x.FinishedUtc, (DateTime?)null)
             .SetProperty(x => x.CancellationRequested, false).SetProperty(x => x.ResultJson, (string?)null).SetProperty(x => x.ErrorCode, (string?)null), ct);
+    if (n == 1) await ScheduleService.FollowAgainAsync(db, [id], ct);
     await tx.CommitAsync(ct);
     return n == 1 ? Results.Accepted() : Results.Conflict();
 });

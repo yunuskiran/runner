@@ -17,6 +17,17 @@ public sealed class OperationOptions
     public Dictionary<string, string> Secrets { get; set; } = new(StringComparer.Ordinal);
     /// <summary>Folders in which administrators may choose programs in the dashboard. Empty allows every folder.</summary>
     public string[] ApplicationFolders { get; set; } = [];
+    /// <summary>Folders that may be watched for arriving files. Empty means the same as <see cref="ApplicationFolders"/>.</summary>
+    public string[] FileFolders { get; set; } = [];
+
+    /// <summary>Whether a path is one of the folders or below it; no folders allow every path.</summary>
+    internal static bool Inside(string[] folders, string path)
+    {
+        if (folders.Length == 0) return true;
+        var full = Path.GetFullPath(path); var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        return folders.Select(x => Path.TrimEndingDirectorySeparator(Path.GetFullPath(x)))
+            .Any(x => full.Equals(x, comparison) || full.StartsWith(Path.EndsInDirectorySeparator(x) ? x : x + Path.DirectorySeparatorChar, comparison));
+    }
 }
 public sealed class DatabaseConnection
 {

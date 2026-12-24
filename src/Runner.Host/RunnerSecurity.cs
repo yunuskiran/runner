@@ -103,8 +103,8 @@ public sealed class RunnerSecurity
     internal static string RequiredRole(PathString path, bool write, bool logout)
     {
         bool Under(string prefix) => path.StartsWithSegments(prefix, StringComparison.OrdinalIgnoreCase);
-        // Connections and recipients show servers, accounts and addresses, so reading them needs Admin too.
-        if (Under("/api/audit") || Under("/api/connections") || Under("/api/alert-routes") || RunnerModules.All.SelectMany(x => x.AdminPrefixes).Any(Under) || (write && AdminWritePrefixes.Any(Under))) return "Admin";
+        // Connections, recipients and file triggers show servers, accounts, addresses and folders, so reading them needs Admin too.
+        if (Under("/api/audit") || Under("/api/connections") || Under("/api/alert-routes") || Under("/api/file-triggers") || RunnerModules.All.SelectMany(x => x.AdminPrefixes).Any(Under) || (write && AdminWritePrefixes.Any(Under))) return "Admin";
         return write && !logout ? "Operator" : "Viewer";
     }
 

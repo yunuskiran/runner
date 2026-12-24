@@ -9,7 +9,7 @@ namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
     IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
-    ScheduleService schedules, HostOperationRegistry? host = null, RunMeasures? measures = null, LifeSignal? life = null) : BackgroundService
+    ScheduleService schedules, HostOperationRegistry? host = null, RunMeasures? measures = null, LifeSignal? life = null, FileTriggerService? files = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -69,6 +69,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                     if (work.Schedules || work.Deadlines) await schedules.CheckDeadlinesAsync(now, ct);
                     if (work.Workflows) dispatched += await workflows.AdvanceAsync(now, ct);
                     if (work.Recovery) await store.RecoverAsync(now, ct);
+                    if (work.Files && files is not null) await files.BeatAsync(now, ct);
                     if (dispatched > 0) signals.Pulse();
                     if (now >= maintenance)
                     {

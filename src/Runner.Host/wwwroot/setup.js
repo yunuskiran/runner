@@ -1,12 +1,13 @@
 // Set up without configuration files: connections and secret values, alert recipients, an outside monitor and holiday calendars. Uses app.js helpers.
 (() => {
-mountModule('setup','⚙ Set up',`<section id="setup" class="panel"><div class="section-title"><div><h2>Set up</h2><p>Connections · alert recipients · outside monitor · holidays</p></div><span class="tag">NO FILES NEEDED</span></div>
+mountModule('setup','⚙ Set up',`<section id="setup" class="panel"><div class="section-title"><div><h2>Set up</h2><p>Connections · alert recipients · arriving files · outside monitor · holidays</p></div><span class="tag">NO FILES NEEDED</span></div>
 <div id="setup-admin" hidden>
 <p id="setup-keys" class="missed" hidden>Passwords can only be read on this server and with this user account. For several servers, or before moving Runner, set Security:KeyDirectory to a shared folder first.</p>
 <h3>Connections and secret values</h3><p>Passwords are stored encrypted and never shown again.</p><div id="connection-list"></div>
 <div class="form-row"><button type="button" data-new="database">Add a database</button><button type="button" class="secondary" data-new="mail">Add a mail server</button><button type="button" class="secondary" data-new="http">Add a web address</button><button type="button" class="secondary" data-new="secret">Add a secret value</button></div>
 <h3>Who is told when something goes wrong</h3><p id="route-note" class="missed" hidden>Alert delivery is switched off in Runner's configuration (Alerts:DeliveryEnabled).</p><div id="route-list"></div>
 <div class="form-row"><button type="button" data-route-new="Mail">Send alerts by e-mail</button><button type="button" class="secondary" data-route-new="Teams">Send alerts to Teams</button></div>
+<h3>Start when a file arrives</h3><p>Runner watches a folder and starts a schedule once for every new file, when the file is complete. To give the file to the application, choose "Arrived file" for one of its parameters in the schedule.</p><div id="file-list"></div><button id="file-new" type="button">Watch a folder</button>
 <h3>Notice when Runner itself stops</h3><p>Runner cannot report its own failure. A monitoring service outside does: it gives you an address, Runner calls it regularly, and the service tells you when the calls stop.</p>
 <form id="monitor-form"><div class="form-row"><label>Address from the monitoring service<input id="monitor-url" type="password" autocomplete="off" maxlength="2000" placeholder="https://…"></label><label>Call it every · minutes<input id="monitor-minutes" type="number" min="1" max="1440" value="5" required></label></div>
 <div class="form-row"><button>Save</button><button id="monitor-test" type="button" class="secondary">Test</button><button id="monitor-remove" type="button" class="secondary">Switch off</button></div><p id="monitor-status" role="status"></p></form>
@@ -29,9 +30,16 @@ mountModule('setup','⚙ Set up',`<section id="setup" class="panel"><div class="
 <div data-kind="Mail"><label>Mail server<select id="route-connection"></select></label><label>Send to · one address per line<textarea id="route-recipients" rows="3" spellcheck="false"></textarea></label></div>
 <div data-kind="Teams"><label>Webhook address of the channel<input id="route-address" type="password" autocomplete="off" maxlength="2000"></label><p>In Teams, open the channel's menu, choose <strong>Workflows</strong>, then the template that posts to a channel when a webhook request is received. Copy the address it shows.</p></div>
 <fieldset><legend>Tell about</legend><label class="check"><input id="route-failed" type="checkbox"> Jobs that failed for good</label><label class="check"><input id="route-missed" type="checkbox"> Schedules that missed their deadline</label><label class="check"><input id="route-unusual" type="checkbox"> Unusual runs</label></fieldset>
+<fieldset><legend>Daily summary</legend><label class="check"><input id="route-summary" type="checkbox"> Send one message a day: what ran yesterday, what failed, what runs today</label><div class="form-row" id="route-summary-time"><label>Time<input id="route-time" type="time" value="07:00"></label><label>Time zone<input id="route-zone" maxlength="120"></label></div></fieldset>
 <label>For<select id="route-scope"><option value="all">Every job and schedule</option><option value="some">Only these schedules</option></select></label><div id="route-schedules"></div>
 <label>After a message, only count repeats for · minutes<input id="route-quiet" type="number" min="0" max="1440" required></label>
 <label class="check"><input id="route-enabled" type="checkbox"> Switched on</label><button>Save</button><p id="route-status" role="status"></p></form></dialog>
+
+<dialog id="file-dialog"><div class="section-title"><h2>Start when a file arrives</h2><button class="secondary" type="button" data-close>Close</button></div><form id="file-form">
+<label>Schedule to start<select id="file-schedule" required></select></label><p id="file-hint" hidden>This schedule does not use the file yet. Open it under Schedules and choose "Arrived file" for a parameter, if the application needs it.</p>
+<label>Folder<span class="picker-path"><input id="file-folder" maxlength="1000" spellcheck="false" required><button id="file-browse" class="secondary" type="button">Choose</button></span></label><div id="file-picker" hidden></div>
+<div class="form-row"><label>File names · several with ;<input id="file-pattern" maxlength="200" required placeholder="*.csv;*.txt"></label><label>Complete when unchanged for · seconds<input id="file-settle" type="number" min="1" max="3600" required></label></div>
+<label class="check"><input id="file-existing" type="checkbox"> Also start for files that are already there</label><label class="check"><input id="file-enabled" type="checkbox"> Switched on</label><button>Save</button><p id="file-status" role="status"></p></form></dialog>
 
 <dialog id="calendar-dialog"><div class="section-title"><h2>Holidays and days off</h2><button class="secondary" type="button" data-close>Close</button></div><form id="calendar-form">
 <label>Name<input id="calendar-name" maxlength="64" required placeholder="Office"></label><fieldset><legend>Never work on</legend><div id="calendar-days" class="rule-days"></div></fieldset>
@@ -85,7 +93,7 @@ $('connection-form').onsubmit=attempt('connection-status',async()=>{
   $('connection-dialog').close();await reload();status(`${name} was saved.${kind==='secret'?'':' Press Test to try it.'}`);
 });
 $('setup-admin').onclick=e=>{
-  const b=e.target.closest('button');if(!b)return;
+  const b=e.target.closest('button');if(!b||b.closest('#file-list'))return;
   if(b.dataset.new)return editConnection(b.dataset.new);
   if(b.dataset.routeNew)return editRoute(b.dataset.routeNew);
   if(!b.dataset.do)return;
@@ -99,19 +107,20 @@ $('setup-admin').onclick=e=>{
   const x=routes[b.dataset.key];
   if(b.dataset.do==='edit')return editRoute(x.definition.kind,x);
   if(b.dataset.do==='delete'){if(confirm(`Stop sending alerts to ${x.name}?`))act(async()=>{await api('/alert-routes/'+x.id,'DELETE');await reload();},`${x.name} was deleted.`);return;}
-  test(`/alert-routes/${x.id}/test`,{});
+  test(`/alert-routes/${x.id}/${b.dataset.do==='summary'?'summary':'test'}`,{});
 };
 async function test(target,body) {status('Testing…');try{const r=await api(target,'POST',body);status((r.ok?'✓ ':'')+r.message+'.',!r.ok);}catch(e){status(e.message,true);}}
 
 // ---- Alert recipients ----
 async function loadRoutes() {
   const all=await api('/alert-routes');({routes,schedules}=all);mailServers=all.mailConnections;$('route-note').hidden=all.deliveryEnabled;
-  const what=d=>[d.failed&&'failures',d.missed&&'missed deadlines',d.unusual&&'unusual runs'].filter(Boolean).join(', ');
+  const what=d=>[d.failed&&'failures',d.missed&&'missed deadlines',d.unusual&&'unusual runs',d.summary&&`daily summary at ${d.summary}`].filter(Boolean).join(', ');
   $('route-list').innerHTML=routes.map((x,i)=>{const d=x.definition,last=x.lastState==='Delivered'?` · last sent ${new Date(x.lastUtc).toLocaleString()}`:'';
-    return row(x.name,`${d.kind==='Mail'?'E-mail to '+d.recipients.join(', '):'Teams'} · ${what(d)} · ${d.schedules?.length?d.schedules.length+' schedules':'everything'}${x.enabled?'':' · switched off'}${last}`,button('Send a test','test',i)+button('Edit','edit',i)+button('Delete','delete',i),
+    return row(x.name,`${d.kind==='Mail'?'E-mail to '+d.recipients.join(', '):'Teams'} · ${what(d)} · ${d.schedules?.length?d.schedules.length+' schedules':'everything'}${x.enabled?'':' · switched off'}${last}`,button('Send a test','test',i)+(d.summary?button('Send the summary now','summary',i):'')+button('Edit','edit',i)+button('Delete','delete',i),
       !x.readable?'The address cannot be read on this server. Enter it again':x.lastError?'The last message was not sent: '+x.lastError:'');}).join('')||'<p>Nobody is told yet. Alerts are only listed under Reports &amp; alerts.</p>';
 }
 const scope=()=>{$('route-schedules').hidden=$('route-scope').value==='all';};$('route-scope').onchange=scope;
+const daily=()=>{$('route-summary-time').hidden=!$('route-summary').checked;};$('route-summary').onchange=daily;
 function editRoute(kind,x=null) {
   if(kind==='Mail'&&!mailServers.length)return status('Add a mail server first, then choose it here.',true);
   const d=x?.definition||{failed:true,missed:true,unusual:true,quietMinutes:15};editing={kind,id:x?.id??crypto.randomUUID(),revision:x?.revision??0};
@@ -119,6 +128,7 @@ function editRoute(kind,x=null) {
   $('route-connection').replaceChildren(...mailServers.map(n=>new Option(n,n)));if(d.connection)$('route-connection').value=d.connection;$('route-recipients').value=(d.recipients||[]).join('\n');
   $('route-address').value='';$('route-address').placeholder=x?.hasAddress?'Stored · leave empty to keep it':'https://…';
   for(const key of ['failed','missed','unusual'])$('route-'+key).checked=d[key];$('route-quiet').value=d.quietMinutes;$('route-enabled').checked=x?.enabled??true;
+  $('route-summary').checked=!!d.summary;$('route-time').value=d.summary||'07:00';$('route-zone').value=d.timeZoneId||Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';daily();
   $('route-scope').value=d.schedules?.length?'some':'all';scope();
   $('route-schedules').innerHTML=schedules.map(s=>`<label class="check"><input type="checkbox" value="${esc(s.id)}" ${d.schedules?.includes(s.id)?'checked':''}> ${esc(s.name)}</label>`).join('')||'<p>No schedules yet.</p>';
   say('route-status','');if(!$('route-dialog').open)$('route-dialog').showModal();
@@ -126,10 +136,37 @@ function editRoute(kind,x=null) {
 $('route-form').onsubmit=attempt('route-status',async()=>{
   const {kind,id,revision}=editing,chosen=$('route-scope').value==='all'?null:[...$('route-schedules').querySelectorAll('input:checked')].map(x=>x.value);
   if(chosen&&!chosen.length)throw Error('Tick at least one schedule.');
-  const definition={kind,schedules:chosen,failed:$('route-failed').checked,missed:$('route-missed').checked,unusual:$('route-unusual').checked,quietMinutes:number('route-quiet'),dashboardUrl:location.origin,
+  const definition={kind,schedules:chosen,failed:$('route-failed').checked,missed:$('route-missed').checked,unusual:$('route-unusual').checked,quietMinutes:number('route-quiet'),dashboardUrl:location.origin,...($('route-summary').checked?{summary:$('route-time').value,timeZoneId:$('route-zone').value.trim()}:{}),
     ...(kind==='Mail'?{connection:$('route-connection').value,recipients:$('route-recipients').value.split(/[\n,;]/).map(x=>x.trim()).filter(Boolean)}:{})};
   await api('/alert-routes/'+id,'PUT',{name:$('route-name').value,definition,address:kind==='Teams'?text('route-address'):null,enabled:$('route-enabled').checked,revision});
   $('route-dialog').close();await reload();status('Saved. Press "Send a test" to try it.');
+});
+
+// ---- Folders that start a schedule ----
+let triggers=[],targets=[],watched=null;
+async function loadFiles() {
+  ({triggers,schedules:targets}=await api('/file-triggers'));
+  $('file-list').innerHTML=triggers.map((x,i)=>row(`${x.folder} · ${x.pattern}`,`Starts ${targets.find(t=>t.id===x.scheduleId)?.name||'a deleted schedule'}${x.enabled?'':' · switched off'}${x.lastFileUtc?` · last file ${new Date(x.lastFileUtc).toLocaleString()}`:x.enabled?' · no file yet':''}`,button('Edit','edit',i)+button('Delete','delete',i),x.problem||'')).join('')||'<p>No folder is watched yet.</p>';
+}
+const fileHint=()=>{$('file-hint').hidden=targets.find(x=>x.id===$('file-schedule').value)?.usesFile??true;};$('file-schedule').onchange=fileHint;
+function editFile(x=null) {
+  if(!targets.length)return status('Add the schedule first. For "Repeat", choose "No timetable" if only the file should start it.',true);
+  watched={id:x?.id??crypto.randomUUID(),revision:x?.revision??0};$('file-schedule').replaceChildren(...targets.map(t=>new Option(t.name,t.id)));$('file-schedule').value=x?.scheduleId??(targets.find(t=>t.usesFile)||targets[0]).id;fileHint();
+  $('file-folder').value=x?.folder||'';$('file-pattern').value=x?.pattern||'*';$('file-settle').value=x?.settleSeconds??10;$('file-existing').checked=!!x?.includeExisting;$('file-enabled').checked=x?.enabled??true;
+  $('file-picker').hidden=true;say('file-status','');$('file-dialog').showModal();
+}
+async function browseFolder(at) {
+  const x=await api('/file-triggers/browse?path='+encodeURIComponent(at));if(x.path)$('file-folder').value=x.path;$('file-picker').hidden=false;
+  const link=(text,to)=>`<button class="text" type="button" data-folder="${esc(to)}">${text}</button>`;
+  $('file-picker').innerHTML=`<small>Folders on ${esc(x.server)}${x.path?' in '+esc(x.path):''}</small>${x.parent===null?'':link('↑ Up',x.parent)}${x.folders.map(f=>link('▸ '+esc(f.name),f.path)).join('')||'<small>No folders inside.</small>'}${x.truncated?'<small>More folders exist. Type the path.</small>':''}`;
+}
+$('file-new').onclick=()=>editFile();$('file-browse').onclick=attempt('file-status',()=>browseFolder($('file-folder').value.trim()));
+$('file-picker').onclick=attempt('file-status',async e=>{const b=e.target.closest('[data-folder]');if(b)await browseFolder(b.dataset.folder);});
+$('file-list').onclick=e=>{const b=e.target.closest('[data-do]');if(!b)return;const x=triggers[b.dataset.key];if(b.dataset.do==='edit')return editFile(x);
+  if(confirm(`Stop watching ${x.folder}?`))act(async()=>{await api('/file-triggers/'+x.id,'DELETE');await reload();},'The folder is no longer watched.');};
+$('file-form').onsubmit=attempt('file-status',async()=>{
+  await api('/file-triggers/'+watched.id,'PUT',{definition:{scheduleId:$('file-schedule').value,folder:$('file-folder').value.trim(),pattern:$('file-pattern').value.trim(),settleSeconds:number('file-settle'),includeExisting:$('file-existing').checked,enabled:$('file-enabled').checked},revision:watched.revision});
+  $('file-dialog').close();await reload();status('Saved. New files in this folder start the schedule.');
 });
 
 // ---- Outside monitor ----
@@ -179,6 +216,6 @@ $('calendar-form').onsubmit=attempt('calendar-status',async()=>{
 });
 
 let admin=false;
-async function reload(){if(admin)await Promise.all([loadConnections(),loadRoutes()]);applyPermissions();document.dispatchEvent(new CustomEvent('runner:setup-changed'));}
+async function reload(){if(admin)await Promise.all([loadConnections(),loadRoutes(),loadFiles()]);applyPermissions();document.dispatchEvent(new CustomEvent('runner:setup-changed'));}
 api('/session').then(async s=>{admin=s.roles.includes('Admin');$('setup-admin').hidden=!admin;$('calendar-new').disabled=!s.roles.includes('Operator');await loadCalendars();drawCalendars();await reload();}).catch(e=>status(e.message,true));
 })();

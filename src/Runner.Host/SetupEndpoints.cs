@@ -11,9 +11,11 @@ public sealed record SaveConnection(ConnectionDefinition Definition, Dictionary<
 public sealed record TestConnection(string? To = null);
 /// <param name="Address">Teams only: a new address, or null to keep the stored one.</param>
 public sealed record SaveAlertRoute(string Name, AlertRouteDefinition Definition, string? Address = null, bool Enabled = true, int Revision = 0);
+public sealed record SaveFileTrigger(FileTriggerDefinition Definition, int Revision = 0);
+public sealed record PlanMaintenance(DateTimeOffset To, DateTimeOffset? From = null, string? Note = null);
 public sealed record SaveCalendar(int[] DaysOff, Dictionary<DateOnly, string> Dates);
 
-/// <summary>Set-up in the dashboard: connections and secret values, alert recipients (both Admin only) and holiday calendars. Secrets go in and never come out.</summary>
+/// <summary>Set-up in the dashboard: connections and secret values, alert recipients, folders to watch (all Admin only), holiday calendars and maintenance. Secrets go in and never come out.</summary>
 public static class SetupEndpoints
 {
     public const string TestClient = "runner-connection-test";
@@ -70,6 +72,51 @@ public static class SetupEndpoints
             return Results.Ok(new { ok = problem is null, message = problem ?? "The message was sent" });
         }).RequireRateLimiting("submission");
 
+        routes.MapPost("/{id:guid}/summary", async (Guid id, AlertRouteStore store, AlertSender sender, ClusterClock clock, CancellationToken ct) =>
+        {
+            if (await store.FindAsync(id, ct) is not { } route) return Results.NotFound();
+            var problem = await sender.SendAsync(route, await store.SummaryAsync(route, clock.UtcNow, ct), "summary-" + Guid.NewGuid().ToString("N"), ct);
+            return Results.Ok(new { ok = problem is null, message = problem ?? "The summary was sent" });
+        }).RequireRateLimiting("submission");
+
+        var files = api.MapGroup("/file-triggers");
+        files.MapGet("/", async (FileTriggerService service, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
+        {
+            await using var db = await factory.CreateDbContextAsync(ct);
+            var schedules = await db.Schedules.AsNoTracking().OrderBy(x => x.Name).ThenBy(x => x.Type).Select(x => new { x.Id, name = x.Name ?? x.Type, x.Payload }).Take(500).ToListAsync(ct);
+            return new { triggers = await service.ListAsync(ct), schedules = schedules.Select(x => new { x.Id, x.name, usesFile = RunFiles.Any(x.Payload) }) };
+        });
+        files.MapGet("/browse", (string? path, FileTriggerService service) =>
+        {
+            try { return Browse(path, service) is { } listing ? Results.Ok(listing) : Results.BadRequest(new { error = "This folder is not available" }); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return Results.BadRequest(new { error = "Runner's user cannot read this folder" }); }
+        });
+        files.MapPut("/{id:guid}", async (Guid id, SaveFileTrigger input, FileTriggerService service, HttpContext http, CancellationToken ct) =>
+        {
+            if (input.Definition is null) return Results.BadRequest(new { error = "The trigger is incomplete" });
+            http.Items["RunnerAudit"] = new { trigger = id, schedule = input.Definition.ScheduleId, enabled = input.Definition.Enabled, input.Revision };
+            try { return Result(await service.SaveAsync(id, input.Definition, input.Revision, ct)); }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        });
+        files.MapDelete("/{id:guid}", async (Guid id, FileTriggerService service, CancellationToken ct) => await service.DeleteAsync(id, ct) ? Results.NoContent() : Results.NotFound());
+
+        var maintenance = api.MapGroup("/maintenance");
+        maintenance.MapGet("/", async (MaintenanceService service, ClusterClock clock, CancellationToken ct) =>
+            (await service.ListAsync(clock.UtcNow, ct)).Select(x => new { x.Id, x.FromUtc, x.ToUtc, x.Note, active = x.FromUtc <= clock.UtcNow }));
+        maintenance.MapPost("/", async (PlanMaintenance input, MaintenanceService service, ClusterClock clock, HttpContext http, CancellationToken ct) =>
+        {
+            var now = clock.UtcNow; var from = input.From?.UtcDateTime ?? now;
+            http.Items["RunnerAudit"] = new { action = "plan-maintenance", from, to = input.To.UtcDateTime };
+            try { return Results.Ok(new { (await service.AddAsync(from, input.To.UtcDateTime, string.IsNullOrWhiteSpace(input.Note) ? null : input.Note.Trim(), now, ct)).Id }); }
+            catch (ArgumentException e) { return Results.BadRequest(new { error = e.Message }); }
+        });
+        maintenance.MapDelete("/{id:guid}", async (Guid id, MaintenanceService service, ClusterClock clock, QueueSignals signals, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { maintenance = id, action = "end" };
+            if (!await service.EndAsync(id, clock.UtcNow, ct)) return Results.NotFound();
+            signals.Pulse(); return Results.NoContent();
+        });
+
         var calendars = api.MapGroup("/calendars");
         calendars.MapGet("/", async (IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {
@@ -88,6 +135,27 @@ public static class SetupEndpoints
             ScheduleChange.Done => Results.NoContent(), ScheduleChange.NotFound => Results.NotFound(),
             _ => Results.Conflict(new { error = "A schedule still uses this calendar" })
         });
+    }
+
+    /// <summary>Folders only; names of files stay on the server.</summary>
+    private static object? Browse(string? path, FileTriggerService service)
+    {
+        var server = Environment.MachineName;
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            var roots = service.Roots.Length > 0 ? service.Roots : OperatingSystem.IsWindows() ? [.. DriveInfo.GetDrives().Where(x => x.IsReady).Select(x => x.Name)] : ["/"];
+            if (roots.Length != 1) return new { server, path = "", parent = (string?)null, folders = roots.Select(x => new { name = x, path = x }), truncated = false };
+            path = roots[0];
+        }
+        if (!Path.IsPathFullyQualified(path)) return null;
+        var folder = new DirectoryInfo(Path.GetFullPath(path));
+        if (!service.Permitted(folder.FullName) || !folder.Exists) return null;
+        var folders = folder.EnumerateDirectories("*", new EnumerationOptions { IgnoreInaccessible = true, AttributesToSkip = FileAttributes.Hidden | FileAttributes.System }).Take(1001).ToList();
+        return new
+        {
+            server, path = folder.FullName, parent = folder.Parent is { } parent && service.Permitted(parent.FullName) ? parent.FullName : OperatingSystem.IsWindows() || service.Roots.Length > 1 ? "" : null,
+            folders = folders.Take(1000).OrderBy(x => x.Name, StringComparer.OrdinalIgnoreCase).Select(x => new { name = x.Name, path = x.FullName }), truncated = folders.Count > 1000
+        };
     }
 
     private static string Short(string name) => name.Length <= 64 ? name : name[..64];
