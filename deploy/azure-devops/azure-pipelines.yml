@@ -1,0 +1,101 @@
+# Builds Runner and installs it on the servers of an Azure DevOps environment without interrupting jobs.
+#
+# Once, before the first run (see deploy/README.md):
+#   1. Install Runner on each server by hand: setup.ps1 Install. The pipeline updates; it holds no password and no operator key.
+#   2. Pipelines > Environments: create "runner-production" with the servers as virtual machines, and let the agent run as administrator.
+#   3. In that environment, add an approval, and back up the database server before you approve.
+trigger:
+  branches: { include: [main] }
+  paths: { exclude: [docs, '**/*.md'] }
+pr: none
+
+parameters:
+  - { name: environment, displayName: Environment, type: string, default: runner-production }
+  - { name: installPath, displayName: Folder of Runner on the servers, type: string, default: 'C:\Runner' }
+  - { name: drainMinutes, displayName: Wait for running jobs (minutes), type: number, default: 30 }
+  - { name: force, displayName: Cancel jobs that need longer, type: boolean, default: false }
+
+variables:
+  version: 1.0.$(Build.BuildId)
+
+stages:
+  - stage: Build
+    jobs:
+      - job: Test
+        pool: { vmImage: ubuntu-latest }
+        steps:
+          - task: UseDotNet@2
+            inputs: { packageType: sdk, useGlobalJson: true }
+          - script: dotnet restore Runner.sln --locked-mode
+            displayName: Restore
+          - script: dotnet test tests/Runner.Tests -c Release --no-restore --logger trx
+            displayName: Test
+          - task: PublishTestResults@2
+            condition: succeededOrFailed()
+            inputs: { testResultsFormat: VSTest, testResultsFiles: '**/*.trx' }
+      - job: Package
+        pool: { vmImage: windows-latest }
+        steps:
+          - task: UseDotNet@2
+            inputs: { packageType: sdk, useGlobalJson: true }
+          - pwsh: ./deploy/package.ps1 -Version $(version) -Output '$(Build.ArtifactStagingDirectory)'
+            displayName: Package
+          - publish: $(Build.ArtifactStagingDirectory)
+            artifact: runner
+
+  # The database is updated only while no server uses it, so all of them stop first. Each one waits for its own jobs.
+  # If one of them has jobs that need longer, it goes on working, this stage fails and "Recover" starts the others again.
+  - stage: Stop
+    dependsOn: Build
+    jobs:
+      - deployment: Stop
+        timeoutInMinutes: 0
+        environment: { name: '${{ parameters.environment }}', resourceType: VirtualMachine }
+        strategy:
+          rolling:
+            maxParallel: 100%
+            deploy:
+              steps:
+                - download: none
+                - powershell: '& "${{ parameters.installPath }}\setup.ps1" Stop -DrainMinutes ${{ parameters.drainMinutes }} -Force:$${{ parameters.force }}'
+                  displayName: Wait for running jobs and stop
+
+  # One after the other. The first one updates the database; for the others there is nothing left to do.
+  # A server that does not start with the new version goes back to the earlier one by itself, and the stage fails.
+  - stage: Update
+    dependsOn: Stop
+    jobs:
+      - deployment: Update
+        timeoutInMinutes: 0
+        environment: { name: '${{ parameters.environment }}', resourceType: VirtualMachine }
+        strategy:
+          rolling:
+            maxParallel: 1
+            deploy:
+              steps:
+                - download: current
+                  artifact: runner
+                - powershell: |
+                    $ErrorActionPreference = 'Stop'
+                    $package = "$(Pipeline.Workspace)\runner\runner-$(version).zip"
+                    $unpacked = "$(Agent.TempDirectory)\runner-$(version)"
+                    if (Test-Path $unpacked) { Remove-Item $unpacked -Recurse -Force }
+                    Expand-Archive $package $unpacked
+                    & "$unpacked\setup.ps1" Update -InstallPath '${{ parameters.installPath }}' -Unattended -DrainMinutes ${{ parameters.drainMinutes }}
+                    exit $LASTEXITCODE
+                  displayName: Update and check
+
+  - stage: Recover
+    dependsOn: [Stop, Update]
+    condition: or(in(dependencies.Stop.result, 'Failed', 'Canceled'), in(dependencies.Update.result, 'Failed', 'Canceled'))
+    jobs:
+      - deployment: Start
+        environment: { name: '${{ parameters.environment }}', resourceType: VirtualMachine }
+        strategy:
+          rolling:
+            maxParallel: 100%
+            deploy:
+              steps:
+                - download: none
+                - powershell: '& "${{ parameters.installPath }}\setup.ps1" Start'
+                  displayName: Start what is stopped

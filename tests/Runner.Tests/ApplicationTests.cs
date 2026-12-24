@@ -28,7 +28,23 @@ public sealed class ApplicationTests
     private static bool Valid(ApplicationCommands apps, ProcessRequest request) => apps.IsValidAsync(request, default).GetAwaiter().GetResult();
     private Task<ProcessResult> Run(ApplicationCommands apps, string mode, Dictionary<string, JsonElement>? settings = null, int timeout = 60, params string[] more) =>
         apps.ExecuteAsync(new("app", [mode, .. more], timeout, settings), new JobContext(Guid.NewGuid(), "{}", 1)
-        { WriteLogAsync = (level, message, _) => { logs.Enqueue((level, message)); return Task.CompletedTask; } }, default);
+        { WriteLogAsync = (level, message, _) => { logs.Enqueue((level, message)); return Task.CompletedTask; },
+            InvokeHostAsync = (operation, request, _) => { Assert.Equal("run.measure", operation); reported = JsonDocument.Parse(request).RootElement; return Task.FromResult("{}"); } }, default);
+    private JsonElement reported;
+
+    [Fact] public async Task Statistics_of_the_application_are_reported_without_a_trace()
+    {
+        using var probe = new TcpListener(IPAddress.Loopback, 0); probe.Start(); var port = ((IPEndPoint)probe.LocalEndpoint).Port; probe.Stop();
+        var database = Environment.GetEnvironmentVariable("TEST_DATABASE_MSSQL") ?? Environment.GetEnvironmentVariable("TEST_MSSQL");
+        await Run(Apps(), "trace", null, 60, database is null ? [$"http://127.0.0.1:{port}/"] : [$"http://127.0.0.1:{port}/", database]);
+        var measures = reported.GetProperty("measures");
+        Assert.Equal(1, measures.GetProperty("httpRequests").GetDouble()); Assert.Equal(database is null ? 0 : 2, measures.GetProperty("sqlCommands").GetDouble());
+        Assert.DoesNotContain("secret", reported.ToString());
+        await Run(Apps(), "plain"); measures = reported.GetProperty("measures");
+        Assert.Equal((2, 1, 0), (measures.GetProperty("logLines").GetDouble(), measures.GetProperty("warnings").GetDouble(), measures.GetProperty("sqlCommands").GetDouble()));
+        Assert.Equal("file is missing", Assert.Single(reported.GetProperty("warnings").EnumerateArray()).GetString());
+        await Run(Apps(x => x.Attach = false), "plain"); Assert.False(reported.GetProperty("measures").TryGetProperty("sqlCommands", out _)); // unknown is not zero
+    }
 
     [Fact] public async Task Attached_application_gets_settings_and_its_ilogger_messages_reach_the_job()
     {

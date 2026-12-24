@@ -137,7 +137,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7, 13 and 14 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–15 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -375,6 +375,14 @@ Console applications that run from Windows Task Scheduler and read `appsettings.
 
 ![Application parameters and timetable](docs/images/application-parameters.png)
 
+**Many tasks at once.** **Set up applications → Import from Windows Task Scheduler** reads the XML that Task Scheduler exports (one task with **Export…**, or all of them with `schtasks /query /xml ONE | Out-File tasks.xml`). Runner shows each task's program and timetable, and says what it cannot take over. The ticked tasks become applications with schedules, which are created paused so that no program runs twice. For each one: disable the task in Task Scheduler, then press **Resume** under **Schedules**.
+
+- Taken over: program, arguments, working folder, daily, weekly and monthly timetables, repetitions, time limit, "run as soon as possible after a missed start" and the number of restarts.
+- Not taken over, and shown on the screen: shells and scripts, tasks with several actions, triggers such as log on or startup, "every 2 days" and "every 2 weeks". The task's user is not used either: programs run as Runner's own user.
+- The file is only read. Nothing is started, and the tasks in Task Scheduler are not changed.
+
+![Tasks found in the exported file](docs/images/task-import.png)
+
 The definition is stored in Runner's database and used by every server, so the program must be at the same place on each of them. Only administrators can open the setup, because it shows folders and program paths. Command shells and batch files are refused. To limit the choice, set `Operations__ApplicationFolders__0=C:\Apps` and restart; the limit also applies to applications that were set up earlier. Runner's user needs read access to the folder.
 
 The same can be done in configuration. An application defined there cannot be changed in the dashboard and wins over one with the same name, and only these count as `application:` resources for plugin placement:
@@ -442,7 +450,7 @@ Limits and points to check:
 
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
 - While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
-- Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful.
+- Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these.
 - Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
 - Span names and tags are allow-listed: SQL text, URLs and parameter values are not recorded. While tracing is on, the application's outgoing HTTP requests carry a `traceparent` header.
 - The application runs as the user of the Runner service and does not inherit its environment. Set variables it needs under `Environment`, and disable the old Task Scheduler entry after moving it.
@@ -511,6 +519,10 @@ A Service Bus–style queue stored in the Runner database, for messaging between
 ## Scheduled data integration
 
 ODI-style database → database and endpoint → database loads with incremental watermarks, batched insert/upsert and cron schedules, defined from the dashboard **Integrations** screen. See [docs/integration.md](docs/integration.md).
+
+## Samples
+
+[samples/](samples/README.md) has ready-to-run examples: applications with `ILogger`, a Task Scheduler export, a plugin, flows with an approval, queues, functions, workflows, schedules, webhooks and integrations. `samples/load.ps1` registers them on your server.
 
 ## Database-registered C# functions (Roslyn)
 
@@ -716,6 +728,8 @@ MSSQL versions of upgrades 2, 3, 4, 5 and 6 are included under `src/Runner.Engin
 
 ## Cloud and on-premises deployment
 
+**Windows servers:** `deploy/setup.ps1` installs, updates and stops Runner without interrupting jobs, and there is an Azure DevOps pipeline for it. See [deploy/README.md](deploy/README.md).
+
 The same host can run on Docker, Kubernetes, Linux systemd, or Azure Container Apps. The image is configured to run as the .NET non-root user. Deployment to a real cloud account has not been performed.
 
 ```bash
@@ -732,7 +746,7 @@ For initial schema setup, run `dotnet Runner.Host.dll --schema` in the publish d
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records core schema versions 2 through 7 and 13 plus module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
+The upgrade adds the function registry, nullable job result column, execution journal, alert outbox, and plugin package registry; it preserves existing jobs and schedules, records core schema versions 2 through 7 and 13 through 15 plus module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), and is safe to rerun. Its provider-specific SQL is versioned under `src/Runner.Engine/Migrations/`. Run the CLI once with a DDL-capable deployment role, validate readiness, then restart the hosts. The application does not upgrade production databases automatically. Rollback requires restoring the backup and previous application version; there is no destructive down-migration. Future schema changes require additional versioned upgrades and rollout plans. Restrict the runtime database role to DML permissions on the existing schema; use a separate DDL role for bootstrap. For PostgreSQL connections over untrusted networks, use `SSL Mode=VerifyFull` with the appropriate CA.
 
 Before production, validate database backup and restore procedures, resource limits and load behavior, TLS, network policy, secret rotation, the telemetry collector, alert thresholds for queue age/dead-letter/lease loss, schema rollout, graceful draining, and plugin contract compatibility. Share cookie keys across replicas and manage encryption at rest through the platform or KMS. Rotating an API key does not revoke existing eight-hour cookies; rotate Security__SessionVersion consistently across replicas to reject old sessions on their next request. Built-in identity supports named Viewer/Operator/Admin keys, OIDC role mapping and durable audit intents/outcomes; configure organizational identity and protected audit export as described in [cluster operations](docs/platform.md). Restrict access before exposing the service to the public internet.
 

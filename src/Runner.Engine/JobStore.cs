@@ -227,7 +227,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         if (state == JobState.DeadLetter) ExecutionJournal.AddAlert(db, job, now, errorCode ?? "handler_failed");
         await db.SaveChangesAsync(ct);
         await transaction.CommitAsync(ct);
-        if (state == JobState.DeadLetter) alerts?.Pulse();
+        if (db.ChangeTracker.Entries<JobAlert>().Any()) alerts?.Pulse();
         return true;
     }
 
@@ -326,6 +326,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         await db.Jobs.Where(x => jobs.Contains(x.Id)).ExecuteDeleteAsync(ct);
         var runs = await db.ScheduleRuns.Where(x => x.DueUtc < cutoff && x.CheckUtc == null).OrderBy(x => x.DueUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
         await db.ScheduleRuns.Where(x => runs.Contains(x.Id)).ExecuteDeleteAsync(ct);
+        await PruneMeasurementsAsync(db, ct);
         return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || jobs.Length == 1000 || runs.Length == 1000;
     }
     public async Task WriteLogAsync(Job job, string level, string message, CancellationToken ct)
@@ -393,6 +394,18 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
             x.LeaseUntilUtc > now && !x.CancellationRequested)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.Worker, x => x.Worker), ct);
         if (owned != 1) throw new OperationCanceledException("Job lease is no longer owned");
+    }
+
+    /// <summary>Usual behaviour is learned from the newest runs, however old they are; the rest is removed here rather than while a job completes.</summary>
+    private static async Task PruneMeasurementsAsync(RunnerDb db, CancellationToken ct)
+    {
+        await db.RunMeasurements.Where(x => !db.Schedules.Any(s => s.Id == x.ScheduleId)).ExecuteDeleteAsync(ct);
+        var large = await db.RunMeasurements.GroupBy(x => x.ScheduleId).Where(g => g.Count() > UsualRuns.Kept + 50).Select(g => g.Key).Take(100).ToListAsync(ct);
+        foreach (var id in large)
+        {
+            var oldest = await db.RunMeasurements.Where(x => x.ScheduleId == id).OrderByDescending(x => x.FinishedUtc).Select(x => x.FinishedUtc).Skip(UsualRuns.Kept - 1).FirstAsync(ct);
+            await db.RunMeasurements.Where(x => x.ScheduleId == id && x.FinishedUtc < oldest).ExecuteDeleteAsync(ct);
+        }
     }
 
     public async Task RecoverAsync(DateTime now, CancellationToken ct)

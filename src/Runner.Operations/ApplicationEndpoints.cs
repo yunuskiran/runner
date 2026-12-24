@@ -1,8 +1,13 @@
 using System.Text.Json;
+using System.Globalization;
+using System.Text;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
+using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
 using Microsoft.Extensions.Options;
 using Runner.Engine;
@@ -29,7 +34,19 @@ public static class ApplicationEndpoints
             catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return Results.BadRequest(new { error = "Runner's user cannot read this folder" }); }
         });
         group.MapGet("/inspect", (string path, ApplicationCatalog catalog) =>
-            Path.IsPathFullyQualified(path) && catalog.Permitted(path) && File.Exists(path) ? Results.Ok(Inspect(path)) : Results.BadRequest(new { error = "The program was not found on this server" }));
+            Path.IsPathFullyQualified(path) && catalog.Permitted(path) && File.Exists(path) ? Results.Ok(Inspect(path)) : Results.BadRequest(new { error = "The program was not found on this server, or Runner's account may not read it" }));
+        // Reads exported Windows tasks and proposes applications and timetables; the dashboard saves the chosen ones one by one.
+        group.MapPost("/import", async (HttpRequest request, ApplicationCatalog catalog, IOptions<OperationOptions> options, IOptions<RunnerOptions> runner, CancellationToken ct) =>
+        {
+            request.HttpContext.Items["RunnerAudit"] = new { action = "read-exported-tasks" };
+            if (request.HttpContext.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = TaskImport.MaxLength;
+            using var body = new MemoryStream(); await request.Body.CopyToAsync(body, ct);
+            var zone = TimeZoneInfo.TryConvertWindowsIdToIanaId(TimeZoneInfo.Local.Id, out var iana) ? iana : TimeZoneInfo.Local.Id;
+            List<ImportedTask> tasks;
+            try { tasks = TaskImport.Read(TaskImport.Decode(body.ToArray()), zone, DateTime.Now); }
+            catch (FormatException e) { return Results.BadRequest(new { error = e.Message }); }
+            return Results.Ok(new { server = Environment.MachineName, timeZone = zone, jobTimeoutSeconds = runner.Value.JobTimeoutSeconds, tasks = Propose(tasks, catalog, options.Value, await catalog.ListAsync(ct)) });
+        }).WithMetadata(new RequestSizeLimitAttribute(TaskImport.MaxLength));
         group.MapPut("/{name}", async (string name, SaveApplication input, ApplicationCatalog catalog, ClusterClock clock, HttpContext http, CancellationToken ct) =>
         {
             if (input.Definition is null) return Results.BadRequest(new { error = "The definition is incomplete" });
@@ -49,6 +66,26 @@ public static class ApplicationEndpoints
         ApplicationChange.Full => Results.Conflict(new { error = $"At most {ApplicationCatalog.MaxApplications} applications can be set up here." }),
         _ => Results.Conflict(new { error = "The name is already used, or the application changed. Refresh and retry." })
     };
+
+    private static List<object> Propose(List<ImportedTask> tasks, ApplicationCatalog catalog, OperationOptions options, List<ApplicationRecord> saved)
+    {
+        var existing = saved.ToDictionary(x => x.Name, x => JsonSerializer.Deserialize<ApplicationDefinition>(x.DefinitionJson, JsonSerializerOptions.Web)!);
+        foreach (var (name, definition) in options.Applications) existing[name] = definition;
+        var used = existing.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase); var result = new List<object>();
+        foreach (var task in tasks)
+        {
+            // An import that was interrupted, or done twice, uses the application that is already there.
+            var same = task.Definition is null ? null : existing.Where(x => x.Value.FileName == task.Definition.FileName && x.Value.WorkingDirectory == task.Definition.WorkingDirectory && x.Value.Arguments.SequenceEqual(task.Definition.Arguments)).Select(x => x.Key).FirstOrDefault();
+            var stem = Regex.Replace(string.Concat((task.Name.Length > 0 ? task.Name : Path.GetFileNameWithoutExtension(task.Program)).Normalize(NormalizationForm.FormD).Where(c => char.GetUnicodeCategory(c) != UnicodeCategory.NonSpacingMark)).Replace('ı', 'i'), "[^A-Za-z0-9._-]+", "-").Trim('-', '.', '_');
+            if (stem.Length == 0) stem = "Task"; if (stem.Length > 58) stem = stem[..58];
+            var application = stem; for (var i = 2; same is null && used.Contains(application); i++) application = $"{stem}-{i}";
+            application = same ?? application; used.Add(application);
+            var problem = task.Problem ?? (same is null ? catalog.Problem(application, task.Definition!) : null);
+            if (problem is null && same is null) { task.Definition!.Attach = ApplicationCommands.TargetMajor(task.Definition.FileName) >= 6; existing[application] = task.Definition; }
+            result.Add(new { task.Name, task.Enabled, task.Program, application, exists = same is not null, task.Definition, task.TimeoutSeconds, task.MaxAttempts, task.Timetables, task.Notes, problem });
+        }
+        return result;
+    }
 
     private static bool Installed(string json) => File.Exists(JsonSerializer.Deserialize<ApplicationDefinition>(json, JsonSerializerOptions.Web)!.FileName);
 

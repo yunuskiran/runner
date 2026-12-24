@@ -74,8 +74,18 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     {
         await using var log = new ApplicationLog(context.WriteLogAsync);
         var result = await RunAsync(request, log, ct);
+        await log.DisposeAsync();
+        await ReportAsync(log, context, ct);
         if (result.ExitCode != 0) throw new JobExecutionException("process_exit_" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
         return result;
+    }
+
+    private static async Task ReportAsync(ApplicationLog log, JobContext context, CancellationToken ct)
+    {
+        if (context.InvokeHostAsync is not { } invoke) return;
+        // The application has finished its work: a problem with its statistics must not make Runner repeat it.
+        try { await invoke(RunMeasureOperation.OperationName, JsonSerializer.Serialize(new RunMeasureOperation.Request(log.Measures, [.. log.Warnings.Values]), JsonSerializerOptions.Web), ct); }
+        catch (RunnerOperationException) { }
     }
 
     private async Task<ProcessResult> RunAsync(ProcessRequest request, ApplicationLog? log, CancellationToken ct)
@@ -226,7 +236,7 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         catch (Exception e) when (e is TimeoutException or IOException or UnauthorizedAccessException) { } // the application's own connection is in use
     }
 
-    private sealed record HookMessage(string? Kind, string? Level, DateTime Time, string? Text, JsonElement Span);
+    private sealed record HookMessage(string? Kind, string? Level, DateTime Time, string? Text, JsonElement Span, long? Sql, long? Http);
 
     private static async Task ReadHookAsync(NamedPipeServerStream pipe, ApplicationLog log, Activity? trace, CancellationToken ct)
     {
@@ -253,6 +263,7 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
             if (message is { Kind: "log", Text: { } text })
                 log.Add(message.Level is "Error" or "Critical" ? "Error" : message.Level == "Warning" ? "Warning" : "Information",
                     $"{message.Time:HH:mm:ss.fff} {message.Level} {text}");
+            else if (message is { Kind: "stats", Sql: >= 0, Http: >= 0 }) { log.Measure(UsualRuns.SqlCommands, message.Sql.Value); log.Measure(UsualRuns.HttpRequests, message.Http.Value); }
             else if (message is { Kind: "span", Span.ValueKind: JsonValueKind.Object } && ++spans <= ChildSpans.MaxSpans) ChildSpans.Recreate(trace, message.Span.GetRawText());
         }
     }

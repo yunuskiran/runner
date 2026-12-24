@@ -13,6 +13,8 @@ using Runner.AppHook;
 /// </summary>
 internal static class StartupHook
 {
+    private static Statistics? statistics; // keeps the listener alive
+
     public static void Initialize()
     {
         try
@@ -26,10 +28,11 @@ internal static class StartupHook
             client.Connect(3000);
             var relay = new Relay(client);
             var tracing = Tracing.Start(relay, Environment.GetEnvironmentVariable("TRACEPARENT"));
+            statistics = new Statistics();
             DiagnosticListener.AllListeners.Subscribe(new Listeners(relay, tracing,
                 settings is null ? new Dictionary<string, string>() : JsonSerializer.Deserialize<Dictionary<string, string>>(settings)!));
             AppDomain.CurrentDomain.UnhandledException += (_, _) => tracing?.Stop(failed: true);
-            AppDomain.CurrentDomain.ProcessExit += (_, _) => tracing?.Stop(failed: Environment.ExitCode != 0);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => { tracing?.Stop(failed: Environment.ExitCode != 0); Statistics.Send(relay); };
         }
         catch (Exception e) { Console.Error.WriteLine("Runner could not attach to this application: " + e.GetType().Name); }
     }
@@ -72,6 +75,7 @@ namespace Runner.AppHook
 
         public void OnNext(DiagnosticListener listener)
         {
+            Statistics.Watch(listener);
             if (listener.Name == "Microsoft.Extensions.Hosting") listener.Subscribe(new HostObserver(this));
             else if (listener.Name == "SqlClientDiagnosticListener" && tracing is not null) listener.Subscribe(new SqlObserver(tracing));
         }

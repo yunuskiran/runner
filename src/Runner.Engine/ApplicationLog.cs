@@ -17,7 +17,12 @@ public sealed class ApplicationLog : IAsyncDisposable
     private readonly CancellationTokenSource stop = new();
     private readonly Task pump;
     private TaskCompletionSource full = New();
-    private int pendingChars, entries; private long dropped; private bool lost;
+    private int pendingChars, entries; private long dropped; private bool lost, closed;
+
+    /// <summary>What the application did in this run: counts by name, and up to <see cref="UsualRuns.MaxWarnings"/> + 1 different warnings.</summary>
+    public Dictionary<string, double> Measures { get; } = new() { [UsualRuns.LogLines] = 0, [UsualRuns.Warnings] = 0 };
+    public Dictionary<string, string> Warnings { get; } = [];
+    public void Measure(string name, double value) { lock (gate) Measures[name] = value; }
 
     public ApplicationLog(Func<string, string, CancellationToken, Task>? write)
     { this.write = write; pump = write is null ? Task.CompletedTask : Task.Run(PumpAsync); }
@@ -29,6 +34,12 @@ public sealed class ApplicationLog : IAsyncDisposable
         if (write is null) return;
         lock (gate)
         {
+            Measures[UsualRuns.LogLines]++;
+            if (level is "Warning" or "Error")
+            {
+                Measures[UsualRuns.Warnings]++;
+                if (Warnings.Count <= UsualRuns.MaxWarnings) Warnings.TryAdd(UsualRuns.Normalize(text), text.Length > 1000 ? text[..1000] : text);
+            }
             for (var i = 0; i < text.Length; i += MaxEntry)
             {
                 var part = text.Substring(i, Math.Min(MaxEntry, text.Length - i));
@@ -82,6 +93,8 @@ public sealed class ApplicationLog : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (closed) return;
+        closed = true;
         await stop.CancelAsync();
         try { await pump; } catch (OperationCanceledException) { }
         if (write is null || lost) { stop.Dispose(); return; }

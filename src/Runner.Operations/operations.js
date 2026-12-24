@@ -18,11 +18,16 @@ $('process-operation').innerHTML=`<div class="section-title"><h3>Run an applicat
 <label data-repeat="cron">Cron · five fields<input id="process-cron" maxlength="120" placeholder="0 9 * * 1-5"></label></div>
 <p id="process-monthnote" hidden>Months without this day are skipped.</p>
 <div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label></div>
+<label class="check"><input id="process-unusual" type="checkbox" checked> Warn about unusual runs, for example one that ends much too early</label>
 <button id="process-schedule" class="secondary" type="button">Add schedule with these parameters</button></details>
 <p>Parameters are stored with the job and visible to everyone who can open it: do not enter passwords. The output appears in the job log while the application runs.</p>`;
 $('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog"><div class="section-title"><h2>Applications</h2><button id="application-close" class="secondary" type="button">Close</button></div><p id="application-status" role="status"></p>
-<div id="application-overview"><div id="application-list"></div><button id="application-add" type="button">Add an application</button></div>
+<div id="application-overview"><div id="application-list"></div><div class="form-row"><button id="application-add" type="button">Add an application</button><button id="application-import" class="secondary" type="button">Import from Windows Task Scheduler</button></div></div>
 <div id="application-picker" hidden><h3>Choose the program</h3><p id="picker-where"></p><div class="picker-path"><input id="picker-path" aria-label="Folder" spellcheck="false"><button id="picker-go" class="secondary" type="button">Open folder</button></div><div id="picker-list"></div><button id="picker-back" class="secondary" type="button">Back</button></div>
+<div id="application-tasks" hidden><h3>Import from Windows Task Scheduler</h3><p>In Task Scheduler, right-click a task and choose <strong>Export…</strong>. For all tasks at once, run this in PowerShell on the server and choose the file:</p><pre>schtasks /query /xml ONE | Out-File tasks.xml</pre>
+<label>Exported file<input id="import-file" type="file" accept=".xml,text/xml" multiple></label>
+<div id="import-found" hidden><p id="import-summary"></p><div id="import-list"></div><label>Time zone of the timetables<input id="import-zone" maxlength="120"></label>
+<label class="check"><input id="import-paused" type="checkbox" checked> Create the schedules paused, so that no program runs twice while its old task is still active</label></div><div class="form-row"><button id="import-run" type="button" disabled>Import the ticked tasks</button><button id="import-back" class="secondary" type="button">Back</button></div></div>
 <form id="application-form" hidden><label>Program<span class="picker-path"><input id="application-file" readonly><button id="application-change" class="secondary" type="button">Change</button></span></label><p id="application-found"></p>
 <label>Name in Runner<input id="application-name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]*" title="Letters, digits, dot, minus and underscore" required></label>
 <fieldset><legend>Parameters that can be set for each run</legend><input id="application-search" type="search" placeholder="Filter settings" aria-label="Filter settings"><div id="application-settings"></div><div class="picker-path"><input id="application-extra" placeholder="Another setting, for example Report:Day" aria-label="Another setting"><button id="application-extra-add" class="secondary" type="button">Add</button></div></fieldset>
@@ -86,7 +91,7 @@ $('process-timezone').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'U
 $('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),payload:processPayload()}),'Application run queued.');};
 $('process-schedule').onclick=()=>act(()=>{
   if(!$('process-timeout').reportValidity()||!$('process-attempts').reportValidity())throw Error('Check the time limit and attempts.');
-  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:timetable(),timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline')});
+  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),cron:timetable(),timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline'),watchUnusual:$('process-unusual').checked});
 },'Application schedule created.');
 
 // The schedule editor shows the same fields; its JSON box stays the value that is saved.
@@ -104,7 +109,7 @@ document.addEventListener('runner:schedule-detail',e=>{
 const setup={revision:0,settings:new Map(),file:'',secrets:new Set()};
 const say=(text,error=false)=>{$('application-status').textContent=text;$('application-status').className=error?'missed':'';};
 const attempt=fn=>async e=>{e?.preventDefault();try{say('');await fn(e);}catch(error){say(error.message,true);}};
-const view=name=>{for(const id of ['overview','picker','form'])$('application-'+id).hidden=id!==name;};
+const view=name=>{for(const id of ['overview','picker','tasks','form'])$('application-'+id).hidden=id!==name;};
 let applications=[],pickerReturn='overview';
 async function overview() {
   const all=await api('/applications');applications=all.applications;view('overview');
@@ -150,6 +155,52 @@ const editing=()=>({fileName:setup.file,workingDirectory:$('application-folder')
 $('application-setup').onclick=()=>act(async()=>{say('');await overview();$('application-dialog').showModal();},'Applications loaded.');
 $('application-close').onclick=()=>$('application-dialog').close();
 $('application-add').onclick=attempt(()=>{Object.assign(setup,{revision:0,file:''});pickerReturn='overview';return browse('');});
+// ---- Import: the server reads the exported file, this screen saves the ticked tasks one by one ----
+let imported=[];
+$('application-import').onclick=attempt(()=>{imported=[];$('import-file').value='';$('import-found').hidden=true;$('import-run').disabled=true;view('tasks');});
+$('import-back').onclick=attempt(overview);
+$('import-file').onchange=attempt(async()=>{
+  imported=[];$('import-found').hidden=true;$('import-run').disabled=true;let zone='',limit=0,server='';
+  for(const file of $('import-file').files){
+    const r=await fetch('/api/applications/import',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-Runner-Request':'1'},body:file}),found=await r.json().catch(()=>({}));
+    if(!r.ok)throw Error(`${file.name}: ${found.error||(r.status===413?'The file is larger than 4 MB. Export fewer tasks.':'Request failed ('+r.status+')')}`);
+    for(const task of found.tasks){
+      if(!task.name)task.name=file.name.replace(/\.xml$/i,'');
+      // Files are read one after the other, so two of them may propose the same new name.
+      if(!task.exists){const stem=task.application;for(let i=2;imported.some(x=>x.application.toLowerCase()===task.application.toLowerCase());i++)task.application=`${stem}-${i}`;}
+      imported.push(task);
+    }
+    ({timeZone:zone,jobTimeoutSeconds:limit,server}=found);
+  }
+  const ready=imported.filter(x=>!x.problem).length;
+  $('import-summary').textContent=`${ready} of ${imported.length} tasks can be imported. Programs were looked up on ${server}.`;
+  $('import-zone').value=zone==='UTC'?Intl.DateTimeFormat().resolvedOptions().timeZone||zone:zone;
+  $('import-list').replaceChildren(...imported.map((task,i)=>{
+    const box=element('input',{type:'checkbox',checked:!task.problem&&task.enabled,disabled:!!task.problem});box.dataset.task=i;task.box=box;task.result=element('small');
+    const notes=[...task.notes,...(!task.problem&&task.timeoutSeconds>limit?[`Runner stops every job after ${Math.round(limit/60)} minutes. Raise Runner__JobTimeoutSeconds if it needs longer`]:[]),...(task.exists?[`Uses the existing application ${task.application}`]:[])];
+    return element('div',{className:'import-task'},element('label',{className:'check'},box,' ',element('strong',{textContent:task.name}),task.enabled?'':' · disabled in Task Scheduler'),element('small',{textContent:task.program}),
+      ...(task.problem?[element('small',{className:'missed',textContent:task.problem+'.'})]:[...task.timetables.map(x=>element('small',{textContent:'◷ '+x.text})),...notes.map(x=>element('small',{textContent:'· '+x+'.'}))]),task.result);
+  }));
+  $('import-run').disabled=!ready;$('import-found').hidden=false;
+});
+$('import-run').onclick=attempt(async()=>{
+  const chosen=imported.filter(x=>x.box.checked&&!x.done);if(!chosen.length)throw Error('Tick at least one task.');
+  $('import-run').disabled=true;let done=0;
+  try{for(const task of chosen){
+    try{
+      if(!task.exists){await api('/applications/'+encodeURIComponent(task.application),'PUT',{revision:0,definition:task.definition});task.exists=true;}
+      while(task.timetables.length){
+        const {cron,intervalSeconds,timeZoneId,misfirePolicy}=task.timetables[0];
+        await api('/schedules','POST',{type:'runner.process',name:task.name.slice(0,120),payload:{application:task.application,timeoutSeconds:task.timeoutSeconds},cron,intervalSeconds,misfirePolicy,maxAttempts:task.maxAttempts,
+          timeZoneId:timeZoneId==='UTC'?'UTC':$('import-zone').value,watchUnusual:true,enabled:!$('import-paused').checked});
+        task.timetables.shift(); // What was saved is not repeated when the rest is tried again.
+      }
+      task.done=true;done++;task.box.checked=false;task.box.disabled=true;task.result.textContent='✓ Imported as '+task.application;task.result.className='';
+    }catch(error){task.result.textContent=error.message;task.result.className='missed';}
+  }}finally{$('import-run').disabled=false;}
+  await loadResources();await refresh();
+  say(`${done} of ${chosen.length} tasks imported.${$('import-paused').checked?' Their schedules are paused: disable the task in Task Scheduler, then press Resume under Schedules.':''}`,done<chosen.length);
+});
 $('application-change').onclick=attempt(()=>{pickerReturn='form';return browse(setup.file.replace(/[\\/][^\\/]*$/,'')||'/');});
 $('picker-go').onclick=attempt(()=>browse($('picker-path').value.trim()));
 $('picker-path').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('picker-go').click();}};

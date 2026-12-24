@@ -1,0 +1,12 @@
+{
+  "actions": [
+    {"name": "large", "type": "condition", "if": {"left": "{{input.amount}}", "op": "greaterThan", "right": 1000},
+     "actions": [
+       {"name": "decision", "type": "wait", "signals": ["approve", "reject"], "timeoutSeconds": 86400, "onTimeout": "fail"},
+       {"name": "result", "type": "switch", "on": "{{actions.decision.signal}}",
+        "cases": [{"value": "approve", "actions": [{"name": "approved", "type": "compose", "value": "Approved by {{actions.decision.by}}"}]}],
+        "default": [{"name": "refused", "type": "fail", "code": "rejected"}]}
+     ],
+     "else": [{"name": "small", "type": "compose", "value": "No approval needed"}]}
+  ]
+}

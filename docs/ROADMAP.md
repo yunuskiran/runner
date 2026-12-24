@@ -12,6 +12,7 @@ The eight requested areas now have implementations and automated validation path
 | Calendar scheduling | Cronos five-field cron calculation, named zones, DST handling and Coalesce/Skip/bounded CatchUp. | DST/misfire store tests and real schedule API validation. |
 | Workflows | Atomic DAG creation, validation, blocked steps, success dependencies, terminal-failure propagation and retry dependency checks. | Store tests and real success/failure workflows on two hosts. |
 | Schedule operations | Names, edits, pause/resume, run-now, history, next occurrences and a success deadline alert. | Three-provider store/API tests and browser check. |
+| Unusual runs | Learns duration, log, SQL and HTTP counts per schedule and alerts when a successful run clearly differs. | Three-provider store tests, hook test and browser check. |
 | Job search/bulk retry | Filters by state, type, queue and time; bounded bulk retry. | Three-provider tests and browser check. |
 | Plugin payload forms | Optional manifest `payloadSchema`: dashboard form plus server-side validation when a version is pinned. | Schema tests and package browser check. |
 | Durable flow steps | Delay, retry, scope, switch, parallel, variables, waits/signals, child flows, run endpoint and signed webhooks; suspended runs hold no worker. | Interpreter and three-provider store tests, designer browser check, two-host resume after a node kill. |

@@ -60,6 +60,7 @@ builder.Services.AddSingleton<PackageManager>();
 builder.Services.AddScoped<PackageJobHandler>();
 builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredService<PackageJobHandler>());
 HostModules.Register(builder);
+builder.Services.AddSingleton<RunMeasures>(); builder.Services.AddSingleton<IHostOperation, RunMeasureOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, UsualRunParticipant>();
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
 builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
@@ -101,7 +102,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7, 13 and 14 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–15 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {

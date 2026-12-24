@@ -1,0 +1,15 @@
+{
+  "actions": [
+    {"name": "start", "type": "variable", "op": "init", "variable": "failed", "value": []},
+    {"name": "each", "type": "foreach", "items": "{{input.orders}}", "concurrency": 1, "actions": [
+      {"name": "try", "type": "scope",
+       "actions": [
+         {"name": "check", "type": "condition", "if": {"left": "{{item.total}}", "op": "greaterThan", "right": 0},
+          "actions": [{"name": "book", "type": "compose", "value": "Booked {{item.id}}"}],
+          "else": [{"name": "invalid", "type": "fail", "code": "invalid_total"}]}
+       ],
+       "catch": [{"name": "remember", "type": "variable", "op": "append", "variable": "failed", "value": "{{item.id}}"}]}
+    ]}
+  ],
+  "output": {"orders": "{{actions.each.count}}", "failed": "{{variables.failed}}"}
+}

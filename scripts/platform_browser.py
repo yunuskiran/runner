@@ -3,7 +3,7 @@
 import os,pathlib,shutil,subprocess
 from host_fixture import Hosts,ROOT
 runtime=str(pathlib.Path(shutil.which('dotnet')).resolve().parent)
-application={'Operations__Applications__echo__FileName':'/usr/bin/printf'}
+application={'Operations__Applications__echo__FileName':'/usr/bin/printf','Operations__Applications__echo__AllowAdditionalArguments':'true'}
 with Hosts() as hosts:
     base=hosts.start('dashboard-worker-a',**application);hosts.start('dashboard-worker-b',**application)
     key=pathlib.Path(hosts.tmp.name)/'browser.key';key.write_text(hosts.keys['Admin']);key.chmod(0o600)
