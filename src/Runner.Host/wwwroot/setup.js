@@ -7,7 +7,7 @@ mountModule('setup','⚙ Set up',`<section id="setup" class="panel"><div class="
 <div class="form-row"><button type="button" data-new="database">Add a database</button><button type="button" class="secondary" data-new="mail">Add a mail server</button><button type="button" class="secondary" data-new="http">Add a web address</button><button type="button" class="secondary" data-new="secret">Add a secret value</button></div>
 <h3>Who is told when something goes wrong</h3><p id="route-note" class="missed" hidden>Alert delivery is switched off in Runner's configuration (Alerts:DeliveryEnabled).</p><div id="route-list"></div>
 <div class="form-row"><button type="button" data-route-new="Mail">Send alerts by e-mail</button><button type="button" class="secondary" data-route-new="Teams">Send alerts to Teams</button></div>
-<h3>Start when a file arrives</h3><p>Runner watches a folder and starts a schedule once for every new file, when the file is complete. To give the file to the application, choose "Arrived file" for one of its parameters in the schedule.</p><div id="file-list"></div><button id="file-new" type="button">Watch a folder</button>
+<h3>Start when a file arrives</h3><p>Runner watches a folder and starts a schedule when a new file is complete: once for every file, once for all of them, or when every expected file is there. To give the file to the application, choose "Arrived file" for one of its parameters in the schedule.</p><div id="file-list"></div><button id="file-new" type="button">Watch a folder</button>
 <h3>Notice when Runner itself stops</h3><p>Runner cannot report its own failure. A monitoring service outside does: it gives you an address, Runner calls it regularly, and the service tells you when the calls stop.</p>
 <form id="monitor-form"><div class="form-row"><label>Address from the monitoring service<input id="monitor-url" type="password" autocomplete="off" maxlength="2000" placeholder="https://…"></label><label>Call it every · minutes<input id="monitor-minutes" type="number" min="1" max="1440" value="5" required></label></div>
 <div class="form-row"><button>Save</button><button id="monitor-test" type="button" class="secondary">Test</button><button id="monitor-remove" type="button" class="secondary">Switch off</button></div><p id="monitor-status" role="status"></p></form>
@@ -38,7 +38,8 @@ mountModule('setup','⚙ Set up',`<section id="setup" class="panel"><div class="
 <dialog id="file-dialog"><div class="section-title"><h2>Start when a file arrives</h2><button class="secondary" type="button" data-close>Close</button></div><form id="file-form">
 <label>Schedule to start<select id="file-schedule" required></select></label><p id="file-hint" hidden>This schedule does not use the file yet. Open it under Schedules and choose "Arrived file" for a parameter, if the application needs it.</p>
 <label>Folder<span class="picker-path"><input id="file-folder" maxlength="1000" spellcheck="false" required><button id="file-browse" class="secondary" type="button">Choose</button></span></label><div id="file-picker" hidden></div>
-<div class="form-row"><label>File names · several with ;<input id="file-pattern" maxlength="200" required placeholder="*.csv;*.txt"></label><label>Complete when unchanged for · seconds<input id="file-settle" type="number" min="1" max="3600" required></label></div>
+<label>Start<select id="file-mode"><option value="Each">Once for every file</option><option value="Together">Once for all files, when no more arrive</option><option value="Complete">When all of these files are there</option></select></label><p id="file-mode-hint"></p>
+<div class="form-row"><label>File names · several with ;<input id="file-pattern" maxlength="1000" required placeholder="*.csv;*.txt"></label><label>Complete when unchanged for · seconds<input id="file-settle" type="number" min="1" max="3600" required></label></div>
 <label class="check"><input id="file-existing" type="checkbox"> Also start for files that are already there</label><label class="check"><input id="file-enabled" type="checkbox"> Switched on</label><button>Save</button><p id="file-status" role="status"></p></form></dialog>
 
 <dialog id="calendar-dialog"><div class="section-title"><h2>Holidays and days off</h2><button class="secondary" type="button" data-close>Close</button></div><form id="calendar-form">
@@ -146,13 +147,14 @@ $('route-form').onsubmit=attempt('route-status',async()=>{
 let triggers=[],targets=[],watched=null;
 async function loadFiles() {
   ({triggers,schedules:targets}=await api('/file-triggers'));
-  $('file-list').innerHTML=triggers.map((x,i)=>row(`${x.folder} · ${x.pattern}`,`Starts ${targets.find(t=>t.id===x.scheduleId)?.name||'a deleted schedule'}${x.enabled?'':' · switched off'}${x.lastFileUtc?` · last file ${new Date(x.lastFileUtc).toLocaleString()}`:x.enabled?' · no file yet':''}`,button('Edit','edit',i)+button('Delete','delete',i),x.problem||'')).join('')||'<p>No folder is watched yet.</p>';
+  $('file-list').innerHTML=triggers.map((x,i)=>row(`${x.folder} · ${x.pattern}`,`Starts ${targets.find(t=>t.id===x.scheduleId)?.name||'a deleted schedule'}${{Together:' once for all files',Complete:' when all files are there'}[x.mode]||' for every file'}${x.enabled?'':' · switched off'}${x.lastFileUtc?` · last file ${new Date(x.lastFileUtc).toLocaleString()}`:x.enabled?' · no file yet':''}`,button('Edit','edit',i)+button('Delete','delete',i),x.problem||'')).join('')||'<p>No folder is watched yet.</p>';
 }
 const fileHint=()=>{$('file-hint').hidden=targets.find(x=>x.id===$('file-schedule').value)?.usesFile??true;};$('file-schedule').onchange=fileHint;
+const modeHint=()=>{const mode=$('file-mode').value;$('file-mode-hint').textContent={Each:'',Together:'The schedule gets all files in one run. For its parameter choose "Arrived files: all names" or "all full paths".',Complete:'Write one name for each file, with ; between them. Use * for the part that changes, for example orders-*.csv;customers-*.csv;prices.xml. If one is missing, nothing starts.'}[mode];$('file-pattern').placeholder=mode==='Complete'?'orders-*.csv;customers-*.csv':'*.csv;*.txt';};$('file-mode').onchange=modeHint;
 function editFile(x=null) {
   if(!targets.length)return status('Add the schedule first. For "Repeat", choose "No timetable" if only the file should start it.',true);
   watched={id:x?.id??crypto.randomUUID(),revision:x?.revision??0};$('file-schedule').replaceChildren(...targets.map(t=>new Option(t.name,t.id)));$('file-schedule').value=x?.scheduleId??(targets.find(t=>t.usesFile)||targets[0]).id;fileHint();
-  $('file-folder').value=x?.folder||'';$('file-pattern').value=x?.pattern||'*';$('file-settle').value=x?.settleSeconds??10;$('file-existing').checked=!!x?.includeExisting;$('file-enabled').checked=x?.enabled??true;
+  $('file-folder').value=x?.folder||'';$('file-pattern').value=x?.pattern||'*';$('file-settle').value=x?.settleSeconds??10;$('file-mode').value=x?.mode||'Each';modeHint();$('file-existing').checked=!!x?.includeExisting;$('file-enabled').checked=x?.enabled??true;
   $('file-picker').hidden=true;say('file-status','');$('file-dialog').showModal();
 }
 async function browseFolder(at) {
@@ -165,7 +167,7 @@ $('file-picker').onclick=attempt('file-status',async e=>{const b=e.target.closes
 $('file-list').onclick=e=>{const b=e.target.closest('[data-do]');if(!b)return;const x=triggers[b.dataset.key];if(b.dataset.do==='edit')return editFile(x);
   if(confirm(`Stop watching ${x.folder}?`))act(async()=>{await api('/file-triggers/'+x.id,'DELETE');await reload();},'The folder is no longer watched.');};
 $('file-form').onsubmit=attempt('file-status',async()=>{
-  await api('/file-triggers/'+watched.id,'PUT',{definition:{scheduleId:$('file-schedule').value,folder:$('file-folder').value.trim(),pattern:$('file-pattern').value.trim(),settleSeconds:number('file-settle'),includeExisting:$('file-existing').checked,enabled:$('file-enabled').checked},revision:watched.revision});
+  await api('/file-triggers/'+watched.id,'PUT',{definition:{scheduleId:$('file-schedule').value,folder:$('file-folder').value.trim(),pattern:$('file-pattern').value.trim(),mode:$('file-mode').value,settleSeconds:number('file-settle'),includeExisting:$('file-existing').checked,enabled:$('file-enabled').checked},revision:watched.revision});
   $('file-dialog').close();await reload();status('Saved. New files in this folder start the schedule.');
 });
 

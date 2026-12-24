@@ -19,7 +19,7 @@ public enum ApplicationChange { Done, NotFound, Conflict, InUse, Configured, Ful
 public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> factory, IOptions<OperationOptions> options)
 {
     /// <summary>All definitions are sent to an isolated child in one message, so their number and size are limited.</summary>
-    public const int MaxApplications = 100, MaxDefinitionLength = 4000;
+    public const int MaxApplications = 100, MaxDefinitionLength = 6000;
     private static readonly string[] Shells = ["cmd", "command", "powershell", "pwsh", "wscript", "cscript", "mshta", "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh", "busybox"];
 
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")] private static partial Regex ApplicationName();
@@ -37,7 +37,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     {
         var all = new Dictionary<string, ApplicationDefinition>(options.Value.Applications, StringComparer.Ordinal);
         foreach (var record in await ListAsync(ct)) if (Read(record) is { } definition) all.TryAdd(record.Name, definition);
-        return new() { Connections = options.Value.Connections, Secrets = options.Value.Secrets, Applications = all, ApplicationFolders = options.Value.ApplicationFolders };
+        return new() { Connections = options.Value.Connections, Secrets = options.Value.Secrets, Applications = all, ApplicationFolders = options.Value.ApplicationFolders, VersionsFolder = options.Value.VersionsFolder };
     }
 
     public async Task<List<ApplicationRecord>> ListAsync(CancellationToken ct)
@@ -48,7 +48,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
 
     // The folder restriction also applies to definitions that were saved before it was configured.
     private ApplicationDefinition? Read(ApplicationRecord record) =>
-        JsonSerializer.Deserialize<ApplicationDefinition>(record.DefinitionJson, JsonSerializerOptions.Web) is { } definition && Permitted(definition.FileName) ? definition : null;
+        JsonSerializer.Deserialize<ApplicationDefinition>(record.DefinitionJson, JsonSerializerOptions.Web) is { } definition && Permitted(definition.FileName) && (definition.Trial is null || Permitted(definition.Trial.FileName)) ? definition : null;
 
     public bool Permitted(string path) => OperationOptions.Inside(options.Value.ApplicationFolders, path);
 
@@ -57,11 +57,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     {
         if (!ApplicationName().IsMatch(name)) return "Use letters, digits, '.', '-' and '_' in the name (at most 64)";
         if (x.FileName is null || x.WorkingDirectory is null || x.SettingsFile is null || x.Arguments is null || x.AllowedSettings is null || x.Environment is null || x.SecretSettings is null) return "The definition is incomplete";
-        if (!Path.IsPathFullyQualified(x.FileName) || x.FileName.Contains('\0') || !File.Exists(x.FileName)) return "The program was not found on this server, or Runner's account may not read it";
-        if (!Permitted(x.FileName)) return "Programs in this folder are not allowed (Operations:ApplicationFolders)";
-        // Batch files are run by cmd.exe, which interprets their arguments.
-        if (OperatingSystem.IsWindows() && !x.FileName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "Choose an .exe file";
-        if (Shells.Contains(Path.GetFileNameWithoutExtension(x.FileName), StringComparer.OrdinalIgnoreCase)) return "Command shells cannot be set up as an application";
+        if (ProgramProblem(x.FileName) is { } program) return program;
         if (x.WorkingDirectory.Length > 0 && (!Path.IsPathFullyQualified(x.WorkingDirectory) || !Directory.Exists(x.WorkingDirectory))) return "The working folder was not found on this server";
         if (x.Arguments.Length > 32 || x.Arguments.Any(a => a is null || a.Contains('\0'))) return "At most 32 fixed arguments are allowed";
         if (x.AllowedSettings.Length > 64 || x.AllowedSettings.Any(s => s is null || s.Length > 200 || !ApplicationCommands.SettingName().IsMatch(s.EndsWith(":*", StringComparison.Ordinal) ? s[..^2] : s)))
@@ -81,7 +77,27 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
             // The copy is removed after the run, and the file with it.
             if (x.SettingsFile.Length > 0 && !Path.IsPathFullyQualified(file)) return "Write the full path of the expected file: this application runs in a temporary copy of its folder";
         }
+        if (x.KeepVersions is not (null or KeepVersions.Button or KeepVersions.Automatic)) return "Choose what happens with the last working version";
+        if (x.Check is { } check && (string.IsNullOrWhiteSpace(check.Connection) || string.IsNullOrWhiteSpace(check.CommandText) || check.CommandText.Length > ResultCheck.MaxLength || check.CommandText.Contains('\0')))
+            return $"Choose a connection for the check of the result and write its SQL query, at most {ResultCheck.MaxLength} characters";
+        if (x.Trial is { } trial)
+        {
+            if (trial.Settings is null || trial.SecretSettings is null) return "The new version is incomplete";
+            if (ProgramProblem(trial.FileName) is { } wrong) return "New version: " + wrong;
+            if (Path.GetFullPath(trial.FileName) == Path.GetFullPath(x.FileName)) return "The new version must be in another folder than the installed one";
+            if (trial.Settings.Count > 32 || trial.Settings.Any(s => s.Key.Length > 200 || !ApplicationCommands.SettingName().IsMatch(s.Key) || s.Value is null || s.Value.Contains('\0'))) return "A setting of the new version is not valid, or there are more than 32";
+            if (trial.SecretSettings.Count > 32 || trial.SecretSettings.Any(s => s.Key.Length > 200 || !ApplicationCommands.SettingName().IsMatch(s.Key) || s.Value is null || !SecretReference().IsMatch(s.Value))) return "A stored value of the new version is not valid, or there are more than 32";
+        }
         return JsonSerializer.Serialize(x, JsonSerializerOptions.Web).Length > MaxDefinitionLength ? "The definition is too long" : null;
+    }
+
+    private string? ProgramProblem(string? file)
+    {
+        if (string.IsNullOrEmpty(file) || !Path.IsPathFullyQualified(file) || file.Contains('\0') || !File.Exists(file)) return "The program was not found on this server, or Runner's account may not read it";
+        if (!Permitted(file)) return "Programs in this folder are not allowed (Operations:ApplicationFolders)";
+        // Batch files are run by cmd.exe, which interprets their arguments.
+        if (OperatingSystem.IsWindows() && !file.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) return "Choose an .exe file";
+        return Shells.Contains(Path.GetFileNameWithoutExtension(file), StringComparer.OrdinalIgnoreCase) ? "Command shells cannot be set up as an application" : null;
     }
 
     /// <param name="revision">Zero creates the application; otherwise the revision that was edited.</param>

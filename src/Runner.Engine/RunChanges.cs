@@ -112,11 +112,10 @@ public static class ProgramFacts
 
     public static Dictionary<string, string> Collect(ApplicationDefinition definition, CancellationToken ct)
     {
-        var program = definition.FileName;
-        var working = string.IsNullOrEmpty(definition.WorkingDirectory) ? Path.GetDirectoryName(program)! : definition.WorkingDirectory;
+        var program = ProgramOf(definition);
+        var working = string.IsNullOrEmpty(definition.WorkingDirectory) ? Path.GetDirectoryName(definition.FileName)! : definition.WorkingDirectory;
         // Files named by the fixed arguments: a script, or the library that "dotnet" runs.
         var named = definition.Arguments.Where(x => x.Length > 0 && !x.StartsWith('-')).Select(x => Path.Combine(working, x)).Where(File.Exists).ToList();
-        if (Path.GetFileNameWithoutExtension(program).Equals("dotnet", StringComparison.OrdinalIgnoreCase) && named.Find(x => x.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) is { } library) program = library;
         var main = Path.GetFileName(program); var facts = new Dictionary<string, string>(StringComparer.Ordinal) { [RunFacts.Main] = main, [RunFacts.Setup] = RunFacts.Fingerprint(JsonSerializer.Serialize(definition)) };
         var folder = new DirectoryInfo(Path.GetDirectoryName(program)!);
         IEnumerable<FileInfo> files = [new(program), .. named.Select(x => new FileInfo(x))];
@@ -131,6 +130,14 @@ public static class ProgramFacts
         foreach (var path in new[] { program, Path.ChangeExtension(program, ".dll"), program + ".dll" })
             if (File.Exists(path) && FileVersionInfo.GetVersionInfo(path).FileVersion is { Length: > 0 } version) { facts[RunFacts.Version + main] = version.Trim(); break; }
         return facts;
+    }
+
+    /// <summary>The file that is the program: the library when the definition starts it with <c>dotnet</c>.</summary>
+    public static string ProgramOf(ApplicationDefinition definition)
+    {
+        if (!Path.GetFileNameWithoutExtension(definition.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase)) return definition.FileName;
+        var working = string.IsNullOrEmpty(definition.WorkingDirectory) ? Path.GetDirectoryName(definition.FileName)! : definition.WorkingDirectory;
+        return definition.Arguments.Where(x => x.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)).Select(x => Path.Combine(working, x)).FirstOrDefault(File.Exists) ?? definition.FileName;
     }
 
     private static bool Relevant(string name) => Path.GetExtension(name).ToLowerInvariant() switch
@@ -191,7 +198,7 @@ public sealed class RunChangesParticipant(RunMeasures measures) : IJobCompletion
         var planned = RunDates.Flatten(template);
         foreach (var (path, value) in RunDates.Flatten(job.Payload))
             // A date or file that changes with every run is expected to differ.
-            if (path != "packageVersion" && path.Length < 300) facts[RunFacts.Value + path] = planned.TryGetValue(path, out var text) && (RunDates.Any(text) || RunFiles.Any(text)) ? RunFacts.Fingerprint(text) : RunFacts.Fingerprint(value);
+            if (path != "packageVersion" && !(path == "version" && job.Type == ApplicationTrials.JobType) && path.Length < 300) facts[RunFacts.Value + path] = planned.TryGetValue(path, out var text) && (RunDates.Any(text) || RunFiles.Any(text)) ? RunFacts.Fingerprint(text) : RunFacts.Fingerprint(value);
         if (job.Type == "runner.database" && RunDates.Flatten(job.Payload).TryGetValue("connection", out var used)) uses.Add("connection/" + used.Trim('"'));
         foreach (var use in uses.Distinct())
         {

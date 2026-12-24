@@ -22,6 +22,7 @@ public sealed class ApplicationLog : IAsyncDisposable
     /// <summary>What the application did in this run: counts by name, and up to <see cref="UsualRuns.MaxWarnings"/> + 1 different warnings.</summary>
     public Dictionary<string, double> Measures { get; } = new() { [UsualRuns.LogLines] = 0, [UsualRuns.Warnings] = 0 };
     public Dictionary<string, string> Warnings { get; } = [];
+    public Dictionary<string, double> Counts() { lock (gate) return new(Measures); }
     public void Measure(string name, double value) { lock (gate) Measures[name] = value; }
 
     public ApplicationLog(Func<string, string, CancellationToken, Task>? write)

@@ -171,9 +171,9 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
     }
 
     private static Task<Guid?> ScheduleOfAsync(RunnerDb db, JobAlert alert, CancellationToken ct) => db.ScheduleRuns.Where(x => x.JobId == alert.JobId).Select(x => (Guid?)x.ScheduleId).FirstOrDefaultAsync(ct);
-    private static string Category(JobAlert alert) => alert.ErrorCode switch { ScheduleService.MissedCode => "missed", UsualRuns.Code => "unusual", _ => "failed" };
+    private static string Category(JobAlert alert) => alert.ErrorCode switch { ScheduleService.MissedCode => "missed", UsualRuns.Code => "unusual", RunForecast.Code => "late", ApplicationRuns.PreviousCode => "previous", _ => "failed" };
     private static bool Wants(AlertRouteDefinition x, JobAlert alert, Guid? schedule) =>
-        Category(alert) switch { "missed" => x.Missed, "unusual" => x.Unusual, _ => x.Failed } && (x.Schedules is null or [] || (schedule is { } id && x.Schedules.Contains(id)));
+        Category(alert) switch { "missed" or "late" => x.Missed, "unusual" => x.Unusual, _ => x.Failed } && (x.Schedules is null or [] || (schedule is { } id && x.Schedules.Contains(id)));
 
     public async Task<(AlertDelivery Delivery, AlertRoute Route, AlertMessage Message)?> ClaimAsync(DateTime now, CancellationToken ct)
     {
@@ -220,17 +220,20 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         var name = string.Concat((schedule?.Name ?? alert.JobType).Select(x => char.IsControl(x) ? ' ' : x));
         var zone = schedule is not null && TimeZoneInfo.TryFindSystemTimeZoneById(schedule.TimeZoneId, out var found) ? found : TimeZoneInfo.Utc;
         string Local(DateTime utc) => TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone).ToString("yyyy-MM-dd HH:mm", System.Globalization.CultureInfo.InvariantCulture);
-        var facts = new List<(string, string)>
-        {
+        List<(string, string)> facts =
+        [
             ("What happened", Category(alert) switch
             {
                 "missed" => "It had not finished successfully by its deadline" + (alert.JobId == Guid.Empty ? "; it was not started" : ""),
+                "late" => "The result will probably not be there in time",
+                "previous" => "The new version of the program failed, so its last working version did the work",
                 "unusual" => "It succeeded, but this run differs from the usual ones",
                 _ => "It failed and is not tried again. Reason: " + alert.ErrorCode
             }),
+            .. alert.Detail is { } detail ? new[] { ("Details", detail) } : [],
             ("When", $"{Local(alert.CreatedUtc)} ({zone.Id})"),
             ("Job type", alert.JobType)
-        };
+        ];
         if (changes is not null && Category(alert) == "failed")
         {
             facts.Add(("Last success", Local(changes.SinceUtc)));
@@ -238,7 +241,7 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         }
         if (alert.JobId != Guid.Empty) facts.Add(("Job", alert.JobId.ToString()));
         if (similar > 0) facts.Add(("Similar alerts", $"{similar} more since the last message"));
-        return new(Category(alert) switch { "missed" => $"{name} missed its deadline", "unusual" => $"{name}: unusual run", _ => $"{name} failed" }, facts,
+        return new(Category(alert) switch { "missed" => $"{name} missed its deadline", "unusual" => $"{name}: unusual run", "late" => $"{name} will be late", "previous" => $"{name} ran with its previous version", _ => $"{name} failed" }, facts,
             dashboard is null ? null : dashboard.TrimEnd('/') + (alert.JobId == Guid.Empty ? "/#schedules" : "/?job=" + alert.JobId));
     }
 }

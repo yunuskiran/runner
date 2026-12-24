@@ -63,6 +63,64 @@ Choose the schedule, the folder and the names to look for, for example `*.csv;*.
 
 `Operations__FileFolders__0` limits the folders that can be chosen; without it, the limit for programs (`Operations__ApplicationFolders__0`) applies.
 
+### Several files in one run
+
+**Start** decides how many runs the files cause:
+
+| Choice | What happens |
+|---|---|
+| Once for every file | One run per file, as described above |
+| Once for all files, when no more arrive | One run for all new files, as soon as none of them has changed for the waiting time. Choose that time longer than the pause between two files of one delivery. |
+| When all of these files are there | Write one name per file, for example `orders-*.csv;prices.csv`. The run starts when there is a new file for each name. If one is missing, nothing starts and the others wait. |
+
+The parameter **Arrived files: all names** hands over `a.csv;b.csv`, **all full paths** the same with the folder. **Arrived file** is the first one. One parameter holds about 4,000 characters; a longer list becomes several runs, and so do more than 1,000 files.
+
+## Check a result, and return to a version that worked
+
+Both are part of an application: **Set up applications → Edit**.
+
+### Ask the database whether the work was done
+
+![Check of a result](images/application-check.png)
+
+Some programs report success although nothing arrived. Under **When a run counts as failed**, choose a database connection and write a query:
+
+```sql
+SELECT COUNT(*) FROM Sales WHERE LoadedAt >= @started
+```
+
+- It runs after every run that ended well. No row, an empty value, `0` or `false` makes the run fail with `result_check_failed`, so that retries, alerts and follow-ups treat it like any other failure.
+- `@started` is the start of the run in UTC. A parameter of the run is available under its name with `_` for other characters: `Report:Day` is `@Report_Day`. The values are passed as parameters, never put into the text, and arrive as text.
+- A database that cannot be reached is asked three times. After that the run fails with `result_check_not_possible`; the program has done its work then, so look before you start it again.
+- Runner does not check what the query does. Use a login that may only read.
+
+### Keep the last working version
+
+![Run again with the last working version](images/previous-version.png)
+
+With **Keep the last working version**, Runner copies the program's folder after a successful run, and notices by its files when a new version has been installed. It keeps the two last versions that worked.
+
+- **Yes · a failed run gets a button**: the details of a failed job offer **Run again with the last working version**. Operators can use it.
+- **Yes · and use it at once**: if a version that has never worked fails, Runner starts the last working one for the same run. The run then succeeds and raises the alert `ran_previous_version`, because the new version still needs a repair. A version that worked before is not replaced: its problem lies elsewhere. A run that was stopped by its time limit is not repeated either.
+
+The program is started a second time then, so choose this only if repeating a run that broke off does no harm. The installed files are never changed. The whole folder is copied with its settings files; folders above 512 MB or 20,000 files are not kept, and the job log says so. Files elsewhere, and changes that the new version made to a database, are not undone.
+
+The copies are in `data/versions` below Runner's working folder (`Operations__VersionsFolder`) and can be read by Runner's account only. Each server keeps its own, unless they share that folder.
+
+### Try a new version first
+
+![A new version beside the installed one](images/application-trial.png)
+
+Put the new version into another folder and choose it under **Try a new version first**. After every successful run Runner starts it with the same parameters and compares both.
+
+![What the new version did differently](images/application-compare.png)
+
+**Compare** in the list of applications shows the last 20 comparisons: exit code, output, number of SQL commands, HTTP requests, warnings and log lines, and a clearly different duration. Times, durations and GUIDs in the output are not compared, and only the first 8,192 characters are. Counts are known only when Runner collects the log messages of both.
+
+- **The new version really does its work.** Give it a connection to a test database and another output folder as its own values.
+- It runs as a job of its own after the real run, never delays it and cannot make it fail. Whatever it does wrong is shown as a difference and raises no alert.
+- **Use the new version from now on** replaces the installed one and ends the comparison. The values that were only for the trial are dropped.
+
 ## Notice when Runner itself stops
 
 Runner cannot report that it is down. Use a monitoring service that expects regular calls ("heartbeat" or "dead man's switch", for example healthchecks.io, Uptime Kuma or Better Stack), paste the address it gives you, and set the same interval there. Runner calls it only while a server is working and can reach the database, so the calls also stop when the database is gone. One server of a cluster calls; if it fails, another takes over.

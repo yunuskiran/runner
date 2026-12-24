@@ -23,27 +23,10 @@ public sealed class ApplicationCopy : IDisposable
         var copy = new ApplicationCopy(source, folder);
         try
         {
-            long bytes = 0; var files = 0;
-            CopyFolder(source, folder);
+            CopyFolder(source, folder, folder, ct);
             try { Edit(Path.Combine(folder, Path.GetRelativePath(source, file)), settings); }
             catch (Exception e) when (e is JsonException or System.Xml.XmlException or InvalidOperationException) { throw new JobExecutionException("application_settings_file_invalid"); }
             return copy;
-
-            void CopyFolder(string from, string to)
-            {
-                foreach (var item in new DirectoryInfo(from).EnumerateFiles())
-                {
-                    ct.ThrowIfCancellationRequested();
-                    if (++files > MaxFiles || (bytes += item.Length) > MaxBytes) throw new JobExecutionException("application_folder_too_large");
-                    var target = Path.Combine(to, item.Name);
-                    item.CopyTo(target); File.SetAttributes(target, File.GetAttributes(target) & ~FileAttributes.ReadOnly);
-                }
-                foreach (var item in new DirectoryInfo(from).EnumerateDirectories())
-                {
-                    if (item.Attributes.HasFlag(FileAttributes.ReparsePoint)) continue; // a link could lead outside or in a circle
-                    CopyFolder(item.FullName, Directory.CreateDirectory(Path.Combine(to, item.Name)).FullName);
-                }
-            }
         }
         catch (Exception e)
         {
@@ -53,7 +36,28 @@ public sealed class ApplicationCopy : IDisposable
         }
     }
 
-    private static bool Within(string folder, string path) => path.StartsWith(folder + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
+    /// <param name="except">A folder that is not copied: where the copies are, in case it lies inside the source.</param>
+    internal static void CopyFolder(string source, string target, string except, CancellationToken ct)
+    {
+        long bytes = 0; var files = 0; Copy(source, target);
+        void Copy(string from, string to)
+        {
+            foreach (var item in new DirectoryInfo(from).EnumerateFiles())
+            {
+                ct.ThrowIfCancellationRequested();
+                if (++files > MaxFiles || (bytes += item.Length) > MaxBytes) throw new JobExecutionException("application_folder_too_large");
+                var file = Path.Combine(to, item.Name);
+                item.CopyTo(file); File.SetAttributes(file, File.GetAttributes(file) & ~FileAttributes.ReadOnly);
+            }
+            foreach (var item in new DirectoryInfo(from).EnumerateDirectories())
+            {
+                if (item.Attributes.HasFlag(FileAttributes.ReparsePoint) || item.FullName == except) continue; // a link could lead outside or in a circle
+                Copy(item.FullName, Directory.CreateDirectory(Path.Combine(to, item.Name)).FullName);
+            }
+        }
+    }
+
+    internal static bool Within(string folder, string path) => path.StartsWith(folder + Path.DirectorySeparatorChar, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     /// <summary>A path inside the installed folder becomes the same path inside the copy; anything else is returned unchanged.</summary>
     public string Relocate(string value) => Path.IsPathFullyQualified(value) && !value.Contains('\0') && Path.GetFullPath(value) is var path && Within(source, path) ? Path.Combine(Folder, Path.GetRelativePath(source, path)) : value;

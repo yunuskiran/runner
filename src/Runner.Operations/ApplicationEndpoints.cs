@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Globalization;
 using System.Text;
+using System.Text.Json.Nodes;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
@@ -9,10 +10,12 @@ using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Http.Features;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Routing;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Options;
 using Runner.Engine;
 namespace Runner.Operations;
 
+public sealed record AcceptTrial(int Revision);
 public sealed record SaveApplication(ApplicationDefinition Definition, int Revision = 0);
 
 /// <summary>Admin-only setup: choose a program on the server, see the names of its settings and store the definition.</summary>
@@ -26,7 +29,7 @@ public static class ApplicationEndpoints
         group.MapGet("/", async (ApplicationCatalog catalog, IOptions<OperationOptions> options, CancellationToken ct) => new
         {
             configured = options.Value.Applications.Keys.Order(StringComparer.Ordinal),
-            applications = (await catalog.ListAsync(ct)).Select(x => new { x.Name, x.Revision, definition = JsonSerializer.Deserialize<JsonElement>(x.DefinitionJson), installed = Installed(x.DefinitionJson) })
+            applications = (await catalog.ListAsync(ct)).Select(x => new { x.Name, x.Revision, definition = JsonSerializer.Deserialize<JsonElement>(x.DefinitionJson), installed = Installed(x.DefinitionJson), kept = Kept(x, options.Value) })
         });
         group.MapGet("/browse", (string? path, ApplicationCatalog catalog, IOptions<OperationOptions> options) =>
         {
@@ -54,8 +57,50 @@ public static class ApplicationEndpoints
             http.Items["RunnerAudit"] = new { application = name, action = input.Revision == 0 ? "create" : "edit", input.Revision };
             return Result(await catalog.SaveAsync(name, input.Definition, input.Revision, clock.UtcNow, ct));
         });
-        group.MapDelete("/{name}", async (string name, ApplicationCatalog catalog, CancellationToken ct) => Result(await catalog.DeleteAsync(name, ProcessJobHandler.JobType, ct)));
+        group.MapDelete("/{name}", async (string name, ApplicationCatalog catalog, IOptions<OperationOptions> options, CancellationToken ct) =>
+        {
+            var change = await catalog.DeleteAsync(name, ProcessJobHandler.JobType, ct);
+            if (change == ApplicationChange.Done) new ApplicationVersions(options.Value, name).Clear();
+            return Result(change);
+        });
+        group.MapGet("/{name}/trials", async (string name, ApplicationTrials trials, CancellationToken ct) => await trials.ListAsync(name, ct));
+        // The comparison was good: the new version becomes the installed one, and nothing is compared any more.
+        group.MapPost("/{name}/trials/accept", async (string name, AcceptTrial input, ApplicationCatalog catalog, ClusterClock clock, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { application = name, action = "use-new-version", input.Revision };
+            if (await catalog.FindAsync(name, ct) is not { Trial: { } trial } current) return Results.Conflict(new { error = "No new version is being tried" });
+            var next = ApplicationVersions.Move(current, Path.GetDirectoryName(current.FileName)!, Path.GetDirectoryName(trial.FileName)!);
+            next.FileName = trial.FileName; next.Trial = null;
+            return catalog.Problem(name, next) is { } error ? Results.BadRequest(new { error }) : Result(await catalog.SaveAsync(name, next, input.Revision, clock.UtcNow, ct));
+        });
     }
+
+    /// <summary>For operators: a failed job of an application can run again with the version that worked before. Shows no paths.</summary>
+    public static void MapPreviousVersions(this RouteGroupBuilder api)
+    {
+        api.MapGet("/jobs/{id:guid}/previous-version", async (Guid id, IDbContextFactory<RunnerDb> factory, ApplicationCatalog catalog, IOptions<OperationOptions> options, CancellationToken ct) =>
+        {
+            var kept = await PreviousAsync(id, factory, catalog, options.Value, ct);
+            return new { available = kept is not null, version = kept?.Version, workedUtc = kept?.WorkedUtc };
+        });
+        api.MapPost("/jobs/{id:guid}/previous-version", async (Guid id, IDbContextFactory<RunnerDb> factory, ApplicationCatalog catalog, IOptions<OperationOptions> options, BulkRetryService retries, ClusterClock clock, HttpContext http, CancellationToken ct) =>
+        {
+            http.Items["RunnerAudit"] = new { job = id, action = "retry-with-previous-version" };
+            if (await PreviousAsync(id, factory, catalog, options.Value, ct) is null) return Results.Conflict(new { error = "This job has not failed, or no earlier version of its program is kept on this server" });
+            return await retries.RetryAsync(id, payload => { var json = JsonNode.Parse(payload)!; json["version"] = ProcessRequest.Previous; return json.ToJsonString(RunDates.Readable); }, clock.UtcNow, ct) ? Results.Accepted() : Results.Conflict();
+        }).RequireRateLimiting("submission");
+    }
+
+    private static async Task<KeptVersion?> PreviousAsync(Guid id, IDbContextFactory<RunnerDb> factory, ApplicationCatalog catalog, OperationOptions options, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        var payload = await db.Jobs.AsNoTracking().Where(x => x.Id == id && x.Type == ProcessJobHandler.JobType && x.State == JobState.DeadLetter).Select(x => x.Payload).SingleOrDefaultAsync(ct);
+        if (payload is null || JsonSerializer.Deserialize<ProcessRequest>(payload, JsonSerializerOptions.Web) is not { Version: null, TrialOf: null } request || await catalog.FindAsync(request.Application, ct) is not { KeepVersions: not null } definition) return null;
+        return await Task.Run(() => new ApplicationVersions(options, request.Application).Previous(ApplicationCommands.Identity(definition, ct)), ct);
+    }
+
+    private static object[] Kept(ApplicationRecord record, OperationOptions options) => JsonSerializer.Deserialize<ApplicationDefinition>(record.DefinitionJson, JsonSerializerOptions.Web)!.KeepVersions is null ? []
+        : [.. new ApplicationVersions(options, record.Name).List().Select(x => new { x.Version, x.WorkedUtc })];
 
     private static IResult Result(ApplicationChange change) => change switch
     {

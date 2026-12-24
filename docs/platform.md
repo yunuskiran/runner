@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies core versions 2–7 and 13–18 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13–19 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -191,7 +191,7 @@ An administrator chooses a folder and a schedule under [Set up](set-up.md#start-
 
 ![Runs started by files](images/file-runs.png)
 
-To hand the file to the application, choose **Arrived file** instead of **Fixed value** next to a parameter. The stored text is `{file:path}`, `{file:name}`, `{file:stem}` (name without extension) or `{file:folder}`; it also works in extra arguments and in other job types, but not inside an SQL command, only in its parameters. A schedule that uses it has no timetable and cannot be started by hand, because there would be no file.
+To hand the file to the application, choose **Arrived file** instead of **Fixed value** next to a parameter. The stored text is `{file:path}`, `{file:name}`, `{file:stem}` (name without extension) or `{file:folder}`; it also works in extra arguments and in other job types, but not inside an SQL command, only in its parameters. A schedule that uses it has no timetable and cannot be started by hand, because there would be no file. When [several files start one run](set-up.md#several-files-in-one-run), `{file:names}` and `{file:paths}` hold all of them with `;` in between; a follow-up schedule receives them too.
 
 ### Maintenance
 
@@ -211,6 +211,20 @@ At most 31 days each. Planning and ending need the Operator role and are audited
 `deadlineSeconds` (60–86400) raises one `schedule_missed` alert when a due run has not **succeeded** within that time, whether it failed, is still waiting, or was never dispatched. Alerts use the normal inbox and webhook outbox; the body carries `scheduleId`. Only the elected scheduler node checks deadlines. If no node runs at all, nobody can raise the alert, so also set up an [outside monitor](set-up.md#notice-when-runner-itself-stops).
 
 Schedule advancement and the pinned job insert remain one transaction; competing/stale schedulers use compare-and-swap. Cron is calculated only for due schedules. There are no per-schedule timers, polling loops or persisted tick rows. Schedule dispatch resolution also includes `Runner__SchedulerSeconds` (default 5 seconds) and worker discovery latency.
+
+### Warn before a result is late
+
+**Result needed by** (`readyBy`, `HH:mm` in the schedule's time zone) warns while there is still time. Runner adds up the usual duration of everything that has to happen before the result is there, also of the schedules that [start this one](#start-another-schedule-when-one-ends):
+
+> Nightly report will be late. Expected at 06:25, needed by 06:00. Not finished yet: "Load orders", "Nightly report" (usually 40 min together)
+
+- Set it on the last schedule of a chain. The first one may have a timetable, or start with a file; before it is due, nothing is late.
+- The usual duration is the median of the last 20 successful runs, with their retries. At least three are needed for every schedule on the way; until then Runner says nothing.
+- A run that takes longer than usual, jobs that wait for a free slot, retries and [maintenance](#maintenance) move the expected time. If a schedule on the way fails for good, the warning says that the result will not come.
+- There is one `will_be_late` alert for each day. Recipients who chose missed runs get it. It is an estimate: the result may still be in time.
+- A file or another start that never happens cannot be estimated. For that, use the [alert when a run is missed](#alert-when-a-run-is-missed) or a schedule with a timetable.
+
+The elected scheduler looks once a minute while a result is expected and at most every 15 minutes otherwise. The expected time is shown when you open the schedule.
 
 ### Warn about unusual runs
 

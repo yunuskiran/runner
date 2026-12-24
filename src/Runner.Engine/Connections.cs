@@ -282,7 +282,8 @@ public sealed partial class ConnectionCatalog(IOptions<OperationOptions> operati
         {
             var reference = (kind == ConnectionKinds.Secret ? "secret/" : "connection/") + name;
             foreach (var json in await db.Applications.AsNoTracking().Select(x => x.DefinitionJson).ToListAsync(ct))
-                if (JsonSerializer.Deserialize<ApplicationDefinition>(json, JsonSerializerOptions.Web)!.SecretSettings.ContainsValue(reference)) return ConnectionChange.InUse;
+                if (JsonSerializer.Deserialize<ApplicationDefinition>(json, JsonSerializerOptions.Web)! is var application && (application.SecretSettings.ContainsValue(reference) ||
+                    application.Trial?.SecretSettings.ContainsValue(reference) == true || (kind == ConnectionKinds.Database && application.Check?.Connection == name))) return ConnectionChange.InUse;
         }
         if (kind == ConnectionKinds.Database)
             foreach (var payload in await db.Schedules.AsNoTracking().Where(x => x.Type == "runner.database").Select(x => x.Payload).ToListAsync(ct))

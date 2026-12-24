@@ -20,13 +20,14 @@ $('process-operation').innerHTML=`<div class="section-title"><h3>Run an applicat
 <div class="form-row"><label>If the previous run has not finished<select id="process-overlap"><option value="Skip">Leave the next run out</option><option value="Wait">Start it when the previous one ends</option><option value="Allow">Start it anyway</option></select></label><label>Holiday calendar<select id="process-calendar" data-calendars><option value="">None</option></select></label></div>
 <div class="form-row"><label>When it succeeds, start<select id="process-success" data-schedules><option value="">Nothing</option></select></label><label>When it fails for good, start<select id="process-failure" data-schedules><option value="">Nothing</option></select></label></div>
 <p id="process-monthnote" hidden>Months without this day are skipped.</p>
-<div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label></div>
+<div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label><label>Result needed by · optional, warns before it is late<input id="process-ready" type="time"></label></div>
 <label class="check"><input id="process-unusual" type="checkbox" checked> Warn about unusual runs, for example one that ends much too early</label>
 <button id="process-schedule" class="secondary" type="button">Add schedule with these parameters</button></details>
 <p>Parameters are stored with the job and visible to everyone who can open it: do not enter passwords here. The output appears in the job log while the application runs.</p>`;
 $('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog"><div class="section-title"><h2>Applications</h2><button id="application-close" class="secondary" type="button">Close</button></div><p id="application-status" role="status"></p>
 <div id="application-overview"><div id="application-list"></div><div class="form-row"><button id="application-add" type="button">Add an application</button><button id="application-import" class="secondary" type="button">Import from Windows Task Scheduler</button></div></div>
 <div id="application-picker" hidden><h3>Choose the program</h3><p id="picker-where"></p><div class="picker-path"><input id="picker-path" aria-label="Folder" spellcheck="false"><button id="picker-go" class="secondary" type="button">Open folder</button></div><div id="picker-list"></div><button id="picker-back" class="secondary" type="button">Back</button></div>
+<div id="application-trials" hidden><h3>Compare the new version</h3><p id="trials-about"></p><div id="trials-list"></div><div class="form-row"><button id="trials-accept" type="button">Use the new version from now on</button><button id="trials-back" class="secondary" type="button">Back</button></div></div>
 <div id="application-tasks" hidden><h3>Import from Windows Task Scheduler</h3><p>In Task Scheduler, right-click a task and choose <strong>Export…</strong>. For all tasks at once, run this in PowerShell on the server and choose the file:</p><pre>schtasks /query /xml ONE | Out-File tasks.xml</pre>
 <label>Exported file<input id="import-file" type="file" accept=".xml,text/xml" multiple></label>
 <div id="import-found" hidden><p id="import-summary"></p><div id="import-list"></div><label>Time zone of the timetables<input id="import-zone" maxlength="120"></label>
@@ -35,7 +36,12 @@ $('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog">
 <label>Name in Runner<input id="application-name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]*" title="Letters, digits, dot, minus and underscore" required></label>
 <fieldset><legend>Parameters that can be set for each run</legend><input id="application-search" type="search" placeholder="Filter settings" aria-label="Filter settings"><div id="application-settings"></div><div class="picker-path"><input id="application-extra" placeholder="Another setting, for example Report:Day" aria-label="Another setting"><button id="application-extra-add" class="secondary" type="button">Add</button></div></fieldset>
 <fieldset><legend>Passwords and connections</legend><p>Runner gives these to the application at every start. They are stored encrypted under "Set up" and never shown in jobs or logs.</p><datalist id="application-setting-names"></datalist><div id="application-secrets"></div><button id="application-secret-add" class="secondary" type="button">Add a stored value</button></fieldset>
-<fieldset><legend>When a run counts as failed</legend><p>A run always fails when the program reports an error with its exit code. These rules also catch programs that do not.</p><label>It writes one of these texts · one per line<textarea id="application-fail" rows="2" spellcheck="false" placeholder="ERROR"></textarea></label><label>It does not write one of these files · one per line, * for the part that changes<textarea id="application-files" rows="2" spellcheck="false" placeholder="D:\\Reports\\report-*.xlsx"></textarea></label></fieldset>
+<fieldset><legend>When a run counts as failed</legend><p>A run always fails when the program reports an error with its exit code. These rules also catch programs that do not.</p><label>It writes one of these texts · one per line<textarea id="application-fail" rows="2" spellcheck="false" placeholder="ERROR"></textarea></label><label>It does not write one of these files · one per line, * for the part that changes<textarea id="application-files" rows="2" spellcheck="false" placeholder="D:\\Reports\\report-*.xlsx"></textarea></label>
+<label>The database does not confirm the result<select id="application-check"></select></label><div id="application-check-box" hidden><label>SQL query · nothing, 0 or an empty value means failed<textarea id="application-check-sql" rows="3" maxlength="2000" spellcheck="false" placeholder="SELECT COUNT(*) FROM Sales WHERE LoadedAt >= @started"></textarea></label><p id="application-check-names"></p></div></fieldset>
+<fieldset><legend>When a new version does not work</legend><label>Keep the last working version<select id="application-keep"><option value="">No</option><option value="Button">Yes · a failed run gets a button to run with it</option><option value="Automatic">Yes · and use it at once when a new version fails</option></select></label><p id="application-keep-note" hidden></p></fieldset>
+<fieldset><legend>Try a new version first</legend><p>After every successful run, Runner starts the new version with the same parameters and shows what is different.</p><label>New version<span class="picker-path"><input id="trial-file" readonly placeholder="Not used"><button id="trial-choose" class="secondary" type="button">Choose</button><button id="trial-clear" class="text" type="button">Stop trying</button></span></label>
+<div id="trial-box" hidden><p class="missed">The new version really does the work a second time. Give it a test database and another output folder here.</p><label>Other values for the new version · one "Setting=value" per line<textarea id="trial-settings" rows="2" spellcheck="false" placeholder="Report:Output=D:\\Test"></textarea></label><div id="trial-secrets"></div><button id="trial-secret-add" class="secondary" type="button">Add a stored value</button>
+<label class="check"><input id="trial-sure" type="checkbox"> The new version may do its work in addition to the real run</label></div></fieldset>
 <label>How the application receives them<select id="application-method"></select></label>
 <label class="check"><input id="application-attach" type="checkbox"> Collect its log messages and trace (.NET 6 or later)</label>
 <details><summary>More options</summary><label class="check"><input id="application-additional" type="checkbox"> Allow extra command-line arguments for each run</label><label>Fixed command-line arguments · one per line<textarea id="application-arguments" rows="3" spellcheck="false"></textarea></label><label>Environment variables · one "NAME=value" per line, not for passwords<textarea id="application-environment" rows="3" spellcheck="false" placeholder="DOTNET_ENVIRONMENT=Production"></textarea></label><label>Working folder · empty uses the program's folder<input id="application-folder" spellcheck="false"></label></details>
@@ -134,13 +140,26 @@ document.addEventListener('runner:schedule-detail',e=>{
 const setup={revision:0,settings:new Map(),file:'',secrets:new Set()};
 const say=(text,error=false)=>{$('application-status').textContent=text;$('application-status').className=error?'missed':'';};
 const attempt=fn=>async e=>{e?.preventDefault();try{say('');await fn(e);}catch(error){say(error.message,true);}};
-const view=name=>{for(const id of ['overview','picker','tasks','form'])$('application-'+id).hidden=id!==name;};
+const view=name=>{for(const id of ['overview','picker','trials','tasks','form'])$('application-'+id).hidden=id!==name;};
+const keptText=x=>`${x.version||'version'} (worked ${new Date(x.workedUtc).toLocaleString()})`;
 let applications=[],pickerReturn='overview';
 async function overview() {
   const all=await api('/applications');applications=all.applications;view('overview');
-  $('application-list').innerHTML=applications.map(a=>`<div class="package-item"><div><strong>${esc(a.name)}</strong><small>${esc(a.definition.fileName)}</small>${a.installed?'':'<small class="missed">The program was not found on this server</small>'}</div><div><button class="text" type="button" data-application="${esc(a.name)}">Edit</button><button class="text" type="button" data-application="${esc(a.name)}" data-remove>Delete</button></div></div>`).join('')
+  $('application-list').innerHTML=applications.map(a=>`<div class="package-item"><div><strong>${esc(a.name)}</strong><small>${esc(a.definition.fileName)}</small>${a.installed?'':'<small class="missed">The program was not found on this server</small>'}${a.kept.length?`<small>Kept on this server: ${esc(a.kept.map(keptText).join(' · '))}</small>`:''}</div><div>${a.definition.trial?`<button class="text" type="button" data-application="${esc(a.name)}" data-trials>Compare</button>`:''}<button class="text" type="button" data-application="${esc(a.name)}">Edit</button><button class="text" type="button" data-application="${esc(a.name)}" data-remove>Delete</button></div></div>`).join('')
     +all.configured.map(name=>`<div class="package-item"><div><strong>${esc(name)}</strong><small>Defined in Runner's configuration</small></div></div>`).join('')||'<p>No applications yet.</p>';
 }
+// ---- What the new version did differently ----
+let compared=null;
+async function compare(a) {
+  const trials=await api(`/applications/${encodeURIComponent(a.name)}/trials`);compared=a;view('trials');
+  const done=trials.filter(x=>x.differences),same=done.filter(x=>!x.differences.length).length;
+  $('trials-about').textContent=`${a.name} · new version ${a.definition.trial.fileName}. ${done.length?`Compared ${done.length} ${done.length===1?'run':'runs'}: ${same} the same, ${done.length-same} different.`:'Nothing has been compared yet. It starts after the next successful run.'}`;
+  $('trials-list').innerHTML=trials.map(x=>`<div class="package-item"><div><strong>${esc(new Date(x.createdUtc).toLocaleString())}</strong>${!x.differences?`<small${x.problem?' class="missed"':''}>${esc(x.problem?'Could not be compared: '+x.problem:'Not finished yet')}</small>`:x.differences.length?x.differences.map(d=>`<small class="missed">${esc(d)}</small>`).join(''):'<small>✓ No difference</small>'}</div></div>`).join('');
+}
+$('trials-back').onclick=attempt(overview);
+$('trials-accept').onclick=attempt(async()=>{if(!confirm(`Start ${compared.definition.trial.fileName} for ${compared.name} from now on?`))return;
+  await api(`/applications/${encodeURIComponent(compared.name)}/trials/accept`,'POST',{revision:compared.revision});await loadResources();await overview();say(`${compared.name} now runs the new version.`);});
+
 async function browse(path) {
   const found=await api('/applications/browse?path='+encodeURIComponent(path));view('picker');
   $('picker-path').value=found.path;$('picker-where').textContent=`Files on the server ${found.server}. On a cluster, the program must be at the same place on every server.`;
@@ -160,15 +179,24 @@ function drawSettings() {
 }
 // Stored values: which setting receives which secret or database connection.
 let stored=[];
-function secretRow(name='',reference='') {
+function secretRow(name='',reference='',list='application-secrets') {
   const setting=element('input',{value:name,placeholder:'Setting, for example ConnectionStrings:Main'});setting.setAttribute('list','application-setting-names');setting.setAttribute('aria-label','Setting');
   const value=element('select');value.setAttribute('aria-label','Stored value');value.append(new Option('Choose…',''),...stored.map(x=>new Option(x.text,x.reference)));
   if(reference&&!stored.some(x=>x.reference===reference))value.append(new Option(reference+' · missing',reference));value.value=reference;
   const remove=element('button',{type:'button',className:'text',textContent:'Remove'}),row=element('div',{className:'secret-row'},setting,value,remove);remove.onclick=()=>row.remove();
-  $('application-secrets').append(row);
+  $(list).append(row);
 }
-const secretSettings=()=>Object.fromEntries([...$('application-secrets').children].map(row=>[row.querySelector('input').value.trim(),row.querySelector('select').value]).filter(x=>x[0]||x[1]).map(x=>{if(!x[0]||!x[1])throw Error('Choose both the setting and its stored value.');return x;}));
-$('application-secret-add').onclick=attempt(()=>{if(!stored.length)throw Error('Nothing is stored yet. Add a secret value or a database connection under "Set up" first.');secretRow();});
+const secretSettings=(list='application-secrets')=>Object.fromEntries([...$(list).children].map(row=>[row.querySelector('input').value.trim(),row.querySelector('select').value]).filter(x=>x[0]||x[1]).map(x=>{if(!x[0]||!x[1])throw Error('Choose both the setting and its stored value.');return x;}));
+const addSecret=list=>attempt(()=>{if(!stored.length)throw Error('Nothing is stored yet. Add a secret value or a database connection under "Set up" first.');secretRow('','',list);});
+$('application-secret-add').onclick=addSecret('application-secrets');$('trial-secret-add').onclick=addSecret('trial-secrets');
+// The names a query of the result check may use for the parameters of the run.
+const drawCheck=()=>{$('application-check-box').hidden=!$('application-check').value;
+  const names=[...setup.settings].filter(x=>x[1]&&!x[0].endsWith(':*')).map(x=>'@'+x[0].replace(/[^A-Za-z0-9_]/g,'_'));
+  $('application-check-names').textContent=`@started is the start of the run in UTC.${names.length?` Parameters of the run: ${names.join(', ')}. Use only those that every run sets.`:''}`;};
+$('application-check').onchange=drawCheck;
+const drawTrial=()=>{const on=!!setup.trial;$('trial-file').value=setup.trial;$('trial-box').hidden=!on;$('trial-clear').hidden=!on;$('trial-sure').required=on;};
+$('trial-choose').onclick=attempt(()=>{pickerReturn='trial';return browse((setup.trial||setup.file).replace(/[\\/][^\\/]*$/,'')||'/');});
+$('trial-clear').onclick=()=>{setup.trial='';$('trial-settings').value='';$('trial-secrets').replaceChildren();drawTrial();};
 async function edit(file,name='',definition=null,revision=0) {
   const all=await api('/connections'),names=[...all.connections,...all.configured];
   stored=[...names.filter(x=>x.kind==='secret').map(x=>({text:'Secret '+x.name,reference:'secret/'+x.name})),...names.filter(x=>x.kind==='database').map(x=>({text:'Connection '+x.name,reference:'connection/'+x.name}))];
@@ -187,13 +215,21 @@ async function edit(file,name='',definition=null,revision=0) {
   $('application-additional').checked=!!definition?.allowAdditionalArguments;$('application-arguments').value=(definition?.arguments||[]).join('\n');
   $('application-environment').value=Object.entries(definition?.environment||{}).map(x=>x.join('=')).join('\n');$('application-folder').value=definition?.workingDirectory||'';
   $('application-fail').value=(definition?.failOnOutput||[]).join('\n');$('application-files').value=(definition?.requiredFiles||[]).join('\n');
+  $('application-check').replaceChildren(new Option('Not used',''),...names.filter(x=>x.kind==='database').map(x=>new Option('Ask the database '+x.name,x.name)));
+  const check=definition?.check;if(check&&![...$('application-check').options].some(x=>x.value===check.connection))$('application-check').append(new Option(check.connection+' · missing',check.connection));
+  $('application-check').value=check?.connection||'';$('application-check-sql').value=check?.commandText||'';drawCheck();
+  $('application-keep').value=definition?.keepVersions||'';const kept=applications.find(x=>x.name===name)?.kept||[];$('application-keep-note').hidden=!kept.length;$('application-keep-note').textContent='Kept on this server: '+kept.map(keptText).join(' · ');
+  setup.trial=definition?.trial?.fileName||'';$('trial-settings').value=Object.entries(definition?.trial?.settings||{}).map(x=>x.join('=')).join('\n');$('trial-secrets').replaceChildren();
+  for(const [setting,reference] of Object.entries(definition?.trial?.secretSettings||{}))secretRow(setting,reference,'trial-secrets');$('trial-sure').checked=!!setup.trial;drawTrial();
   $('application-search').value='';drawSettings();$('application-setting-names').replaceChildren(...[...setup.settings.keys()].map(x=>element('option',{value:x})));
   $('application-secrets').replaceChildren();for(const [setting,reference] of Object.entries(definition?.secretSettings||{}))secretRow(setting,reference);view('form');
 }
 const rules=id=>{const all=lines($(id).value).map(x=>x.trim()).filter(Boolean);return all.length?all:null;};
 const editing=()=>({secretSettings:secretSettings(),fileName:setup.file,workingDirectory:$('application-folder').value.trim(),arguments:lines($('application-arguments').value),allowAdditionalArguments:$('application-additional').checked,
   environment:Object.fromEntries(pairs($('application-environment').value)),allowedSettings:[...setup.settings].filter(x=>x[1]&&!Object.keys(secretSettings()).some(y=>y.toLowerCase()===x[0].toLowerCase())).map(x=>x[0]),attach:$('application-attach').checked,settingsFile:$('application-method').value,
-  failOnOutput:rules('application-fail'),requiredFiles:rules('application-files')});
+  failOnOutput:rules('application-fail'),requiredFiles:rules('application-files'),keepVersions:$('application-keep').value||null,
+  check:$('application-check').value?{connection:$('application-check').value,commandText:$('application-check-sql').value.trim()}:null,
+  trial:setup.trial?{fileName:setup.trial,settings:Object.fromEntries(pairs($('trial-settings').value)),secretSettings:secretSettings('trial-secrets')}:null});
 $('application-setup').onclick=()=>act(async()=>{say('');await overview();$('application-dialog').showModal();},'Applications loaded.');
 $('application-close').onclick=()=>$('application-dialog').close();
 $('application-add').onclick=attempt(()=>{Object.assign(setup,{revision:0,file:''});pickerReturn='overview';return browse('');});
@@ -246,20 +282,31 @@ $('import-run').onclick=attempt(async()=>{
 $('application-change').onclick=attempt(()=>{pickerReturn='form';return browse(setup.file.replace(/[\\/][^\\/]*$/,'')||'/');});
 $('picker-go').onclick=attempt(()=>browse($('picker-path').value.trim()));
 $('picker-path').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('picker-go').click();}};
-$('picker-back').onclick=()=>view(pickerReturn);$('application-cancel').onclick=attempt(overview);
+$('picker-back').onclick=()=>view(pickerReturn==='trial'?'form':pickerReturn);$('application-cancel').onclick=attempt(overview);
 $('picker-list').onclick=attempt(e=>{const b=e.target.closest('button');if(!b)return;
   if('folder' in b.dataset)return browse(b.dataset.folder);
+  if(pickerReturn==='trial'){if(b.dataset.program===setup.file)throw Error('This is the installed version. Choose the program in the folder of the new version.');setup.trial=b.dataset.program;$('trial-sure').checked=false;drawTrial();return view('form');}
   return pickerReturn==='form'?edit(b.dataset.program,$('application-name').value,editing(),setup.revision):edit(b.dataset.program);});
-$('application-search').oninput=drawSettings;$('application-settings').onchange=e=>setup.settings.set(e.target.value,e.target.checked);
+$('application-search').oninput=drawSettings;$('application-settings').onchange=e=>{setup.settings.set(e.target.value,e.target.checked);drawCheck();};
 $('application-extra-add').onclick=attempt(()=>{const name=$('application-extra').value.trim();if(!/^[A-Za-z0-9_][A-Za-z0-9_.\-]*(:[A-Za-z0-9_][A-Za-z0-9_.\-]*)*(:\*)?$/.test(name))throw Error('Write the setting as Section:Name.');setup.settings.set(name,true);$('application-extra').value='';$('application-search').value='';drawSettings();});
 $('application-extra').onkeydown=e=>{if(e.key==='Enter'){e.preventDefault();$('application-extra-add').click();}};
 $('application-list').onclick=attempt(async e=>{const b=e.target.closest('[data-application]');if(!b)return;const a=applications.find(x=>x.name===b.dataset.application);
+  if('trials' in b.dataset)return compare(a);
   if(!('remove' in b.dataset))return edit(a.definition.fileName,a.name,a.definition,a.revision);
   if(!confirm(`Remove ${a.name} from Runner? The program itself stays on the server.`))return;
   await api('/applications/'+encodeURIComponent(a.name),'DELETE');await loadResources();await overview();});
 $('application-form').onsubmit=attempt(async()=>{const name=$('application-name').value;
   await api('/applications/'+encodeURIComponent(name),'PUT',{revision:setup.revision,definition:editing()});
   await loadResources(name);$('application-dialog').close();status(`${name} is ready. Fill in its parameters and run it.`);});
+
+// ---- A failed run of an application: start it again with the version that worked before ----
+document.addEventListener('runner:job-detail',async e=>{
+  const job=e.detail;if(job.type!=='runner.process'||job.state!=='DeadLetter')return;
+  const kept=await api(`/jobs/${job.id}/previous-version`).catch(()=>null);if(!kept?.available||!$('job-detail').open||!$('job-detail-content').textContent.includes(job.id))return;
+  const start=element('button',{type:'button',id:'run-previous',textContent:'Run again with the last working version'});
+  start.onclick=()=>act(async()=>{await api(`/jobs/${job.id}/previous-version`,'POST');$('job-detail').close();},'The run starts again with the last working version.');
+  $('job-extra').replaceChildren(element('p',{textContent:`Runner still has ${kept.version?'version '+kept.version:'an earlier version'}, which last worked ${new Date(kept.workedUtc).toLocaleString()}.`}),start);$('job-extra').hidden=false;applyPermissions();
+});
 
 // Without the dates the fields still work, as fixed values.
 const loadResources=select=>Promise.all([api('/resources'),loadRunDates().catch(()=>{})]).then(([r])=>{

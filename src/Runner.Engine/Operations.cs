@@ -17,6 +17,8 @@ public sealed class OperationOptions
     public Dictionary<string, string> Secrets { get; set; } = new(StringComparer.Ordinal);
     /// <summary>Folders in which administrators may choose programs in the dashboard. Empty allows every folder.</summary>
     public string[] ApplicationFolders { get; set; } = [];
+    /// <summary>Where the last working versions of programs are kept. Several servers can share one folder.</summary>
+    public string VersionsFolder { get; set; } = "data/versions";
     /// <summary>Folders that may be watched for arriving files. Empty means the same as <see cref="ApplicationFolders"/>.</summary>
     public string[] FileFolders { get; set; } = [];
 

@@ -17,6 +17,10 @@ The eight requested areas now have implementations and automated validation path
 | What changed | Compares files, parameters, setup, stored values and server of a failed run with the last success. | Comparison, file and three-provider store tests and browser check. |
 | Follow-ups and files | Start another schedule after success or failure; start a schedule for every complete new file in a folder. | Three-provider store tests with competing nodes and browser check. |
 | Maintenance, daily summary | Time windows in which nothing starts; one message a day about yesterday and today. | Three-provider store tests and browser check. |
+| Warning before a result is late | Adds up the usual durations of a chain and warns once before the needed time. | Three-provider store tests and browser check. |
+| Files that belong together | One run for all files of a delivery, or when a set is complete. | Three-provider store tests with competing nodes and browser check. |
+| Versions of an application | Keeps the last working version for a button or an automatic restart; compares a new version with the installed one. | Tests with real programs, three-provider store tests and browser check. |
+| Check of a result | A query that must confirm every successful run. | PostgreSQL and SQL Server tests. |
 | Success rules | Output texts and expected files decide whether an application failed. | Tests with a real application and browser check. |
 | Job search/bulk retry | Filters by state, type, queue and time; bounded bulk retry. | Three-provider tests and browser check. |
 | Plugin payload forms | Optional manifest `payloadSchema`: dashboard form plus server-side validation when a version is pinned. | Schema tests and package browser check. |

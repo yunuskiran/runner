@@ -3,7 +3,7 @@ namespace Runner.Engine;
 
 public static class Admission
 {
-    private static readonly string[] ReservedPrefixes = ["schedule:", "dbqueue:", "runner-flow:", "runner-hook:"];
+    private static readonly string[] ReservedPrefixes = ["schedule:", "dbqueue:", "runner-flow:", "runner-hook:", ApplicationTrials.KeyPrefix];
     /// <summary>Keys that Runner assigns itself. A caller that took one could block a schedule, a queue delivery, a webhook or a child flow.</summary>
     public static bool ReservedKey(string? key) => key is not null && ReservedPrefixes.Any(x => key.StartsWith(x, StringComparison.Ordinal));
 

@@ -127,7 +127,12 @@ public sealed class RunMeasures
     private readonly ConcurrentDictionary<Guid, Attempt> attempts = new();
 
     public void Begin(Job job) { if (UsualRuns.ScheduleOf(job) is not null && job.LeaseToken is { } token) attempts[token] = new(); }
-    public void End(Job job) { if (job.LeaseToken is { } token) attempts.TryRemove(token, out _); }
+    public void End(Job job) { if (job.LeaseToken is { } token) { attempts.TryRemove(token, out _); notes.TryRemove(token, out _); } }
+
+    private readonly ConcurrentDictionary<Guid, string> notes = new();
+    /// <summary>What <see cref="ApplicationRuns"/> has to report when this attempt succeeds; also for jobs without a schedule.</summary>
+    internal void Note(Job job, string text) { if (job.LeaseToken is { } token) notes[token] = text; }
+    internal string? NoteOf(Job job) => job.LeaseToken is { } token ? notes.GetValueOrDefault(token) : null;
     public bool Has(Job job) => job.LeaseToken is { } token && attempts.ContainsKey(token);
 
     /// <summary>Counts a log entry of the job itself.</summary>
@@ -156,6 +161,8 @@ public sealed class RunMeasures
         if (job.LeaseToken is not { } token || !attempts.TryGetValue(token, out var attempt)) return;
         lock (attempt)
         {
+            // Another version was started in the same attempt: the files of the first one do not count.
+            if (facts.ContainsKey(RunFacts.Main)) attempt.Facts.Clear();
             foreach (var (name, value) in facts) if (attempt.Facts.ContainsKey(name) || attempt.Facts.Count < RunFacts.MaxFacts) attempt.Facts[name] = value;
             if (attempt.Uses.Count < 100) attempt.Uses.AddRange(uses);
         }
