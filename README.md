@@ -143,7 +143,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13–18 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–19 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -456,7 +456,8 @@ Limits and points to check:
 
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
 - While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
-- Success is decided by the exit code. For an application that returns 0 although something went wrong, add rules under **Set up applications → When a run counts as failed**: a text in its output such as `ERROR` (upper and lower case count), or a file that the run has to write ([picture](docs/images/application-rules.png)). The errors are `output_shows_failure` and `expected_file_missing`; the job log names the rule. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these.
+- Success is decided by the exit code. For an application that returns 0 although something went wrong, add rules under **Set up applications → When a run counts as failed**: a text in its output such as `ERROR` (upper and lower case count), or a file that the run has to write ([picture](docs/images/application-rules.png)). The errors are `output_shows_failure` and `expected_file_missing`; the job log names the rule. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these. A query can also [ask the database whether the work was done](docs/set-up.md#ask-the-database-whether-the-work-was-done).
+- Runner can [keep the last working version](docs/set-up.md#keep-the-last-working-version) and [try a new one beside the installed one](docs/set-up.md#try-a-new-version-first).
 - A schedule can [start another one](docs/platform.md#start-another-schedule-when-one-ends) after success or failure, and an [arriving file](docs/platform.md#start-when-a-file-arrives) can start a schedule.
 - A parameter can hold a [date that changes with the day](docs/platform.md#dates-that-change-with-the-day), such as yesterday, and a [range of days can run again](docs/platform.md#run-a-range-of-days-again).
 - When a scheduled run fails, the job details say [what changed since it last worked](docs/platform.md#what-changed-since-it-last-worked): program version, settings file, parameters or server.
@@ -642,6 +643,8 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | POST | `/api/jobs` | Enqueue a job |
 | POST | `/api/jobs/{id}/cancel` | Request cooperative cancellation |
 | POST | `/api/jobs/{id}/retry` | Reset and requeue a dead-letter or cancelled job |
+| GET / POST | `/api/jobs/{id}/previous-version` | Whether an earlier version of the application is kept; run the failed job again with it |
+| GET / POST | `/api/applications/{name}/trials`, `…/trials/accept` | Comparisons of a new version with the installed one; use the new one (Admin) |
 | POST | `/api/jobs/bulk-retry` | Requeue up to 1,000 dead-letter or cancelled jobs matching the same filter, oldest first; returns `processed`, `remaining` and `queueDeliveries` |
 | GET | `/api/connections` | Stored connections without secrets, and configured names (Admin) |
 | PUT / DELETE | `/api/connections/{kind}/{name}` | Save or remove a connection; kinds: `database`, `mail`, `http`, `secret`, `heartbeat` (Admin) |
@@ -680,6 +683,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Operations__Applications__<name>__FileName` | Allowlisted absolute executable path |
 | `Operations__ApplicationFolders__0` | Folder in which administrators may choose programs in the dashboard; empty allows all |
 | `Operations__FileFolders__0` | Folder below which administrators may choose folders to watch for files; empty applies the limit for programs |
+| `Operations__VersionsFolder` | Where the last working versions of applications are kept (`data/versions`) |
 | `Operations__Applications__<name>__AllowedSettings__0` | Configuration key a job may set (`Report:Day`, or `Report:*` for a section) |
 | `Operations__Applications__<name>__Attach` | Load the startup hook into a .NET 6+ application (`false`) |
 | `Operations__Applications__<name>__SettingsFile` | File edited in a temporary copy, for applications that read only a file |

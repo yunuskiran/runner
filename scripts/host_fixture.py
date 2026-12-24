@@ -21,7 +21,7 @@ class Hosts:
             Security__KeyDirectory=self.tmp.name+'/'+name+'/keys',Storage__Provider=self.provider,Storage__ConnectionString=self.connection,
             Storage__Initialize='true',Runner__InstanceName=name,Runner__Concurrency='4',Runner__PollMilliseconds='100',Runner__MaxIdlePollSeconds='1',
             Runner__NodeHeartbeatSeconds='1',Runner__SchedulerSeconds='1',Runner__LeaseSeconds='10',Runner__HeartbeatSeconds='2',
-            Scripting__Enabled='true',Packages__CacheDirectory=self.tmp.name+'/'+name+'/packages')
+            Scripting__Enabled='true',Packages__CacheDirectory=self.tmp.name+'/'+name+'/packages',Operations__VersionsFolder=self.tmp.name+'/'+name+'/versions')
         env.update(settings)
         log=open(self.tmp.name+'/'+name+'.log','w+')
         process=subprocess.Popen([DOTNET,str(HOST)],cwd=CWD,env=env,stdout=log,stderr=log)

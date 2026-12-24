@@ -38,7 +38,7 @@ public static class OperationEndpoints
         {
             await using var db = await factory.CreateDbContextAsync(ct);
             return await db.Alerts.AsNoTracking().OrderByDescending(x => x.CreatedUtc).Skip(Math.Clamp(page ?? 0, 0, 10000) * 50).Take(50)
-                .Select(x => new { x.Id, x.JobId, x.JobType, x.ErrorCode, x.CreatedUtc, x.Acknowledged, x.DeliveryState, x.DeliveryAttempts }).ToListAsync(ct);
+                .Select(x => new { x.Id, x.JobId, x.JobType, x.ErrorCode, x.Detail, Schedule = db.Schedules.Where(s => s.Id == x.ScheduleId).Select(s => s.Name).FirstOrDefault(), x.CreatedUtc, x.Acknowledged, x.DeliveryState, x.DeliveryAttempts }).ToListAsync(ct);
         });
         api.MapPost("/alerts/{id:guid}/acknowledge", async (Guid id, IDbContextFactory<RunnerDb> factory, CancellationToken ct) =>
         {

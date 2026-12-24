@@ -88,6 +88,8 @@ public sealed partial class StoreTests
         public string Write(string name, string text = "x", int age = 0) { var file = System.IO.Path.Combine(Path, name); File.WriteAllText(file, text); File.SetLastWriteTimeUtc(file, new DateTime(2026, 12, 1, 0, 0, 0, DateTimeKind.Utc).AddMinutes(age)); return file; }
         public void Dispose() => Directory.Delete(Path, true);
     }
+    /// <summary>Competing nodes may collide in the database; the next look repeats what one of them did not finish.</summary>
+    private static async Task<int> Attempt(Func<Task<int>> look) { try { return await look(); } catch (Exception e) when (e is DbUpdateException or System.Data.Common.DbException or InvalidOperationException) { return 0; } }
     private async Task<int> Look(FileTriggerService files, Guid id, DateTime at)
     { await using var db = factory.CreateDbContext(); return await files.ScanAsync(await db.FileTriggers.AsNoTracking().SingleAsync(x => x.Id == id), at, default); }
 
@@ -112,7 +114,6 @@ public sealed partial class StoreTests
         File.Delete(path); Assert.Equal(0, await Look(files, id, now.AddMinutes(30))); folder.Write("orders.csv", "ab", 1); foreach (var minute in new[] { 31, 32 }) Assert.Equal(0, await Look(files, id, now.AddMinutes(minute)));
         folder.Write("orders.csv", "next", 2); Assert.Equal(0, await Look(files, id, now.AddMinutes(33))); Assert.Equal(1, await Look(files, id, now.AddMinutes(34)));
 
-        async Task<int> Attempt(Func<Task<int>> look) { try { return await look(); } catch (Exception e) when (e is DbUpdateException or System.Data.Common.DbException or InvalidOperationException) { return 0; } }
     }
 
     [Fact] public async Task Files_run_one_after_the_other_in_their_order_unless_runs_may_overlap()

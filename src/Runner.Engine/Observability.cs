@@ -41,6 +41,8 @@ public sealed class JobAlert
     public Guid? ScheduleId { get; set; }
     public string JobType { get; set; } = "";
     public string ErrorCode { get; set; } = "";
+    /// <summary>One sentence with names, versions and times; null when the code says enough.</summary>
+    public string? Detail { get; set; }
     public DateTime CreatedUtc { get; set; }
     public bool Acknowledged { get; set; }
     /// <summary>The alert has been given to the recipients set up in the dashboard (see <see cref="AlertRoute"/>).</summary>

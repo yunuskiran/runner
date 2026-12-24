@@ -65,6 +65,8 @@ public sealed class Schedule
     public Guid? OnSuccessId { get; set; }
     /// <summary>The schedule that starts when a run of this one fails for good.</summary>
     public Guid? OnFailureId { get; set; }
+    /// <summary>Local time (<c>HH:mm</c>) by which the result is needed; <see cref="RunForecast"/> warns before it is late.</summary>
+    public string? ReadyBy { get; set; }
     [System.Text.Json.Serialization.JsonIgnore, System.ComponentModel.DataAnnotations.Schema.NotMapped] public bool HasFollowUp => OnSuccessId is not null || OnFailureId is not null;
     public int Revision { get; set; }
 }
@@ -102,6 +104,8 @@ public sealed class ScheduleRun
     public Guid? CauseId { get; set; }
     /// <summary>Full path of the file that arrived; follow-ups receive it as well.</summary>
     public string? InputFile { get; set; }
+    /// <summary>Names of all files as JSON when several started this run together; <see cref="InputFile"/> is the first of them.</summary>
+    public string? InputFiles { get; set; }
     /// <summary>When the job has ended, the schedule may start another one. Cleared together with that decision.</summary>
     public bool Follow { get; set; }
 }
@@ -135,6 +139,7 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<MaintenanceWindow> MaintenanceWindows => Set<MaintenanceWindow>();
     public DbSet<FileTrigger> FileTriggers => Set<FileTrigger>();
     public DbSet<FileArrival> FileArrivals => Set<FileArrival>();
+    public DbSet<ScheduleForecast> ScheduleForecasts => Set<ScheduleForecast>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
@@ -218,6 +223,11 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<MaintenanceWindow>().Property(x => x.Note).HasMaxLength(200);
         b.Entity<MaintenanceWindow>().HasIndex(x => x.ToUtc);
         b.Entity<FileTrigger>().HasIndex(x => x.ScheduleId);
+        b.Entity<FileTrigger>().Property(x => x.Mode).HasMaxLength(16);
+        b.Entity<Schedule>().Property(x => x.ReadyBy).HasMaxLength(5);
+        b.Entity<ScheduleForecast>().HasKey(x => x.ScheduleId);
+        b.Entity<ScheduleForecast>().Property(x => x.ScheduleId).ValueGeneratedNever();
+        b.Entity<ScheduleForecast>().HasIndex(x => x.CheckUtc);
         b.Entity<FileArrival>().HasKey(x => new { x.TriggerId, x.Name });
         b.Entity<FileArrival>().Property(x => x.Name).HasMaxLength(FileArrival.MaxName);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });

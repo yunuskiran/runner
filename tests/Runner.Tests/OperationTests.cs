@@ -81,7 +81,7 @@ public sealed class OperationTests
     [Fact] public async Task Process_nonzero_exit_is_centralized_failure()
     {
         var log = new List<string>();
-        var handler = new ProcessJobHandler(Apps("/usr/bin/python3", ["-c", "import sys;print('business output');sys.exit(7)"]));
+        var handler = new ProcessJobHandler(Apps("/usr/bin/python3", ["-c", "import sys;print('business output');sys.exit(7)"]), null!, null!, null!);
         var context = new JobContext(Guid.NewGuid(), "{\"application\":\"test\"}", 1)
         { WriteLogAsync = (_, message, _) => { log.Add(message); return Task.CompletedTask; } };
         var e = await Assert.ThrowsAsync<JobExecutionException>(() => handler.ExecuteAsync(context, default));

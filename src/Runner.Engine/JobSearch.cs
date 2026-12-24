@@ -55,6 +55,23 @@ public sealed class BulkRetryService(IDbContextFactory<RunnerDb> factory, IOptio
         return new(processed, remaining, await matching.CountAsync(ct) - remaining);
     }
 
+    /// <summary>Starts one DeadLetter or Cancelled job again.</summary>
+    /// <param name="change">Changes the payload of the job for good, for example to run an earlier version of its program.</param>
+    public async Task<bool> RetryAsync(Guid id, Func<string, string>? change, DateTime now, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await Admission.LockAsync(db, ct);
+        if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct) ||
+            await db.Jobs.AsNoTracking().Where(x => x.Id == id && (x.State == JobState.DeadLetter || x.State == JobState.Cancelled)).Select(x => new { x.State, x.Payload }).SingleOrDefaultAsync(ct) is not { } job) return false;
+        var blocked = await db.JobDependencies.AnyAsync(d => d.JobId == id && db.Jobs.Any(p => p.Id == d.DependsOnJobId && p.State != JobState.Succeeded), ct);
+        if (await ResetAsync(db, job.State, [id], blocked ? JobState.Blocked : JobState.Pending, now, ct) == 0) return false;
+        if (change is not null) { var payload = change(job.Payload); await db.Jobs.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.Payload, payload), ct); }
+        await ScheduleService.FollowAgainAsync(db, [id], ct);
+        await tx.CommitAsync(ct);
+        return true;
+    }
+
     private static async Task<int> ResetAsync(RunnerDb db, JobState from, Guid[] ids, JobState to, DateTime now, CancellationToken ct) => ids.Length == 0 ? 0 :
         await db.Jobs.Where(x => ids.Contains(x.Id) && x.State == from)
             .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, to).SetProperty(x => x.Attempts, 0).SetProperty(x => x.AvailableUtc, now)

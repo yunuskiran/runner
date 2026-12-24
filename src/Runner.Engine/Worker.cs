@@ -67,6 +67,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                     var dispatched = work.Schedules ? await store.DispatchSchedulesAsync(now, ct) : 0;
                     // After dispatch, so only occurrences that really could not start count as stuck.
                     if (work.Schedules || work.Deadlines) await schedules.CheckDeadlinesAsync(now, ct);
+                    if (work.Forecasts) await schedules.CheckForecastsAsync(now, ct);
                     if (work.Workflows) dispatched += await workflows.AdvanceAsync(now, ct);
                     if (work.Recovery) await store.RecoverAsync(now, ct);
                     if (work.Files && files is not null) await files.BeatAsync(now, ct);

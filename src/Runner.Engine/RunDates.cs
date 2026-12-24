@@ -24,7 +24,7 @@ public static partial class RunDates
     private const string Marker = "{date:";
     // SQL text stays as written; dates reach a command as parameters.
     private const string SqlText = "commandText";
-    internal static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    public static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     [GeneratedRegex(@"\{date:([^{}|]*)(?:\|([^{}|]*))?\}")] private static partial Regex Token();
     [GeneratedRegex(@"^today-(\d{1,4})$")] private static partial Regex DaysBefore();

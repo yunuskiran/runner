@@ -68,6 +68,8 @@ builder.Services.AddScoped<Runner.Contracts.IJobHandler>(s => s.GetRequiredServi
 HostModules.Register(builder);
 builder.Services.AddSingleton<RunMeasures>(); builder.Services.AddSingleton<IHostOperation, RunMeasureOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, UsualRunParticipant>();
 builder.Services.AddSingleton<IHostOperation, RunFactsOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, RunChangesParticipant>();
+builder.Services.AddSingleton<ApplicationRuns>(); builder.Services.AddSingleton<IHostOperation>(s => s.GetRequiredService<ApplicationRuns>()); builder.Services.AddSingleton<IJobCompletionParticipant>(s => s.GetRequiredService<ApplicationRuns>());
+builder.Services.AddSingleton<ApplicationTrials>();
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
 builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<FileTriggerService>(); builder.Services.AddSingleton<MaintenanceService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
@@ -109,7 +111,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13–18 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–19 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -286,21 +288,8 @@ api.MapPost("/jobs/{id:guid}/cancel", async (Guid id, CancellationToken ct) =>
         .ExecuteUpdateAsync(s => s.SetProperty(x => x.CancellationRequested, true), ct);
     return n == 1 ? Results.Accepted() : Results.Conflict();
 });
-api.MapPost("/jobs/{id:guid}/retry", async (Guid id, CancellationToken ct) =>
-{
-    await using var db = await factory.CreateDbContextAsync(ct);
-    await using var tx = await db.Database.BeginTransactionAsync(ct);
-    await Admission.LockAsync(db, ct);
-    if (!await Admission.HasCapacityAsync(db, 1, app.Configuration.GetValue("Runner:MaxPendingJobs", 100000), ct)) return Results.Conflict();
-    var blocked = await db.JobDependencies.AnyAsync(d => d.JobId == id && db.Jobs.Any(p => p.Id == d.DependsOnJobId && p.State != JobState.Succeeded), ct);
-    var n = await db.Jobs.Where(x => x.Id == id && (x.State == JobState.DeadLetter || x.State == JobState.Cancelled))
-        .ExecuteUpdateAsync(s => s.SetProperty(x => x.State, blocked ? JobState.Blocked : JobState.Pending).SetProperty(x => x.Attempts, 0)
-            .SetProperty(x => x.AvailableUtc, clock.UtcNow).SetProperty(x => x.FinishedUtc, (DateTime?)null)
-            .SetProperty(x => x.CancellationRequested, false).SetProperty(x => x.ResultJson, (string?)null).SetProperty(x => x.ErrorCode, (string?)null), ct);
-    if (n == 1) await ScheduleService.FollowAgainAsync(db, [id], ct);
-    await tx.CommitAsync(ct);
-    return n == 1 ? Results.Accepted() : Results.Conflict();
-});
+api.MapPost("/jobs/{id:guid}/retry", async (Guid id, BulkRetryService retries, CancellationToken ct) =>
+    await retries.RetryAsync(id, null, clock.UtcNow, ct) ? Results.Accepted() : Results.Conflict());
 // Resolve at startup to fail early on missing handlers or duplicate job type names.
 _ = app.Services.GetRequiredService<HandlerCatalog>();
 await app.RunAsync();

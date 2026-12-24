@@ -55,7 +55,7 @@ public sealed partial class StoreTests
         Assert.NotNull(Problem(_ => { }, "../x")); Assert.NotNull(Problem(x => x.FileName = "printf")); Assert.NotNull(Problem(x => x.FileName = "/missing/app"));
         Assert.NotNull(Problem(x => x.FileName = "/bin/sh")); Assert.NotNull(Problem(x => x.AllowedSettings = ["*"])); Assert.NotNull(Problem(x => x.AllowedSettings = ["A=B"]));
         Assert.NotNull(Problem(x => x.SettingsFile = "../../etc/passwd")); Assert.NotNull(Problem(x => x.WorkingDirectory = "/missing")); Assert.NotNull(Problem(x => x.Arguments = null!));
-        Assert.NotNull(Problem(x => x.Environment["A=B"] = "x")); Assert.NotNull(Problem(x => x.Arguments = [new string('x', 5000)]));
+        Assert.NotNull(Problem(x => x.Environment["A=B"] = "x")); Assert.NotNull(Problem(x => x.Arguments = [new string('x', ApplicationCatalog.MaxDefinitionLength)]));
     }
 
     [Fact] public async Task Schedule_attempts_apply_to_dispatched_and_manual_jobs()

@@ -35,13 +35,43 @@ public sealed class ApplicationDefinition
     /// <summary>The run failed when it did not write these files; <c>*</c> and <c>?</c> work in the name. Relative to the working folder.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string[]? RequiredFiles { get; set; }
+    /// <summary>A query that must confirm the result of every successful run.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ResultCheck? Check { get; set; }
+    /// <summary>One of <see cref="Runner.Engine.KeepVersions"/>; null keeps nothing.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? KeepVersions { get; set; }
+    /// <summary>A new version that runs after the installed one, to compare them.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public ApplicationTrial? Trial { get; set; }
 }
 
-/// <param name="Settings">Configuration values for this run, limited to the application's <see cref="ApplicationDefinition.AllowedSettings"/>.</param>
-public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300, Dictionary<string, JsonElement>? Settings = null);
-public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
+/// <summary>
+/// The run failed when this query returns nothing, or its first value is empty, 0 or false. <c>@started</c> is the start of the
+/// run (UTC); a parameter of the run is available under its name with <c>_</c> for other characters, for example <c>@Report_Day</c>.
+/// </summary>
+public sealed class ResultCheck
+{
+    public const int MaxLength = 2000;
+    public string Connection { get; set; } = "";
+    public string CommandText { get; set; } = "";
+}
 
-public sealed partial class ApplicationCommands(IOptions<OperationOptions> options, ApplicationCatalog? catalog = null, ConnectionCatalog? connections = null)
+/// <param name="Version"><see cref="Previous"/> or null for the installed version.</param>
+/// <param name="TrialOf">Set by Runner only: the job that this run of the new version is compared with.</param>
+/// <param name="Settings">Configuration values for this run, limited to the application's <see cref="ApplicationDefinition.AllowedSettings"/>.</param>
+public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300, Dictionary<string, JsonElement>? Settings = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] string? Version = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] Guid? TrialOf = null)
+{
+    /// <summary>The value of <see cref="Version"/> that means the last working version instead of the installed one.</summary>
+    public const string Previous = "previous";
+}
+public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] double? Milliseconds = null,
+    [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, double>? Measures = null);
+
+public sealed partial class ApplicationCommands(IOptions<OperationOptions> options, ApplicationCatalog? catalog = null, ConnectionCatalog? connections = null, DatabaseCommands? database = null)
 {
     private const int MaxHookLine = 256 * 1024;
     public static string HookPath => Path.Combine(AppContext.BaseDirectory, "hooks", "Runner.AppHook.dll");
@@ -51,12 +81,12 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     private async Task<ApplicationDefinition?> FindAsync(string? name, CancellationToken ct) => name is null ? null :
         options.Value.Applications.GetValueOrDefault(name) ?? (catalog is null ? null : await catalog.FindAsync(name, ct));
 
-    public async Task<bool> IsValidAsync(ProcessRequest? request, CancellationToken ct) => IsValid(request, await FindAsync(request?.Application, ct));
+    public async Task<bool> IsValidAsync(ProcessRequest? request, CancellationToken ct) => request?.TrialOf is null && IsValid(request, await FindAsync(request?.Application, ct));
 
     public static bool IsValid(ProcessRequest? request, ApplicationDefinition? application) => request is not null && application is not null &&
         Path.IsPathFullyQualified(application.FileName) &&
         (string.IsNullOrEmpty(application.WorkingDirectory) || Path.IsPathFullyQualified(application.WorkingDirectory)) &&
-        request.TimeoutSeconds is >= 1 and <= 86400 &&
+        request.Version is null or ProcessRequest.Previous && request.TimeoutSeconds is >= 1 and <= 86400 &&
         ((request.Arguments?.Length ?? 0) == 0 || application.AllowAdditionalArguments) &&
         (request.Arguments?.Length ?? 0) <= 32 && (request.Arguments?.All(a => a is not null && a.Length <= 4096 && !a.Contains('\0')) ?? true) &&
         (request.Settings?.Count ?? 0) <= 64 && (request.Settings?.All(x => Allowed(application, x.Key) && Text(x.Value) is { Length: <= 4096 } value && !value.Contains('\0')) ?? true) &&
@@ -78,26 +108,129 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     public Task<ProcessResult> RunAsync(string application, string[]? arguments = null, CancellationToken cancellationToken = default) =>
         RunAsync(new ProcessRequest(application, arguments), cancellationToken);
 
-    public Task<ProcessResult> RunAsync(ProcessRequest request, CancellationToken ct) => RunAsync(request, null, null, ct);
+    public async Task<ProcessResult> RunAsync(ProcessRequest request, CancellationToken ct)
+    {
+        var definition = await FindAsync(request.Application, ct);
+        if (definition is null || !IsValid(request, definition)) throw new JobExecutionException("invalid_application_operation");
+        return await RunAsync(definition, request, null, null, ct);
+    }
 
-    /// <summary>Runs the application and sends its output to the job log while it runs.</summary>
+    /// <summary>Runs the application and sends its output to the job log while it runs. Its rules, the check of its result and its kept versions apply.</summary>
     public async Task<ProcessResult> ExecuteAsync(ProcessRequest request, JobContext context, CancellationToken ct)
     {
-        await using var log = new ApplicationLog(context.WriteLogAsync);
-        Task facts = Task.CompletedTask;
-        ProcessResult result;
-        // Read while the application runs, so that nothing waits for it.
-        try { result = await RunAsync(request, log, definition => facts = Task.Run(() => ReportFactsAsync(definition, context, ct), CancellationToken.None), ct); }
-        finally { try { await facts.WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { } }
-        // The application's own rules matter where it says that everything went well.
-        var broken = result.ExitCode == 0 ? log.Broken : null;
-        if (broken is not null) log.Add("Error", broken.Value.Text);
-        await log.DisposeAsync();
-        await ReportAsync(log, context, ct);
-        if (result.ExitCode != 0) throw new JobExecutionException("process_exit_" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
-        if (broken is not null) throw new JobExecutionException(broken.Value.Code);
-        return result;
+        var installed = await FindAsync(request.Application, ct);
+        if (installed is null || !IsValid(request, installed)) throw new JobExecutionException("invalid_application_operation");
+        var versions = installed.KeepVersions is null ? null : new ApplicationVersions(options.Value, request.Application);
+        if (request.Version == ProcessRequest.Previous)
+        {
+            var kept = versions?.Previous(Identity(installed, ct)) ?? throw new JobExecutionException("previous_version_not_kept");
+            await SayAsync(context, "Information", $"Running {kept.Title} instead of the installed one", ct);
+            return await FinishAsync(await AttemptAsync(versions.Use(installed, kept), request, context, ct), context, ct);
+        }
+        var run = await AttemptAsync(installed, request, context, ct);
+        // A version that worked before has another problem, which its predecessor would have too.
+        if (run.Code is { } code && installed.KeepVersions == KeepVersions.Automatic && Broken(code) && run.Facts is { } facts && ApplicationVersions.Identity(facts) is var id &&
+            versions!.Previous(id) is { } before && versions.List().TrueForAll(x => x.Id != id))
+        {
+            var failed = facts.FirstOrDefault(x => x.Key.StartsWith(RunFacts.Version, StringComparison.Ordinal)).Value;
+            var detail = $"The new version{(failed is null ? "" : " " + failed)} failed with {code}; {before.Title} did the work";
+            await SayAsync(context, "Warning", $"The installed version is new and failed with {code}. Trying {before.Title}", ct);
+            var second = await AttemptAsync(versions.Use(installed, before), request, context, ct);
+            // When both fail, the cause lies elsewhere and the installed version's error is the one to look at.
+            if (second.Code is null)
+            {
+                if (context.InvokeHostAsync is { } invoke) await invoke(ApplicationRuns.OperationName, JsonSerializer.Serialize(new ApplicationRuns.Request(detail), JsonSerializerOptions.Web), ct);
+                return await FinishAsync(second, context, ct);
+            }
+        }
+        if (run.Code is null && versions is not null && run.Facts is { } worked)
+            try { if (await Task.Run(() => versions.Keep(installed, worked, DateTime.UtcNow, ct), ct) is { } said) await SayAsync(context, "Information", said, ct); }
+            // The application has finished its work; a full disk must not make Runner repeat it.
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or RunnerOperationException) { await SayAsync(context, "Warning", "This version could not be kept: " + e.GetType().Name, ct); }
+        return await FinishAsync(run, context, ct);
     }
+
+    /// <summary>Runs the new version of an application with the values of a real run. Only the outcome matters: nothing is kept, checked or reported.</summary>
+    /// <returns>No result when the program did not come to an end.</returns>
+    public async Task<(ProcessResult? Result, string? Code)> TryAsync(ProcessRequest request, JobContext context, CancellationToken ct)
+    {
+        if (await FindAsync(request.Application, ct) is not { Trial: { } trial } installed) throw new JobExecutionException("trial_not_set_up");
+        var definition = ApplicationVersions.Move(installed, Path.GetDirectoryName(installed.FileName)!, Path.GetDirectoryName(trial.FileName)!);
+        definition.FileName = trial.FileName; definition.RequiredFiles = null; definition.Check = null;
+        var names = new HashSet<string>(trial.Settings.Keys.Concat(trial.SecretSettings.Keys), StringComparer.OrdinalIgnoreCase);
+        foreach (var name in definition.SecretSettings.Keys.Where(names.Contains).ToList()) definition.SecretSettings.Remove(name);
+        foreach (var (name, reference) in trial.SecretSettings) definition.SecretSettings[name] = reference;
+        definition.AllowedSettings = [.. definition.AllowedSettings, .. trial.Settings.Keys];
+        var settings = (request.Settings ?? []).Where(x => !names.Contains(x.Key)).ToDictionary();
+        foreach (var (name, value) in trial.Settings) settings[name] = JsonSerializer.SerializeToElement(value);
+        if (!IsValid(request with { Settings = settings }, definition)) throw new JobExecutionException("invalid_application_operation");
+        var run = await AttemptAsync(definition, request with { Settings = settings }, context, ct);
+        return (run.Result, run.Code);
+    }
+
+    private sealed record Attempt(ProcessResult? Result, string? Code, ApplicationLog Log, Dictionary<string, string>? Facts);
+
+    /// <summary>One start of one version, with the application's rules and the check of its result.</summary>
+    private async Task<Attempt> AttemptAsync(ApplicationDefinition definition, ProcessRequest request, JobContext context, CancellationToken ct)
+    {
+        await using var log = new ApplicationLog(context.WriteLogAsync);
+        Task<Dictionary<string, string>?> facts = Task.FromResult<Dictionary<string, string>?>(null); ProcessResult? result = null; string? code = null;
+        var began = DateTime.UtcNow; var timer = Stopwatch.StartNew();
+        // Read while the application runs, so that nothing waits for it.
+        try { result = await RunAsync(definition, request, log, () => facts = Task.Run(() => ReportFactsAsync(definition, context, ct), CancellationToken.None), ct); }
+        catch (JobExecutionException e) { code = e.Code; }
+        finally { try { await facts.WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { } }
+        if (result is not null)
+        {
+            result = result with { Milliseconds = Math.Round(timer.Elapsed.TotalMilliseconds) };
+            // The application's own rules matter where it says that everything went well.
+            if (result.ExitCode != 0) code = "process_exit_" + result.ExitCode.ToString(CultureInfo.InvariantCulture);
+            else if (log.Broken is null && definition.Check is { } check) await CheckAsync(check, request, began, log, ct);
+            if (code is null && log.Broken is { } broken) { log.Add("Error", broken.Text); code = broken.Code; }
+        }
+        await log.DisposeAsync();
+        return new(result is null ? null : result with { Measures = log.Counts() }, code, log, facts.IsCompletedSuccessfully ? facts.Result : null);
+    }
+
+    private static async Task<ProcessResult> FinishAsync(Attempt run, JobContext context, CancellationToken ct)
+    {
+        if (run.Result is not null) await ReportAsync(run.Log, context, ct);
+        return run.Code is null ? run.Result! : throw new JobExecutionException(run.Code);
+    }
+
+    /// <summary>Failures that a broken version can cause. A time limit is left out: starting again would double the time.</summary>
+    private static bool Broken(string code) => code.StartsWith("process_exit_", StringComparison.Ordinal) || code is "process_start_failed" or "application_not_installed" or "output_shows_failure" or "expected_file_missing" or "result_check_failed";
+
+    /// <summary>The identity of the installed files, or null when they cannot be read.</summary>
+    public static string? Identity(ApplicationDefinition definition, CancellationToken ct)
+    { try { return ApplicationVersions.Identity(ProgramFacts.Collect(definition, ct)); } catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return null; } }
+
+    private static Task SayAsync(JobContext context, string level, string text, CancellationToken ct) => context.WriteLogAsync is { } write ? write(level, text, ct) : Task.CompletedTask;
+
+    [GeneratedRegex(@"(?<!@)@([A-Za-z_][A-Za-z0-9_]*)")] private static partial Regex Parameter();
+
+    /// <summary>Asks the database whether the run did its work.</summary>
+    private async Task CheckAsync(ResultCheck check, ProcessRequest request, DateTime began, ApplicationLog log, CancellationToken ct)
+    {
+        var known = new Dictionary<string, object?>(StringComparer.OrdinalIgnoreCase);
+        foreach (var (name, value) in request.Settings ?? []) known[NoWord().Replace(name, "_")] = Text(value);
+        // Whole seconds, because the database may keep fewer digits.
+        known["started"] = began.AddTicks(-(began.Ticks % TimeSpan.TicksPerSecond));
+        var used = Parameter().Matches(check.CommandText).Select(x => x.Groups[1].Value).Distinct().Where(known.ContainsKey).ToDictionary(x => x, x => known[x]);
+        var types = used.Where(x => x.Value is DateTime).ToDictionary(x => x.Key, _ => "DateTime");
+        var query = new DatabaseRequest(check.Connection, check.CommandText, JsonSerializer.SerializeToElement(used), "scalar", 60, ParameterTypes: types);
+        for (var attempt = 1; ; attempt++)
+            try
+            {
+                var answer = (await (database ?? new DatabaseCommands(options, connections)).RunAsync(query, ct)).Scalar;
+                if (answer is null or false or "" || (answer is IConvertible and not (string or char or DateTime) && Convert.ToDecimal(answer, CultureInfo.InvariantCulture) == 0))
+                    log.Break("result_check_failed", $"The check of the result found nothing in the database (answer: {answer switch { null => "no row or empty", "" => "empty", _ => Convert.ToString(answer, CultureInfo.InvariantCulture) }})");
+                return;
+            }
+            catch (JobExecutionException) when (attempt < 3) { await Task.Delay(TimeSpan.FromSeconds(3), ct); } // The work itself must not be repeated because of a short interruption.
+            catch (JobExecutionException e) { log.Break("result_check_not_possible", $"The program ended well, but its result could not be checked in the database: {e.Code}"); return; }
+    }
+    [GeneratedRegex("[^A-Za-z0-9_]")] private static partial Regex NoWord();
 
     /// <summary>An isolated child has no catalog: its parent resolved everything into the options.</summary>
     private async Task<(string Value, string[] Hidden)?> SecretAsync(string reference, CancellationToken ct) =>
@@ -112,22 +245,22 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     }
 
     /// <summary>Tells the worker which files and stored values this run uses. A problem here never changes the outcome of the job.</summary>
-    private static async Task ReportFactsAsync(ApplicationDefinition definition, JobContext context, CancellationToken ct)
+    private static async Task<Dictionary<string, string>?> ReportFactsAsync(ApplicationDefinition definition, JobContext context, CancellationToken ct)
     {
-        if (context.InvokeHostAsync is not { } invoke) return;
+        Dictionary<string, string>? facts = null;
         try
         {
-            var request = new RunFactsOperation.Request(ProgramFacts.Collect(definition, ct), [.. definition.SecretSettings.Values]);
-            await invoke(RunFactsOperation.OperationName, JsonSerializer.Serialize(request, JsonSerializerOptions.Web), ct);
+            facts = ProgramFacts.Collect(definition, ct);
+            if (context.InvokeHostAsync is { } invoke)
+                await invoke(RunFactsOperation.OperationName, JsonSerializer.Serialize(new RunFactsOperation.Request(facts, [.. definition.SecretSettings.Values]), JsonSerializerOptions.Web), ct);
         }
         catch (Exception) { } // An unreadable file or a closed connection: the comparison is left out.
+        return facts;
     }
 
-    private async Task<ProcessResult> RunAsync(ProcessRequest request, ApplicationLog? log, Action<ApplicationDefinition>? starting, CancellationToken ct)
+    private async Task<ProcessResult> RunAsync(ApplicationDefinition definition, ProcessRequest request, ApplicationLog? log, Action? starting, CancellationToken ct)
     {
-        var definition = await FindAsync(request.Application, ct);
-        if (definition is null || !IsValid(request, definition)) throw new JobExecutionException("invalid_application_operation");
-        starting?.Invoke(definition);
+        starting?.Invoke();
         if (!File.Exists(definition.FileName) || (!string.IsNullOrEmpty(definition.WorkingDirectory) && !Directory.Exists(definition.WorkingDirectory)))
             throw new JobExecutionException("application_not_installed");
         var fileName = definition.FileName;

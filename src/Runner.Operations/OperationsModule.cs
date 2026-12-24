@@ -25,7 +25,7 @@ public sealed class OperationsModule : IRunnerModule
         services.AddScoped<IJobHandler>(s => s.GetRequiredService<ProcessJobHandler>());
         services.AddSingleton<IJobPayloadValidator, OperationPayloadValidator>();
     }
-    public void MapEndpoints(RouteGroupBuilder api) => api.MapApplications();
+    public void MapEndpoints(RouteGroupBuilder api) { api.MapApplications(); api.MapPreviousVersions(); }
     /// <summary>Setup shows folders and program paths of the server, so reading it needs Admin too.</summary>
     public IReadOnlyList<string> AdminPrefixes => ["/api/applications"];
     public ModuleDashboard Dashboard => new(typeof(OperationsModule).Assembly, "Runner.Operations.operations.js");
@@ -59,7 +59,7 @@ public sealed class DatabaseJobHandler(DatabaseCommands commands) : IJobHandler
         context.ReportResult?.Invoke(JsonSerializer.Serialize(await commands.RunAsync(request, ct)));
     }
 }
-public sealed class ProcessJobHandler(ApplicationCommands commands) : IJobHandler
+public sealed class ProcessJobHandler(ApplicationCommands commands, ApplicationTrials trials, ApplicationCatalog catalog, ClusterClock clock) : IJobHandler
 {
     public const string JobType = "runner.process";
     public string Type => JobType;
@@ -67,7 +67,12 @@ public sealed class ProcessJobHandler(ApplicationCommands commands) : IJobHandle
     {
         var request = JsonSerializer.Deserialize<ProcessRequest>(context.Payload, JsonSerializerOptions.Web)
             ?? throw new JobExecutionException("invalid_application_operation");
+        if (request.TrialOf is not null) { context.ReportResult?.Invoke(JsonSerializer.Serialize(await trials.RunAsync(request, context, ct))); return; }
         var result = await commands.ExecuteAsync(request, context, ct);
         context.ReportResult?.Invoke(JsonSerializer.Serialize(result));
+        // The work is done: a problem with the comparison must not repeat it. A run of the previous version is nothing to compare with.
+        if (request.Version is null && await catalog.FindAsync(request.Application, ct) is { Trial: not null })
+            try { await trials.PlanAsync(context.JobId, request, clock.UtcNow, ct); }
+            catch (Exception e) when (!ct.IsCancellationRequested) { if (context.WriteLogAsync is { } write) await write("Warning", "The new version could not be tried: " + e.GetType().Name, ct); }
     }
 }

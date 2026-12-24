@@ -202,7 +202,7 @@ public static class SchemaUpgrade
         {
             await db.Schedules.Probe(db).Select(x => new { x.OverlapPolicy, x.LastJobId, x.Rule, x.HolidayCalendar }).Take(1).ToListAsync(ct);
             await db.ScheduleRuns.Probe(db).Select(x => new { x.Overlapped, x.JobId }).Take(1).ToListAsync(ct);
-            await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
+            await db.Alerts.Probe(db).Select(x => new { x.Routed, x.CreatedUtc }).Take(1).ToListAsync(ct);
             await db.HolidayCalendars.Probe(db).Take(1).ToListAsync(ct);
             await db.Connections.Probe(db).Take(1).ToListAsync(ct);
             await db.AlertRoutes.Probe(db).Select(x => new { x.Name, x.DefinitionJson, x.SecretCipher, x.Enabled, x.CreatedUtc, x.Revision }).Take(1).ToListAsync(ct);
@@ -224,19 +224,31 @@ public static class SchemaUpgrade
     private static readonly ModuleUpgrade Automation = new(AutomationVersion, "FileTriggers", typeof(SchemaUpgrade).Assembly,
         "Runner.Engine.Migrations.018-automation", async (db, ct) =>
         {
-            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
-            await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
+            await db.Schedules.Probe(db).Select(x => new { x.OnSuccessId, x.OnFailureId }).Take(1).ToListAsync(ct);
+            await db.ScheduleRuns.Probe(db).Select(x => new { x.Cause, x.CauseId, x.InputFile, x.Follow }).Take(1).ToListAsync(ct);
             await db.AlertRoutes.Probe(db).Take(1).ToListAsync(ct);
             await db.MaintenanceWindows.Probe(db).Take(1).ToListAsync(ct);
-            await db.FileTriggers.Probe(db).Take(1).ToListAsync(ct);
+            await db.FileTriggers.Probe(db).Select(x => new { x.ScheduleId, x.Folder, x.Pattern, x.SettleSeconds, x.IncludeExisting, x.Enabled, x.Ready, x.Revision, x.LastFileUtc, x.Problem }).Take(1).ToListAsync(ct);
             await db.FileArrivals.Probe(db).Take(1).ToListAsync(ct);
         });
 
-    /// <summary>Core versions 2–7 and 13–18 together with every registered module upgrade, in version order. Repeatable.</summary>
+    /// <summary>Version 19: schedules that must be ready by a time, files that arrive together, and details of alerts.</summary>
+    public const int ForesightVersion = 19;
+    private static readonly ModuleUpgrade Foresight = new(ForesightVersion, "ScheduleForecasts", typeof(SchemaUpgrade).Assembly,
+        "Runner.Engine.Migrations.019-foresight", async (db, ct) =>
+        {
+            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+            await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
+            await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
+            await db.FileTriggers.Probe(db).Take(1).ToListAsync(ct);
+            await db.ScheduleForecasts.Probe(db).Take(1).ToListAsync(ct);
+        });
+
+    /// <summary>Core versions 2–7 and 13–19 together with every registered module upgrade, in version order. Repeatable.</summary>
     public static async Task ApplyAllAsync(RunnerDb db, CancellationToken ct = default)
     {
         await ApplyCheckpointsAsync(db, ct);
-        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).Append(UsualRunsUpgrade).Append(OperatorSetup).Append(RunDays).Append(Automation).OrderBy(x => x.Version).ToList();
+        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).Append(UsualRunsUpgrade).Append(OperatorSetup).Append(RunDays).Append(Automation).Append(Foresight).OrderBy(x => x.Version).ToList();
         if (upgrades.Select(x => x.Version).Distinct().Count() != upgrades.Count || upgrades.Any(x => x.Version <= 7))
             throw new InvalidOperationException("Module schema versions must be unique, greater than 7 and not a core version");
         foreach (var upgrade in upgrades) await ApplyVersionAsync(db, upgrade, ct);

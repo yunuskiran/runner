@@ -226,8 +226,17 @@ public sealed partial class StoreTests
 
     /// <summary>Takes the database back to version 15.</summary>
 #pragma warning disable EF1002 // fixed names only
+    private static async Task UndoForesightAsync(RunnerDb db)
+    {
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"ScheduleForecasts\"");
+        if (db.Database.IsSqlServer()) await db.Database.ExecuteSqlRawAsync("IF OBJECT_ID('DF_FileTriggers_Mode') IS NOT NULL ALTER TABLE \"FileTriggers\" DROP CONSTRAINT \"DF_FileTriggers_Mode\"");
+        foreach (var (table, column) in new[] { ("Schedules", "ReadyBy"), ("ScheduleRuns", "InputFiles"), ("Alerts", "Detail"), ("FileTriggers", "Mode") })
+            await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"");
+    }
+
     private static async Task UndoAutomationAsync(RunnerDb db)
     {
+        await UndoForesightAsync(db);
         var mssql = db.Database.IsSqlServer();
         foreach (var table in new[] { "MaintenanceWindows", "FileTriggers", "FileArrivals" }) await db.Database.ExecuteSqlRawAsync($"DROP TABLE \"{table}\"");
         await db.Database.ExecuteSqlRawAsync(mssql ? "DROP INDEX \"IX_ScheduleRuns_Follow_DueUtc\" ON \"ScheduleRuns\"" : "DROP INDEX \"IX_ScheduleRuns_Follow_DueUtc\"");
