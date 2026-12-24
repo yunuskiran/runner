@@ -123,5 +123,30 @@ async Task<double> SubmitAndDrain(string phase,int count,Engine producer,string 
         }
         await Task.Delay(20);
     }
+    await Explain(phase,count,engine,engineDb,resultDb,nodes);
     throw new TimeoutException("Jobs did not durably drain; no performance result will be published for this case");
+}
+// The databases are dropped after a failure, so what is left is printed first: missing bodies, queue rows and node warnings.
+async Task Explain(string phase,int count,string engine,string engineDb,string resultDb,List<NodeProcess> nodes)
+{
+    try
+    {
+        var done=await Rows(resultDb,"SELECT Id FROM dbo.Bodies");
+        Console.WriteLine($"DIAG {engine} {phase}: missing bodies: {string.Join(", ",Enumerable.Range(0,count).Select(n=>phase+"-"+n).Except(done).Take(50))}");
+        var queries=engine switch{
+            "runner"=>new[]{"SELECT TOP 50 CONCAT('job ',Id,' state=',State,' attempts=',Attempts) FROM dbo.Jobs WHERE State <> 2"},
+            "hangfire"=>new[]{"SELECT TOP 50 CONCAT('job ',Id,' state=',StateName) FROM HangFire.Job WHERE StateName <> 'Succeeded' OR StateName IS NULL"},
+            _=>new[]{"SELECT TOP 50 CONCAT('trigger ',TRIGGER_NAME,' state=',TRIGGER_STATE,' next=',NEXT_FIRE_TIME,' previous=',PREV_FIRE_TIME) FROM dbo.QRTZ_TRIGGERS",
+                "SELECT TOP 50 CONCAT('fired ',TRIGGER_NAME,' state=',STATE,' node=',INSTANCE_NAME,' at=',FIRED_TIME) FROM dbo.QRTZ_FIRED_TRIGGERS",
+                "SELECT TOP 50 CONCAT('node ',INSTANCE_NAME,' checkin=',LAST_CHECKIN_TIME,' interval=',CHECKIN_INTERVAL) FROM dbo.QRTZ_SCHEDULER_STATE"}};
+        foreach(var query in queries)foreach(var row in await Rows(engineDb,query))Console.WriteLine("DIAG "+row);
+        for(int n=0;n<nodes.Count;n++)foreach(var line in nodes[n].Errors)Console.WriteLine($"DIAG node-{n} {line}");
+        Console.WriteLine($"DIAG now={DateTime.UtcNow.Ticks} {DateTime.UtcNow:O}");
+    }
+    catch(Exception e){Console.WriteLine("DIAG unavailable: "+e.Message);}
+}
+async Task<List<string>> Rows(string database,string sql)
+{
+    await using var db=new SqlConnection(database);await db.OpenAsync();await using var command=new SqlCommand(sql,db);
+    await using var data=await command.ExecuteReaderAsync();var rows=new List<string>();while(await data.ReadAsync())rows.Add(data.GetString(0));return rows;
 }
