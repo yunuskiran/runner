@@ -24,7 +24,7 @@ public static partial class RunDates
     private const string Marker = "{date:";
     // SQL text stays as written; dates reach a command as parameters.
     private const string SqlText = "commandText";
-    private static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
+    internal static readonly JsonSerializerOptions Readable = new() { Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping };
 
     [GeneratedRegex(@"\{date:([^{}|]*)(?:\|([^{}|]*))?\}")] private static partial Regex Token();
     [GeneratedRegex(@"^today-(\d{1,4})$")] private static partial Regex DaysBefore();
@@ -77,7 +77,8 @@ public static partial class RunDates
         return problem;
     }
 
-    private static bool JsonHasDateInSql(string payload) => Flatten(payload).Any(x => (x.Key == SqlText || x.Key.EndsWith("." + SqlText, StringComparison.Ordinal)) && Any(x.Value));
+    private static bool JsonHasDateInSql(string payload) => Flatten(payload).Any(x => IsSql(x.Key) && Any(x.Value));
+    internal static bool IsSql(string path) => path == SqlText || path.EndsWith("." + SqlText, StringComparison.Ordinal);
 
     /// <summary>Text values of a payload by path, for example <c>settings.Report:Day</c>.</summary>
     internal static Dictionary<string, string> Flatten(string payload)
@@ -95,7 +96,7 @@ public static partial class RunDates
         else all[path] = node?.ToJsonString() ?? "null";
     }
 
-    private static bool Walk(JsonNode? node, string path, Func<string, string, string> replace)
+    internal static bool Walk(JsonNode? node, string path, Func<string, string, string> replace)
     {
         var changed = false;
         if (node is JsonObject map)

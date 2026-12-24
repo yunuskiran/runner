@@ -22,14 +22,16 @@ public sealed class ReadinessProbe(IDbContextFactory<RunnerDb> factory)
                       p."ManifestJson", p."DefaultExecutionMode", c."MaxConcurrency", c."ExecutionMode", c."ExecutionToken", c."ExecutionLeaseUtc",
                       n."CapabilitiesJson", n."DrainRequested", d."DependsOnJobId", w."Name", a."StatusCode", l."Owner", t."Outcome", g."Level", z."DeliveryState", s."Cron", s."TimeZoneId", h."Revision", h."MaxConcurrency", h."PreviousMaxConcurrency", a."DetailsJson",
                       z."Routed", s."OverlapPolicy", s."HolidayCalendar", y."DatesJson", e."SecretsCipher", r."DefinitionJson", v."GroupKey",
-                      u."Waiting", u."Day", bl."FactsJson", df."ItemsJson"
+                      u."Waiting", u."Day", bl."FactsJson", df."ItemsJson",
+                      s."OnSuccessId", u."Follow", r."NextSummaryUtc", mw."ToUtc", ft."Folder", fa."Handled"
                     FROM "Jobs" j LEFT JOIN "PluginPackages" p ON 1=0 LEFT JOIN "PluginChannels" c ON 1=0
                     LEFT JOIN "WorkerNodes" n ON 1=0 LEFT JOIN "JobDependencies" d ON 1=0 LEFT JOIN "Workflows" w ON 1=0
                     LEFT JOIN "AuditRecords" a ON 1=0 LEFT JOIN "ClusterLeases" l ON 1=0
                     LEFT JOIN "Attempts" t ON 1=0 LEFT JOIN "JobLogs" g ON 1=0 LEFT JOIN "Alerts" z ON 1=0
                     LEFT JOIN "Schedules" s ON 1=0 LEFT JOIN "PackageChanges" h ON 1=0
                     LEFT JOIN "HolidayCalendars" y ON 1=0 LEFT JOIN "Connections" e ON 1=0 LEFT JOIN "AlertRoutes" r ON 1=0 LEFT JOIN "AlertDeliveries" v ON 1=0
-                    LEFT JOIN "ScheduleRuns" u ON 1=0 LEFT JOIN "RunBaselines" bl ON 1=0 LEFT JOIN "RunDifferences" df ON 1=0 WHERE 1=0
+                    LEFT JOIN "ScheduleRuns" u ON 1=0 LEFT JOIN "RunBaselines" bl ON 1=0 LEFT JOIN "RunDifferences" df ON 1=0
+                    LEFT JOIN "MaintenanceWindows" mw ON 1=0 LEFT JOIN "FileTriggers" ft ON 1=0 LEFT JOIN "FileArrivals" fa ON 1=0 WHERE 1=0
                     """, ct);
                 ready = true;
             }

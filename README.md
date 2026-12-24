@@ -45,7 +45,7 @@ Real screenshots captured from the running application. The function registry is
 
 ## Set up from the dashboard
 
-Database, mail and web connections, passwords for applications, alert recipients (e-mail and Teams), an outside monitor and holidays are entered on the **Set up** screen. No files or restarts are needed. See [docs/set-up.md](docs/set-up.md).
+Database, mail and web connections, passwords for applications, alert recipients (e-mail and Teams), a daily summary, folders whose new files start a schedule, an outside monitor and holidays are entered on the **Set up** screen. No files or restarts are needed. See [docs/set-up.md](docs/set-up.md).
 
 ![Set up](docs/images/setup.png)
 
@@ -143,7 +143,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13–17 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–18 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -456,7 +456,8 @@ Limits and points to check:
 
 - Attaching needs .NET 6 or later and does not work with Native AOT or trimmed applications. It is trusted code loading into the application's process, not isolation.
 - While attached, a message is recorded once: the console logger is replaced by Runner's, and console output that a library with its own logger factory (such as Serilog's `UseSerilog`) writes during a log call is not recorded a second time. A library that writes to the console from a background thread can still cause a repeated line. Messages below the library's own level are not recorded.
-- Success is decided by the exit code. An application that catches its exception and returns 0 is reported as successful. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these.
+- Success is decided by the exit code. For an application that returns 0 although something went wrong, add rules under **Set up applications → When a run counts as failed**: a text in its output such as `ERROR` (upper and lower case count), or a file that the run has to write ([picture](docs/images/application-rules.png)). The errors are `output_shows_failure` and `expected_file_missing`; the job log names the rule. [Warn about unusual runs](docs/platform.md#warn-about-unusual-runs) finds many of these.
+- A schedule can [start another one](docs/platform.md#start-another-schedule-when-one-ends) after success or failure, and an [arriving file](docs/platform.md#start-when-a-file-arrives) can start a schedule.
 - A parameter can hold a [date that changes with the day](docs/platform.md#dates-that-change-with-the-day), such as yesterday, and a [range of days can run again](docs/platform.md#run-a-range-of-days-again).
 - When a scheduled run fails, the job details say [what changed since it last worked](docs/platform.md#what-changed-since-it-last-worked): program version, settings file, parameters or server.
 - Each schedule has its own `maxAttempts` (1–20). The dashboard's application form uses 1; schedules created through the API without a value, and those from before this version, use 5. With 1 attempt a run is not repeated after a failure, but no setting makes external side effects exactly once.
@@ -646,6 +647,9 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | PUT / DELETE | `/api/connections/{kind}/{name}` | Save or remove a connection; kinds: `database`, `mail`, `http`, `secret`, `heartbeat` (Admin) |
 | POST | `/api/connections/{kind}/{name}/test` | Try a stored connection (Admin) |
 | GET / PUT / DELETE | `/api/alert-routes`, `/api/alert-routes/{id}` | Alert recipients; `POST …/{id}/test` sends a test (Admin) |
+| POST | `/api/alert-routes/{id}/summary` | Send the daily summary now (Admin) |
+| GET / PUT / DELETE | `/api/file-triggers`, `/api/file-triggers/{id}` | Folders whose new files start a schedule (Admin) |
+| GET / POST / DELETE | `/api/maintenance`, `/api/maintenance/{id}` | Times in which nothing starts |
 | GET / PUT / DELETE | `/api/calendars`, `/api/calendars/{name}` | Holiday calendars |
 | GET / POST | `/api/schedules` | List the first 100 schedules or create a schedule |
 | GET | `/api/schedules/{id}?page=0` | Schedule, next five occurrences and 20 recorded runs per page |
@@ -675,6 +679,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Operations__Connections__<name>__ConnectionString` | Secret DSN, never stored in a job payload |
 | `Operations__Applications__<name>__FileName` | Allowlisted absolute executable path |
 | `Operations__ApplicationFolders__0` | Folder in which administrators may choose programs in the dashboard; empty allows all |
+| `Operations__FileFolders__0` | Folder below which administrators may choose folders to watch for files; empty applies the limit for programs |
 | `Operations__Applications__<name>__AllowedSettings__0` | Configuration key a job may set (`Report:Day`, or `Report:*` for a section) |
 | `Operations__Applications__<name>__Attach` | Load the startup hook into a .NET 6+ application (`false`) |
 | `Operations__Applications__<name>__SettingsFile` | File edited in a temporary copy, for applications that read only a file |

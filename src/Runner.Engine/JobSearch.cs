@@ -48,6 +48,7 @@ public sealed class BulkRetryService(IDbContextFactory<RunnerDb> factory, IOptio
                 .Select(d => d.JobId).Distinct().ToArrayAsync(ct);
             processed += await ResetAsync(db, filter.State.Value, blocked, JobState.Blocked, now, ct);
             processed += await ResetAsync(db, filter.State.Value, ids.Except(blocked).ToArray(), JobState.Pending, now, ct);
+            await ScheduleService.FollowAgainAsync(db, ids, ct);
         }
         await tx.CommitAsync(ct);
         var remaining = await retryable.CountAsync(ct);

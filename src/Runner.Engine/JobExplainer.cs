@@ -98,6 +98,10 @@ public sealed class JobExplainer(IDbContextFactory<RunnerDb> factory, IOptions<R
             Add("not_due", $"{(job.Attempts > 0 ? "Retry scheduled at" : "Scheduled for")} {Time(job.AvailableUtc)} ({Until(job.AvailableUtc - now)}).",
                 new() { ["availableUtc"] = job.AvailableUtc });
 
+        // Eligible: no maintenance window
+        if (await db.MaintenanceWindows.AsNoTracking().Where(x => x.FromUtc <= now && x.ToUtc > now).MaxAsync(x => (DateTime?)x.ToUtc, ct) is { } until)
+            Add("maintenance", $"Maintenance: nothing starts until {Time(until)} ({Until(until - now)}).", new() { ["untilUtc"] = until });
+
         // Eligible: package channel enabled, sequential lease free, running count under MaxConcurrency.
         if (job.PackageId is { } packageId)
         {

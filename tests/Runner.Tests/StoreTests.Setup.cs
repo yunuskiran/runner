@@ -226,8 +226,19 @@ public sealed partial class StoreTests
 
     /// <summary>Takes the database back to version 15.</summary>
 #pragma warning disable EF1002 // fixed names only
+    private static async Task UndoAutomationAsync(RunnerDb db)
+    {
+        var mssql = db.Database.IsSqlServer();
+        foreach (var table in new[] { "MaintenanceWindows", "FileTriggers", "FileArrivals" }) await db.Database.ExecuteSqlRawAsync($"DROP TABLE \"{table}\"");
+        await db.Database.ExecuteSqlRawAsync(mssql ? "DROP INDEX \"IX_ScheduleRuns_Follow_DueUtc\" ON \"ScheduleRuns\"" : "DROP INDEX \"IX_ScheduleRuns_Follow_DueUtc\"");
+        if (mssql) await db.Database.ExecuteSqlRawAsync("IF OBJECT_ID('DF_ScheduleRuns_Follow') IS NOT NULL ALTER TABLE \"ScheduleRuns\" DROP CONSTRAINT \"DF_ScheduleRuns_Follow\"");
+        foreach (var (table, column) in new[] { ("Schedules", "OnSuccessId"), ("Schedules", "OnFailureId"), ("ScheduleRuns", "Cause"), ("ScheduleRuns", "CauseId"), ("ScheduleRuns", "InputFile"), ("ScheduleRuns", "Follow"), ("AlertRoutes", "NextSummaryUtc") })
+            await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"");
+    }
+
     private static async Task UndoRunDaysAsync(RunnerDb db)
     {
+        await UndoAutomationAsync(db);
         var mssql = db.Database.IsSqlServer();
         await db.Database.ExecuteSqlRawAsync("DROP TABLE \"RunBaselines\"; DROP TABLE \"RunDifferences\""); await db.Database.ExecuteSqlRawAsync(mssql ? "DROP INDEX \"IX_ScheduleRuns_Waiting_DueUtc\" ON \"ScheduleRuns\"" : "DROP INDEX \"IX_ScheduleRuns_Waiting_DueUtc\"");
         if (mssql) await db.Database.ExecuteSqlRawAsync("IF OBJECT_ID('DF_ScheduleRuns_Waiting') IS NOT NULL ALTER TABLE \"ScheduleRuns\" DROP CONSTRAINT \"DF_ScheduleRuns_Waiting\"");

@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies core versions 2–7 and 13–17 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13–18 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -169,6 +169,42 @@ A schedule can have a `rule` instead of `cron`. The dashboard offers it as **Cal
 A schedule has an optional `name` (up to 120 characters). **Open** in the dashboard, or `GET /api/schedules/{id}`, shows its next five occurrences and its recorded runs. Editing sends the `revision` that was read; if someone else changed the schedule first, the server answers 409 and changes nothing. A pause stops new dispatches only: jobs already queued continue. A resumed schedule starts at its next future occurrence and does not make up for the time it was paused. **Run now** queues one job and leaves the timetable alone.
 
 Each dispatch records a run in the same transaction as its job. Runs outlive the job: after job retention the result shows as removed, and runs themselves follow the retention period.
+
+### Start another schedule when one ends
+
+In a schedule, choose what follows under **When it succeeds, start** and **When it fails for good, start**. No flow has to be designed.
+
+![A schedule with follow-ups](images/schedule-followup.png)
+
+- "Fails for good" means that no attempt is left, including a run whose server was lost. A cancelled run starts nothing.
+- The next schedule also starts when it is paused. For one that should only follow others, choose **No timetable** under **Repeat**.
+- It takes over the day and the file of the run before, so "yesterday" means the same day even after midnight.
+- Its own choice for overlapping runs applies. With **Leave the next run out**, a follow-up is left out while a run is open; with **Start it when the previous one ends**, one follow-up waits.
+- **Run now** and a retry of the failed job are followed as well. Days of a range that run again are not.
+- Schedules cannot start each other in a circle, and one that another schedule starts cannot be deleted before that is changed.
+
+The decision and the new run are saved together, so a crash neither loses nor repeats a follow-up. In the API the fields are `onSuccessId` and `onFailureId`; leaving them out when editing removes the link. For steps that pass results on, use [workflows](#7-dependency-workflows) or [flows](flows.md).
+
+### Start when a file arrives
+
+An administrator chooses a folder and a schedule under [Set up](set-up.md#start-when-a-file-arrives); every new file starts one run. The run history shows the name of the file.
+
+![Runs started by files](images/file-runs.png)
+
+To hand the file to the application, choose **Arrived file** instead of **Fixed value** next to a parameter. The stored text is `{file:path}`, `{file:name}`, `{file:stem}` (name without extension) or `{file:folder}`; it also works in extra arguments and in other job types, but not inside an SQL command, only in its parameters. A schedule that uses it has no timetable and cannot be started by hand, because there would be no file.
+
+### Maintenance
+
+**Maintenance** in the Schedules panel names a time in which Runner starts nothing, on all servers.
+
+![Maintenance](images/maintenance.png)
+
+- Running jobs finish. Everything else waits: schedules, **Run now**, retries, single jobs and the next steps of flows.
+- At the end each schedule follows its **Missed runs** setting: one run for all missed ones (`Coalesce`), none (`Skip`) or all of them (`CatchUp`).
+- Deadlines do not count this time, and no missed-run alert is raised during it.
+- **End now** finishes it early. The dashboard shows a notice while it lasts, and the details of a waiting job say so.
+
+At most 31 days each. Planning and ending need the Operator role and are audited. API: `GET`, `POST` (`{"from":"2026-12-24T22:00:00Z","to":"2026-12-25T02:00:00Z","note":"Updates"}`, without `from` it starts now) and `DELETE /api/maintenance/{id}`.
 
 ### Alert when a run is missed
 
@@ -390,6 +426,7 @@ Alerting on these queries is not set up by Runner. The built-in alert inbox and 
 | `attempts_exhausted` | Attempts reached the limit |
 | `waiting_for_dependency` | A workflow step it depends on has not succeeded (`detail.waitingFor`), or the scheduler promotes or cancels it on its next cycle |
 | `not_due` | Scheduled or retrying later |
+| `maintenance` | [Maintenance](#maintenance): nothing starts until the shown time |
 | `package_disabled` | Packages are disabled, or the package is paused or has no active channel |
 | `package_sequential_busy`, `package_concurrency_full` | Package channel limits |
 | `no_live_node`, `no_capable_node`, `all_nodes_draining` | Placement blockers (checked only when nodes are registered) |

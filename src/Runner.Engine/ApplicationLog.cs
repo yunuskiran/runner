@@ -39,10 +39,19 @@ public sealed class ApplicationLog : IAsyncDisposable
         return text;
     }
 
+    private IReadOnlyList<string> failOn = [];
+    /// <summary>Texts that mean the run failed.</summary>
+    public void FailOn(IReadOnlyList<string> texts) => failOn = texts;
+    /// <summary>The first rule that this run broke.</summary>
+    public (string Code, string Text)? Broken { get; private set; }
+    public void Break(string code, string text) { lock (gate) Broken ??= (code, text); }
+
     public void Add(string level, string text)
     {
-        if (write is null) return;
         text = Hide(text, hidden);
+        if (Broken is null && failOn.FirstOrDefault(x => text.Contains(x, StringComparison.Ordinal)) is { } sign)
+            Break("output_shows_failure", $"The output contains \"{sign}\", which means failure for this application: {(text.Length > 300 ? text[..300] + "…" : text)}");
+        if (write is null) return;
         lock (gate)
         {
             Measures[UsualRuns.LogLines]++;

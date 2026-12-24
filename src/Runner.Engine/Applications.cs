@@ -29,6 +29,12 @@ public sealed class ApplicationDefinition
     /// each run with settings uses a temporary copy of the folder in which this file is edited.
     /// </summary>
     public string SettingsFile { get; set; } = "";
+    /// <summary>The run failed when its output holds one of these texts, whatever the exit code says. Upper and lower case count.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? FailOnOutput { get; set; }
+    /// <summary>The run failed when it did not write these files; <c>*</c> and <c>?</c> work in the name. Relative to the working folder.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string[]? RequiredFiles { get; set; }
 }
 
 /// <param name="Settings">Configuration values for this run, limited to the application's <see cref="ApplicationDefinition.AllowedSettings"/>.</param>
@@ -83,9 +89,13 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         // Read while the application runs, so that nothing waits for it.
         try { result = await RunAsync(request, log, definition => facts = Task.Run(() => ReportFactsAsync(definition, context, ct), CancellationToken.None), ct); }
         finally { try { await facts.WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { } }
+        // The application's own rules matter where it says that everything went well.
+        var broken = result.ExitCode == 0 ? log.Broken : null;
+        if (broken is not null) log.Add("Error", broken.Value.Text);
         await log.DisposeAsync();
         await ReportAsync(log, context, ct);
         if (result.ExitCode != 0) throw new JobExecutionException("process_exit_" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
+        if (broken is not null) throw new JobExecutionException(broken.Value.Code);
         return result;
     }
 
@@ -129,7 +139,7 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
             if (await SecretAsync(reference, ct) is not var (value, hide)) throw new JobExecutionException("application_secret_not_configured");
             values[name] = JsonSerializer.SerializeToElement(value); hidden.AddRange(hide);
         }
-        log?.Hide(hidden);
+        log?.Hide(hidden); log?.FailOn(definition.FailOnOutput ?? []);
         var settings = values.ToDictionary(x => x.Key, x => Text(x.Value)!);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds));
@@ -155,11 +165,25 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
             if (trace is not null) start.Environment["TRACEPARENT"] = trace.Id;
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
             using var hook = log is not null && definition.Attach ? OpenHook(start, settings, log) : null;
+            var before = log is null ? [] : (definition.RequiredFiles ?? []).ToDictionary(x => x, x => Written(folder, x));
             var result = await RunAsync(start, hook, log, trace, timeout, ct);
+            foreach (var (file, old) in before)
+                if (Written(folder, file).All(old.Contains)) log!.Break("expected_file_missing", $"The run did not write the expected file {file}");
             return hidden.Count == 0 ? result : result with { StandardOutput = ApplicationLog.Hide(result.StandardOutput, hidden), StandardError = ApplicationLog.Hide(result.StandardError, hidden) };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new JobExecutionException("process_timeout"); }
         finally { copy?.Dispose(); }
+    }
+
+    /// <summary>The files a rule means, with size and time. Comparing with the state before the run needs no equal clocks on a network folder.</summary>
+    private static HashSet<(string, long, DateTime)> Written(string folder, string file)
+    {
+        try
+        {
+            var path = Path.Combine(folder, file); var parent = new DirectoryInfo(Path.GetDirectoryName(path)!);
+            return !parent.Exists ? [] : [.. parent.EnumerateFiles().Where(x => System.IO.Enumeration.FileSystemName.MatchesSimpleExpression(Path.GetFileName(path), x.Name, OperatingSystem.IsWindows())).Select(x => (x.Name, x.Length, x.LastWriteTimeUtc))];
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return []; }
     }
 
     private static async Task<ProcessResult> RunAsync(ProcessStartInfo start, NamedPipeServerStream? hook, ApplicationLog? log, Activity? trace, CancellationTokenSource timeout, CancellationToken ct)

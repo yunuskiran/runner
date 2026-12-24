@@ -190,8 +190,8 @@ public sealed class RunChangesParticipant(RunMeasures measures) : IJobCompletion
         if (job.PackageId is not null) facts[RunFacts.Package] = $"{job.PackageId} {job.PackageVersion}";
         var planned = RunDates.Flatten(template);
         foreach (var (path, value) in RunDates.Flatten(job.Payload))
-            // A date that changes with every run is expected to differ.
-            if (path != "packageVersion" && path.Length < 300) facts[RunFacts.Value + path] = planned.TryGetValue(path, out var text) && RunDates.Any(text) ? RunFacts.Fingerprint(text) : RunFacts.Fingerprint(value);
+            // A date or file that changes with every run is expected to differ.
+            if (path != "packageVersion" && path.Length < 300) facts[RunFacts.Value + path] = planned.TryGetValue(path, out var text) && (RunDates.Any(text) || RunFiles.Any(text)) ? RunFacts.Fingerprint(text) : RunFacts.Fingerprint(value);
         if (job.Type == "runner.database" && RunDates.Flatten(job.Payload).TryGetValue("connection", out var used)) uses.Add("connection/" + used.Trim('"'));
         foreach (var use in uses.Distinct())
         {

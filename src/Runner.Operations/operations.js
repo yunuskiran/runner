@@ -9,7 +9,7 @@ $('process-operation').innerHTML=`<div class="section-title"><h3>Run an applicat
 <p>1 attempt means a failed run is not started again. Use more only when repeating the work does no harm.</p>
 <button id="process-submit">Run now →</button>
 <details id="process-timetable"><summary>Run it on a schedule</summary><label>Schedule name<input id="process-schedule-name" maxlength="120" placeholder="Nightly report"></label>
-<div class="form-row"><label>Repeat<select id="process-repeat"><option value="daily">Every day</option><option value="weekdays">Monday to Friday</option><option value="weekly">Every week</option><option value="monthly">Every month</option><option value="workday">Working day of the month</option><option value="day">Every few days</option><option value="week">Every few weeks</option><option value="hourly">Every hour</option><option value="minutes">Every few minutes</option><option value="cron">Cron expression</option></select></label>
+<div class="form-row"><label>Repeat<select id="process-repeat"><option value="daily">Every day</option><option value="weekdays">Monday to Friday</option><option value="weekly">Every week</option><option value="monthly">Every month</option><option value="workday">Working day of the month</option><option value="day">Every few days</option><option value="week">Every few weeks</option><option value="hourly">Every hour</option><option value="minutes">Every few minutes</option><option value="cron">Cron expression</option><option value="none">No timetable · started by a file, another schedule or by hand</option></select></label>
 <label data-repeat="weekly">Day<select id="process-weekday"><option value="1">Monday</option><option value="2">Tuesday</option><option value="3">Wednesday</option><option value="4">Thursday</option><option value="5">Friday</option><option value="6">Saturday</option><option value="0">Sunday</option></select></label>
 <label data-repeat="monthly">Day of the month<input id="process-monthday" type="number" min="1" max="31" value="1"></label>
 <label data-repeat="daily weekdays weekly monthly">Time<input id="process-time" type="time" value="09:00"></label>
@@ -18,6 +18,7 @@ $('process-operation').innerHTML=`<div class="section-title"><h3>Run an applicat
 <label data-repeat="cron">Cron · five fields<input id="process-cron" maxlength="120" placeholder="0 9 * * 1-5"></label></div>
 <div id="process-rule" class="form-row rule-fields"></div>
 <div class="form-row"><label>If the previous run has not finished<select id="process-overlap"><option value="Skip">Leave the next run out</option><option value="Wait">Start it when the previous one ends</option><option value="Allow">Start it anyway</option></select></label><label>Holiday calendar<select id="process-calendar" data-calendars><option value="">None</option></select></label></div>
+<div class="form-row"><label>When it succeeds, start<select id="process-success" data-schedules><option value="">Nothing</option></select></label><label>When it fails for good, start<select id="process-failure" data-schedules><option value="">Nothing</option></select></label></div>
 <p id="process-monthnote" hidden>Months without this day are skipped.</p>
 <div class="form-row"><label>Time zone<input id="process-timezone" maxlength="120"></label><label>Alert if not successful within · minutes, optional<input id="process-deadline" type="number" min="1" max="1440" step="any" placeholder="No alert"></label></div>
 <label class="check"><input id="process-unusual" type="checkbox" checked> Warn about unusual runs, for example one that ends much too early</label>
@@ -34,6 +35,7 @@ $('operations').insertAdjacentHTML('beforeend',`<dialog id="application-dialog">
 <label>Name in Runner<input id="application-name" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9._\\-]*" title="Letters, digits, dot, minus and underscore" required></label>
 <fieldset><legend>Parameters that can be set for each run</legend><input id="application-search" type="search" placeholder="Filter settings" aria-label="Filter settings"><div id="application-settings"></div><div class="picker-path"><input id="application-extra" placeholder="Another setting, for example Report:Day" aria-label="Another setting"><button id="application-extra-add" class="secondary" type="button">Add</button></div></fieldset>
 <fieldset><legend>Passwords and connections</legend><p>Runner gives these to the application at every start. They are stored encrypted under "Set up" and never shown in jobs or logs.</p><datalist id="application-setting-names"></datalist><div id="application-secrets"></div><button id="application-secret-add" class="secondary" type="button">Add a stored value</button></fieldset>
+<fieldset><legend>When a run counts as failed</legend><p>A run always fails when the program reports an error with its exit code. These rules also catch programs that do not.</p><label>It writes one of these texts · one per line<textarea id="application-fail" rows="2" spellcheck="false" placeholder="ERROR"></textarea></label><label>It does not write one of these files · one per line, * for the part that changes<textarea id="application-files" rows="2" spellcheck="false" placeholder="D:\\Reports\\report-*.xlsx"></textarea></label></fieldset>
 <label>How the application receives them<select id="application-method"></select></label>
 <label class="check"><input id="application-attach" type="checkbox"> Collect its log messages and trace (.NET 6 or later)</label>
 <details><summary>More options</summary><label class="check"><input id="application-additional" type="checkbox"> Allow extra command-line arguments for each run</label><label>Fixed command-line arguments · one per line<textarea id="application-arguments" rows="3" spellcheck="false"></textarea></label><label>Environment variables · one "NAME=value" per line, not for passwords<textarea id="application-environment" rows="3" spellcheck="false" placeholder="DOTNET_ENVIRONMENT=Production"></textarea></label><label>Working folder · empty uses the program's folder<input id="application-folder" spellcheck="false"></label></details>
@@ -55,13 +57,14 @@ const loadRunDates=async()=>{runDates=await api('/run-dates?timeZoneId='+encodeU
 // The input keeps the stored text, for example {date:yesterday|dd.MM.yyyy}; it is hidden while a date is chosen.
 function dateChooser(name,input) {
   if(!runDates)return [];
+  const file=/^\{file:([a-z]+)\}$/.exec(input.value)?.[1],files=runDates.files||[];
   const known=/^\{date:([a-z0-9-]+)(?:\|([^{}|]+))?\}$/.exec(input.value),chosen=known&&runDates.dates.some(x=>x.name===known[1])&&runDates.formats.includes(known[2]||runDates.formats[0])?known:null;
-  const kind=element('select',{},new Option('Fixed value',''),...runDates.dates.map(x=>new Option(x.title,x.name))),format=element('select'),example=element('small');
+  const kind=element('select',{},new Option('Fixed value',''),...runDates.dates.map(x=>new Option(x.title,x.name)),...files.map(x=>new Option(x.title,'file:'+x.name))),format=element('select'),example=element('small');
   kind.dataset.date=name;kind.setAttribute('aria-label',name+': kind of value');format.dataset.format=name;format.setAttribute('aria-label',name+': date format');
-  const draw=()=>{const date=runDates.dates.find(x=>x.name===kind.value),at=format.value||runDates.formats[0];input.hidden=!!date;format.hidden=!date;example.hidden=!date;if(!date)return;
+  const draw=()=>{const date=runDates.dates.find(x=>x.name===kind.value),at=format.value||runDates.formats[0];const file=kind.value.startsWith('file:');input.hidden=!!date||file;format.hidden=!date;example.hidden=!date&&!file;if(file)example.textContent='For a schedule that a file starts, see Set up';if(!date)return;
     format.replaceChildren(...runDates.formats.map((x,i)=>new Option(`${date.examples[i]} (${x})`,x)));format.value=at;example.textContent=`A run today receives ${date.examples[runDates.formats.indexOf(at)]}`;};
-  const write=()=>{const fixed=!kind.value;draw();input.value=fixed?'':`{date:${kind.value}${format.value===runDates.formats[0]?'':'|'+format.value}}`;};
-  kind.value=chosen?chosen[1]:'';if(chosen){format.append(new Option('',chosen[2]||runDates.formats[0]));}draw();
+  const write=()=>{const fixed=!kind.value;draw();input.value=fixed?'':kind.value.startsWith('file:')?`{${kind.value}}`:`{date:${kind.value}${format.value===runDates.formats[0]?'':'|'+format.value}}`;};
+  kind.value=chosen?chosen[1]:files.some(x=>x.name===file)?'file:'+file:'';if(chosen){format.append(new Option('',chosen[2]||runDates.formats[0]));}draw();
   kind.oninput=format.oninput=write;
   return [kind,format,example];
 }
@@ -84,7 +87,7 @@ function parameterFields(box,application,payload={}) {
     extra=element('textarea',{rows:2,spellcheck:false,value:(payload.arguments||[]).join('\n')});extra.dataset.arguments='';
     box.append(element('label',{},'Extra command-line arguments · one per line',extra));
   }
-  if(extra||box.querySelector('textarea'))box.append(element('p',{textContent:'A date that changes with the day can be written in these boxes too: {date:yesterday} or {date:yesterday|dd.MM.yyyy}.'}));
+  if(extra||box.querySelector('textarea'))box.append(element('p',{textContent:'A date that changes with the day can be written in these boxes too: {date:yesterday} or {date:yesterday|dd.MM.yyyy}. {file:path} is the file that started the schedule.'}));
   return ()=>{const settings=Object.fromEntries(fields.flatMap(read=>read()));
     return {...(extra&&lines(extra.value).length?{arguments:lines(extra.value)}:{}),...(Object.keys(settings).length?{settings}:{})};};
 }
@@ -113,7 +116,7 @@ $('process-timezone').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'U
 $('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),timeZoneId:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',payload:processPayload()}),'Application run queued.');};
 $('process-schedule').onclick=()=>act(()=>{
   if(!$('process-timeout').reportValidity()||!$('process-attempts').reportValidity())throw Error('Check the time limit and attempts.');
-  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),...(['day','week','workday'].includes($('process-repeat').value)?{rule:processRule.read()}:{cron:timetable()}),overlapPolicy:$('process-overlap').value,holidayCalendar:$('process-calendar').value||null,timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline'),watchUnusual:$('process-unusual').checked});
+  return api('/schedules','POST',{type:'runner.process',payload:processPayload(),...(['day','week','workday'].includes($('process-repeat').value)?{rule:processRule.read()}:$('process-repeat').value==='none'?{enabled:false,intervalSeconds:yearly}:{cron:timetable()}),...followUps('process'),overlapPolicy:$('process-overlap').value,holidayCalendar:$('process-calendar').value||null,timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline'),watchUnusual:$('process-unusual').checked});
 },'Application schedule created.');
 
 // The schedule editor shows the same fields; its JSON box stays the value that is saved.
@@ -183,11 +186,14 @@ async function edit(file,name='',definition=null,revision=0) {
   $('application-attach').checked=definition?definition.attach:!!found.canAttach;
   $('application-additional').checked=!!definition?.allowAdditionalArguments;$('application-arguments').value=(definition?.arguments||[]).join('\n');
   $('application-environment').value=Object.entries(definition?.environment||{}).map(x=>x.join('=')).join('\n');$('application-folder').value=definition?.workingDirectory||'';
+  $('application-fail').value=(definition?.failOnOutput||[]).join('\n');$('application-files').value=(definition?.requiredFiles||[]).join('\n');
   $('application-search').value='';drawSettings();$('application-setting-names').replaceChildren(...[...setup.settings.keys()].map(x=>element('option',{value:x})));
   $('application-secrets').replaceChildren();for(const [setting,reference] of Object.entries(definition?.secretSettings||{}))secretRow(setting,reference);view('form');
 }
+const rules=id=>{const all=lines($(id).value).map(x=>x.trim()).filter(Boolean);return all.length?all:null;};
 const editing=()=>({secretSettings:secretSettings(),fileName:setup.file,workingDirectory:$('application-folder').value.trim(),arguments:lines($('application-arguments').value),allowAdditionalArguments:$('application-additional').checked,
-  environment:Object.fromEntries(pairs($('application-environment').value)),allowedSettings:[...setup.settings].filter(x=>x[1]&&!Object.keys(secretSettings()).some(y=>y.toLowerCase()===x[0].toLowerCase())).map(x=>x[0]),attach:$('application-attach').checked,settingsFile:$('application-method').value});
+  environment:Object.fromEntries(pairs($('application-environment').value)),allowedSettings:[...setup.settings].filter(x=>x[1]&&!Object.keys(secretSettings()).some(y=>y.toLowerCase()===x[0].toLowerCase())).map(x=>x[0]),attach:$('application-attach').checked,settingsFile:$('application-method').value,
+  failOnOutput:rules('application-fail'),requiredFiles:rules('application-files')});
 $('application-setup').onclick=()=>act(async()=>{say('');await overview();$('application-dialog').showModal();},'Applications loaded.');
 $('application-close').onclick=()=>$('application-dialog').close();
 $('application-add').onclick=attempt(()=>{Object.assign(setup,{revision:0,file:''});pickerReturn='overview';return browse('');});
