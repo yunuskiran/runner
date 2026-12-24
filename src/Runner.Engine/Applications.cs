@@ -38,6 +38,9 @@ public sealed class ApplicationDefinition
     /// <summary>A query that must confirm the result of every successful run.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public ResultCheck? Check { get; set; }
+    /// <summary>What must be in order before the program is started.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public StartCheck? Before { get; set; }
     /// <summary>One of <see cref="Runner.Engine.KeepVersions"/>; null keeps nothing.</summary>
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? KeepVersions { get; set; }
@@ -120,6 +123,7 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     {
         var installed = await FindAsync(request.Application, ct);
         if (installed is null || !IsValid(request, installed)) throw new JobExecutionException("invalid_application_operation");
+        if (installed.Before is { } needed) await new StartChecks(database ?? new DatabaseCommands(options, connections)).RunAsync(installed, needed, context, ct);
         var versions = installed.KeepVersions is null ? null : new ApplicationVersions(options.Value, request.Application);
         if (request.Version == ProcessRequest.Previous)
         {

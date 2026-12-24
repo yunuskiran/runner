@@ -194,7 +194,7 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
             var id = alert.ScheduleId ?? await ScheduleOfAsync(db, alert, ct);
             var schedule = id is null ? null : await db.Schedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
             var changes = alert.JobId == Guid.Empty ? null : await db.RunDifferences.AsNoTracking().SingleOrDefaultAsync(x => x.JobId == alert.JobId, ct) is { } found ? RunChanges.From(found) : null;
-            return (delivery, route, Compose(alert, schedule, delivery.Similar, Read(route).DashboardUrl, changes));
+            return (delivery, route, Compose(alert, schedule, delivery.Similar, Read(route).DashboardUrl, changes, alert.JobId == Guid.Empty ? null : await FailureHistoryStore.ReadAsync(db, alert.JobId, now, ct)));
         }
         return null;
     }
@@ -215,7 +215,7 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
     }
 
     /// <summary>Names and codes only: payloads, results and log lines can hold secrets and stay in Runner.</summary>
-    public static AlertMessage Compose(JobAlert alert, Schedule? schedule, int similar, string? dashboard, RunChanges? changes = null)
+    public static AlertMessage Compose(JobAlert alert, Schedule? schedule, int similar, string? dashboard, RunChanges? changes = null, FailureHistory? history = null)
     {
         var name = string.Concat((schedule?.Name ?? alert.JobType).Select(x => char.IsControl(x) ? ' ' : x));
         var zone = schedule is not null && TimeZoneInfo.TryFindSystemTimeZoneById(schedule.TimeZoneId, out var found) ? found : TimeZoneInfo.Utc;
@@ -228,7 +228,13 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
                 "late" => "The result will probably not be there in time",
                 "previous" => "The new version of the program failed, so its last working version did the work",
                 "unusual" => "It succeeded, but this run differs from the usual ones",
-                _ => "It failed and is not tried again. Reason: " + alert.ErrorCode
+                _ => "It failed and is not tried again. Reason: " + alert.ErrorCode switch
+                {
+                    "start_disk_full" => "there is not enough free disk space, so the program was not started",
+                    "start_folder_missing" => "a folder it needs cannot be reached, so the program was not started",
+                    "start_database_unreachable" => "a database it needs did not answer, so the program was not started",
+                    var code => code
+                }
             }),
             .. alert.Detail is { } detail ? new[] { ("Details", detail) } : [],
             ("When", $"{Local(alert.CreatedUtc)} ({zone.Id})"),
@@ -238,6 +244,11 @@ public sealed class AlertRouteStore(IDbContextFactory<RunnerDb> factory, IDataPr
         {
             facts.Add(("Last success", Local(changes.SinceUtc)));
             facts.Add(("Changed since then", changes.Items.Count == 0 ? "Nothing that Runner can see" : string.Join("; ", changes.Items)));
+        }
+        if (history is not null && Category(alert) == "failed")
+        {
+            facts.Add(("Seen before", history.Text));
+            if (history.Solution is { } solution) facts.Add(("What helped", $"{string.Concat(solution.Select(x => char.IsControl(x) ? ' ' : x))} ({history.SolvedBy}, {Local(history.SolvedUtc!.Value)})"));
         }
         if (alert.JobId != Guid.Empty) facts.Add(("Job", alert.JobId.ToString()));
         if (similar > 0) facts.Add(("Similar alerts", $"{similar} more since the last message"));

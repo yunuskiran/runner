@@ -20,6 +20,9 @@ The eight requested areas now have implementations and automated validation path
 | Warning before a result is late | Adds up the usual durations of a chain and warns once before the needed time. | Three-provider store tests and browser check. |
 | Files that belong together | One run for all files of a delivery, or when a set is complete. | Three-provider store tests with competing nodes and browser check. |
 | Versions of an application | Keeps the last working version for a button or an automatic restart; compares a new version with the installed one. | Tests with real programs, three-provider store tests and browser check. |
+| Shared labels | Jobs with the same label never run together, on all servers. | Three-provider store tests with competing workers and browser check. |
+| Check before the start | Disk, folders and databases are looked at first; the program is not started when one is missing. | Tests with a real program and browser check. |
+| The same error again | Counts equal failures of a schedule, names a common day and shows what helped. | Three-provider store tests and browser check. |
 | Check of a result | A query that must confirm every successful run. | PostgreSQL and SQL Server tests. |
 | Success rules | Output texts and expected files decide whether an application failed. | Tests with a real application and browser check. |
 | Job search/bulk retry | Filters by state, type, queue and time; bounded bulk retry. | Three-provider tests and browser check. |

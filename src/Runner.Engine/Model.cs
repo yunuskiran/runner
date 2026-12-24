@@ -11,6 +11,8 @@ public sealed class Job
     public string Queue { get; set; } = "default";
     public int Priority { get; set; }
     public DateTime PriorityUtc { get; set; } = DateTime.UtcNow;
+    /// <summary>A label: of all jobs with the same one, only one runs at a time (<see cref="SharedResource"/>).</summary>
+    public string? Resource { get; set; }
     public string? PackageId { get; set; }
     public string? PackageVersion { get; set; }
     public Guid Id { get; set; } = Guid.NewGuid();
@@ -65,6 +67,8 @@ public sealed class Schedule
     public Guid? OnSuccessId { get; set; }
     /// <summary>The schedule that starts when a run of this one fails for good.</summary>
     public Guid? OnFailureId { get; set; }
+    /// <summary>Goes to every job of this schedule, see <see cref="Job.Resource"/>.</summary>
+    public string? Resource { get; set; }
     /// <summary>Local time (<c>HH:mm</c>) by which the result is needed; <see cref="RunForecast"/> warns before it is late.</summary>
     public string? ReadyBy { get; set; }
     [System.Text.Json.Serialization.JsonIgnore, System.ComponentModel.DataAnnotations.Schema.NotMapped] public bool HasFollowUp => OnSuccessId is not null || OnFailureId is not null;
@@ -139,6 +143,8 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<MaintenanceWindow> MaintenanceWindows => Set<MaintenanceWindow>();
     public DbSet<FileTrigger> FileTriggers => Set<FileTrigger>();
     public DbSet<FileArrival> FileArrivals => Set<FileArrival>();
+    public DbSet<SharedResource> SharedResources => Set<SharedResource>();
+    public DbSet<ScheduleFailure> ScheduleFailures => Set<ScheduleFailure>();
     public DbSet<ScheduleForecast> ScheduleForecasts => Set<ScheduleForecast>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
@@ -225,6 +231,18 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<FileTrigger>().HasIndex(x => x.ScheduleId);
         b.Entity<FileTrigger>().Property(x => x.Mode).HasMaxLength(16);
         b.Entity<Schedule>().Property(x => x.ReadyBy).HasMaxLength(5);
+        b.Entity<Job>().Property(x => x.Resource).HasMaxLength(SharedResource.MaxName);
+        b.Entity<Job>().HasIndex(x => x.Resource).HasFilter(Database.IsSqlServer() ? "[Resource] IS NOT NULL" : "\"Resource\" IS NOT NULL");
+        b.Entity<Schedule>().Property(x => x.Resource).HasMaxLength(SharedResource.MaxName);
+        b.Entity<SharedResource>().HasKey(x => x.Name);
+        b.Entity<SharedResource>().Property(x => x.Name).HasMaxLength(SharedResource.MaxName);
+        b.Entity<ScheduleFailure>().Property(x => x.Id).ValueGeneratedNever();
+        b.Entity<ScheduleFailure>().Property(x => x.ErrorCode).HasMaxLength(256);
+        b.Entity<ScheduleFailure>().Property(x => x.Fingerprint).HasMaxLength(16);
+        b.Entity<ScheduleFailure>().Property(x => x.Solution).HasMaxLength(ScheduleFailure.MaxSolution);
+        b.Entity<ScheduleFailure>().Property(x => x.SolvedBy).HasMaxLength(256);
+        b.Entity<ScheduleFailure>().HasIndex(x => new { x.ScheduleId, x.FailedUtc });
+        b.Entity<ScheduleFailure>().HasIndex(x => x.JobId);
         b.Entity<ScheduleForecast>().HasKey(x => x.ScheduleId);
         b.Entity<ScheduleForecast>().Property(x => x.ScheduleId).ValueGeneratedNever();
         b.Entity<ScheduleForecast>().HasIndex(x => x.CheckUtc);

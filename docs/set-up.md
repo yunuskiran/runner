@@ -75,6 +75,20 @@ Choose the schedule, the folder and the names to look for, for example `*.csv;*.
 
 The parameter **Arrived files: all names** hands over `a.csv;b.csv`, **all full paths** the same with the folder. **Arrived file** is the first one. One parameter holds about 4,000 characters; a longer list becomes several runs, and so do more than 1,000 files.
 
+## Check before the start
+
+**Set up applications → Edit → Before the start** lists what a program needs. When something is missing, the program is not started at all, so it cannot stop halfway, and the job log says what it was.
+
+![What to check before the start](images/application-before.png)
+
+| Check | Error |
+| --- | --- |
+| Free disk space, on the disks of the program, its working folder and the folders below | `start_disk_full` |
+| Folders that exist and that Runner's account can read | `start_folder_missing` |
+| Databases that answer, chosen from the stored connections | `start_database_unreachable` |
+
+A folder or database that does not answer is asked three times within a few seconds. After that the attempt has failed, and the attempts of the job apply as usual. The free space of a network folder is not checked on Windows.
+
 ## Check a result, and return to a version that worked
 
 Both are part of an application: **Set up applications → Edit**.

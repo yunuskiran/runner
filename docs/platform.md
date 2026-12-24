@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies core versions 2–7 and 13–19 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13–20 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -211,6 +211,30 @@ At most 31 days each. Planning and ending need the Operator role and are audited
 `deadlineSeconds` (60–86400) raises one `schedule_missed` alert when a due run has not **succeeded** within that time, whether it failed, is still waiting, or was never dispatched. Alerts use the normal inbox and webhook outbox; the body carries `scheduleId`. Only the elected scheduler node checks deadlines. If no node runs at all, nobody can raise the alert, so also set up an [outside monitor](set-up.md#notice-when-runner-itself-stops).
 
 Schedule advancement and the pinned job insert remain one transaction; competing/stale schedulers use compare-and-swap. Cron is calculated only for due schedules. There are no per-schedule timers, polling loops or persisted tick rows. Schedule dispatch resolution also includes `Runner__SchedulerSeconds` (default 5 seconds) and worker discovery latency.
+
+### Never at the same time
+
+Two different schedules may use the same thing, such as one database. Give both the same label under **Never at the same time as others with this label**, for example `Logo database` (`resource` in the API, also for single jobs and workflow steps). Of all jobs with one label, only one runs at a time, on all servers together.
+
+- The others wait and start when it ends. Their details say who is in the way: *Waiting for "Logo database": "Load orders" is using it now.*
+- The order is the usual one: priority, then age. Upper and lower case count, so pick the label from the list.
+- If a server stops, the label is free again when the lease of its job has ended.
+- A flow that waits for a time or a signal does not hold its label meanwhile.
+- A schedule's own runs are a separate setting: **If the previous run has not finished**. A new label counts for jobs created from then on.
+
+### The same error again
+
+When a run of a schedule has failed for good, its details say how often the same error came before, and what helped:
+
+> Seen before: 6 times in the last 90 days, always on Monday.
+> What helped: Restarted the backup server (ayse, 12/7/2026, 8:14:02 AM)
+
+![Seen before, and what helped](images/job-history.png)
+
+- Write under **What helped?** what you did; operators can. The newest note is shown the next time, and it is part of the e-mail or Teams message. Do not write passwords into it.
+- Two errors are the same when they have the same code and the same main line in the log, without its numbers. Runner stores only a fingerprint of that line.
+- A day is named only after failures on three different days, and only if the schedule also runs on other days.
+- This is kept for 400 days, longer than jobs and logs.
 
 ### Warn before a result is late
 

@@ -78,7 +78,7 @@ public static class PlatformEndpoints
                 var job = step.Job;
                 if (job is null || job.Type is null || !catalog.Types.ContainsKey(job.Type) || job.Payload.ValueKind != JsonValueKind.Object ||
                     System.Text.Encoding.UTF8.GetByteCount(job.Payload.GetRawText()) > 65536 || job.MaxAttempts is < 1 or > 20 ||
-                    job.Priority is < -10 or > 10 || !Admission.ValidQueue(job.Queue) || job.DelaySeconds is < 0 or > 31536000 || job.IdempotencyKey is not null ||
+                    job.Priority is < -10 or > 10 || !Admission.ValidQueue(job.Queue) || job.DelaySeconds is < 0 or > 31536000 || !SharedResource.Valid(job.Resource) || job.IdempotencyKey is not null ||
                     !TimeZoneInfo.TryFindSystemTimeZoneById(job.TimeZoneId ?? "UTC", out var zone) ||
                     await HostModules.PayloadErrorAsync(context.RequestServices, job.Type, job.Payload, db, ct) is not null) return Results.BadRequest();
                 PluginRequest? plugin = null;
@@ -86,7 +86,7 @@ public static class PlatformEndpoints
                 catch (PackageException e) { return Results.BadRequest(new { error = e.Message }); }
                 var entity = new Job { CreatedUtc = clock.UtcNow, WorkflowId = workflow.Id, StepKey = step.Key, Type = job.Type,
                     Payload = RunDates.Resolve(plugin is null ? job.Payload.GetRawText() : JsonSerializer.Serialize(plugin, JsonSerializerOptions.Web), CalendarSchedule.LocalDate(clock.UtcNow, zone)),
-                    PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Queue = job.Queue, Priority = job.Priority,
+                    PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Queue = job.Queue, Priority = job.Priority, Resource = job.Resource,
                     MaxAttempts = job.MaxAttempts, AvailableUtc = clock.UtcNow.AddSeconds(job.DelaySeconds),
                     State = (step.DependsOn?.Length ?? 0) == 0 ? JobState.Pending : JobState.Blocked };
                 Admission.SetOrder(entity); jobs.Add(step.Key, entity);

@@ -70,6 +70,7 @@ builder.Services.AddSingleton<RunMeasures>(); builder.Services.AddSingleton<IHos
 builder.Services.AddSingleton<IHostOperation, RunFactsOperation>(); builder.Services.AddSingleton<IJobCompletionParticipant, RunChangesParticipant>();
 builder.Services.AddSingleton<ApplicationRuns>(); builder.Services.AddSingleton<IHostOperation>(s => s.GetRequiredService<ApplicationRuns>()); builder.Services.AddSingleton<IJobCompletionParticipant>(s => s.GetRequiredService<ApplicationRuns>());
 builder.Services.AddSingleton<ApplicationTrials>();
+builder.Services.AddSingleton<FailureHistoryStore>(); builder.Services.AddSingleton<IJobCompletionParticipant, FailureParticipant>();
 builder.Services.AddSingleton<JobStore>(); builder.Services.AddSingleton<HostOperationRegistry>(); builder.Services.AddSingleton<JobExplainer>();
 builder.Services.AddSingleton<ScheduleService>(); builder.Services.AddSingleton<FileTriggerService>(); builder.Services.AddSingleton<MaintenanceService>(); builder.Services.AddSingleton<BulkRetryService>();
 builder.Services.AddSingleton<IJobStore>(s => s.GetRequiredService<JobStore>());
@@ -111,7 +112,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13–19 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–20 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -232,10 +233,17 @@ api.MapGet("/jobs/{id:guid}", async (Guid id, CancellationToken ct) =>
 // Why a job is (not) running, in plain English; read-only, so Viewer is enough. Never returns payloads or results.
 api.MapGet("/jobs/{id:guid}/why", async (Guid id, JobExplainer explainer, CancellationToken ct) =>
     await explainer.ExplainAsync(id, ct) is { } why ? Results.Ok(why) : Results.NotFound());
+// What helped against a failure, for whoever sees the same one next time. The text is not part of the audit record.
+api.MapPost("/jobs/{id:guid}/solution", async (Guid id, SolveFailure input, FailureHistoryStore failures, HttpContext http, CancellationToken ct) =>
+{
+    http.Items["RunnerAudit"] = new { job = id, action = "solution" };
+    if (input.Text?.Trim() is not { Length: > 0 and <= ScheduleFailure.MaxSolution } text || text.Any(x => char.IsControl(x) && x is not ('\n' or '\r' or '\t'))) return Results.BadRequest(new { error = $"Write what helped, at most {ScheduleFailure.MaxSolution} characters" });
+    return await failures.SolveAsync(id, text, http.User.Identity?.Name ?? "unknown", clock.UtcNow, ct) ? Results.Ok(new { saved = true }) : Results.Conflict(new { error = "Runner has no failure of a schedule for this job" });
+});
 api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageManager packages, CancellationToken ct) =>
 {
     if (!JobInput.Valid(input.Type, input.Payload, catalog) || input.MaxAttempts is < 1 or > 20 || input.IdempotencyKey?.Length > 160 ||
-        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || Admission.ReservedKey(input.IdempotencyKey))
+        input.Priority is < -10 or > 10 || !Admission.ValidQueue(input.Queue) || input.DelaySeconds is < 0 or > 31536000 || Admission.ReservedKey(input.IdempotencyKey) || !SharedResource.Valid(input.Resource))
         return Results.BadRequest(new { error = "Invalid handler, payload, attempt limit, delay or idempotency key" });
     if (!TimeZoneInfo.TryFindSystemTimeZoneById(input.TimeZoneId ?? "UTC", out var zone)) return Results.BadRequest(new { error = "Unknown time zone" });
     await using var db = await factory.CreateDbContextAsync(ct);
@@ -249,7 +257,7 @@ api.MapPost("/jobs", async (SubmitJob input, HandlerCatalog catalog, PackageMana
     if (key is not null && await db.Jobs.AsNoTracking().SingleOrDefaultAsync(x => x.IdempotencyKey == key, ct) is { } existing)
         return existing.Type == input.Type && existing.Payload == normalizedPayload ? Results.Ok(existing) : Results.Conflict(new { error = "Key already used with a different job" });
     var job = new Job { CreatedUtc = clock.UtcNow, Type = input.Type, Payload = normalizedPayload, PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, MaxAttempts = input.MaxAttempts,
-        AvailableUtc = clock.UtcNow.AddSeconds(input.DelaySeconds), IdempotencyKey = key, Queue = input.Queue, Priority = input.Priority };
+        AvailableUtc = clock.UtcNow.AddSeconds(input.DelaySeconds), IdempotencyKey = key, Queue = input.Queue, Priority = input.Priority, Resource = input.Resource };
     Admission.SetOrder(job);
     if (key is null && PlainJobCommands.Supported(db))
         // Admission lock, capacity check and insert in one round trip; same lock order as the EF path below.
@@ -294,6 +302,7 @@ api.MapPost("/jobs/{id:guid}/retry", async (Guid id, BulkRetryService retries, C
 _ = app.Services.GetRequiredService<HandlerCatalog>();
 await app.RunAsync();
 
-public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0, string? TimeZoneId = null);
+public sealed record SolveFailure(string? Text);
+public sealed record SubmitJob(string Type, JsonElement Payload, string? IdempotencyKey = null, int MaxAttempts = 5, int DelaySeconds = 0, string Queue = "default", int Priority = 0, string? TimeZoneId = null, string? Resource = null);
 
 public sealed record JobStateCount(JobState State, int Count);
