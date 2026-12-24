@@ -36,7 +36,7 @@ internal sealed class FlowBench : HttpMessageHandler, IHttpClientFactory
     public Task<JsonObject> Run(string flow, string? input = null, FlowSignals? signals = null, FlowLauncher? launcher = null, Guid? job = null, int depth = 0)
     {
         var clock = new ClusterClock(null!, time);
-        var options = Options.Create(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
+        var options = TestCatalog.Of(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
         var runner = new FlowRunner(new FlowConnectors(this, options, new FakeMail()), new DatabaseCommands(Options.Create(new OperationOptions())), signals, launcher, clock);
         var context = new JobContext(job ?? JobId, "{}", 1)
         {
@@ -264,7 +264,7 @@ internal static class FlowBenchExtensions
     public static async Task RunCancelled(this FlowBench bench, string flow)
     {
         var context = new JobContext(bench.JobId, "{}", 1) { SaveCheckpointAsync = (_, _, _) => throw new OperationCanceledException("lease lost") };
-        var options = Options.Create(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
+        var options = TestCatalog.Of(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
         await new FlowRunner(new FlowConnectors(bench, options, new FakeMail()), new DatabaseCommands(Options.Create(new OperationOptions()))).RunAsync(FlowParser.Parse(flow), null, context, default);
     }
 }
@@ -276,8 +276,8 @@ public sealed partial class StoreTests
 
     private FlowLauncher Launcher(int capacity = 100000)
     {
-        var options = Options.Create(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
-        return new(factory, new FlowPayloadValidator(new FlowConnectors(new FakeApi(), options, new FakeMail()), Options.Create(new OperationOptions())), Options.Create(new RunnerOptions { MaxPendingJobs = capacity }));
+        var options = TestCatalog.Of(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://api.example.com/" } } });
+        return new(factory, new FlowPayloadValidator(new FlowConnectors(new FakeApi(), options, new FakeMail())), Options.Create(new RunnerOptions { MaxPendingJobs = capacity }));
     }
     private Task<Job?> ClaimFlow(DateTime at) => store.ClaimAsync("test-worker", at, TimeSpan.FromSeconds(30), default);
     private const string OneStep = """{"actions":[{"name":"c","type":"compose","value":1}]}""";
@@ -304,7 +304,7 @@ public sealed partial class StoreTests
     [Fact] public async Task Submissions_cannot_pose_as_child_flows()
     {
         await AddFlow("demo", OneStep); await using var db = factory.CreateDbContext();
-        var validator = new FlowPayloadValidator(new FlowConnectors(new FakeApi(), Options.Create(new FlowOptions()), new FakeMail()), Options.Create(new OperationOptions()));
+        var validator = new FlowPayloadValidator(new FlowConnectors(new FakeApi(), TestCatalog.Of(new FlowOptions()), new FakeMail()));
         using var forged = System.Text.Json.JsonDocument.Parse("""{"flow":"demo","version":1,"parent":{"jobId":"00000000-0000-0000-0000-000000000001","path":"x","depth":0}}""");
         Assert.Contains("child flows only", await validator.ValidateAsync(FlowJobHandler.JobType, forged.RootElement, db, default));
         using var nothing = System.Text.Json.JsonDocument.Parse("null"); Assert.NotNull(await validator.ValidateAsync(FlowJobHandler.JobType, nothing.RootElement, db, default));

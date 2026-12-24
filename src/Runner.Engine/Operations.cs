@@ -13,6 +13,8 @@ public sealed class OperationOptions
 {
     public Dictionary<string, DatabaseConnection> Connections { get; set; } = new(StringComparer.Ordinal);
     public Dictionary<string, ApplicationDefinition> Applications { get; set; } = new(StringComparer.Ordinal);
+    /// <summary>Values that applications receive through <see cref="ApplicationDefinition.SecretSettings"/>.</summary>
+    public Dictionary<string, string> Secrets { get; set; } = new(StringComparer.Ordinal);
     /// <summary>Folders in which administrators may choose programs in the dashboard. Empty allows every folder.</summary>
     public string[] ApplicationFolders { get; set; } = [];
 }
@@ -28,10 +30,11 @@ public sealed record DatabaseResult(int? AffectedRows, object? Scalar, List<Dict
 /// <summary>A job operation failure with a stable code; plugins observe it as <see cref="Runner.Contracts.RunnerOperationException"/>.</summary>
 public sealed class JobExecutionException(string code) : Runner.Contracts.RunnerOperationException(code);
 
-public sealed class DatabaseCommands(IOptions<OperationOptions> options)
+public sealed class DatabaseCommands(IOptions<OperationOptions> options, ConnectionCatalog? catalog = null)
 {
-    public bool IsValid(DatabaseRequest? request) => request is not null && request.Connection is not null &&
-        options.Value.Connections.TryGetValue(request.Connection, out var connection) &&
+    public async Task<bool> IsValidAsync(DatabaseRequest? request, CancellationToken ct) => IsValid(request, request?.Connection is null ? null : await FindAsync(request.Connection, ct));
+    private async Task<DatabaseConnection?> FindAsync(string name, CancellationToken ct) => catalog is null ? options.Value.Connections.GetValueOrDefault(name) : await catalog.DatabaseAsync(name, ct);
+    private static bool IsValid(DatabaseRequest? request, DatabaseConnection? connection) => request is not null && connection is not null &&
         connection.Provider is "Postgres" or "Mssql" && !string.IsNullOrWhiteSpace(connection.ConnectionString) &&
         !string.IsNullOrWhiteSpace(request.CommandText) && Encoding.UTF8.GetByteCount(request.CommandText) <= 32768 &&
         request.Mode is "execute" or "query" or "scalar" && request.CommandType is "Text" or "StoredProcedure" &&
@@ -53,8 +56,9 @@ public sealed class DatabaseCommands(IOptions<OperationOptions> options)
 
     public async Task<DatabaseResult> RunAsync(DatabaseRequest request, CancellationToken ct)
     {
-        if (!IsValid(request)) throw new JobExecutionException("invalid_database_operation");
-        await using var connection = CreateConnection(options.Value.Connections[request.Connection]);
+        var definition = request.Connection is null ? null : await FindAsync(request.Connection, ct);
+        if (!IsValid(request, definition)) throw new JobExecutionException("invalid_database_operation");
+        await using var connection = CreateConnection(definition!);
         await using var command = connection.CreateCommand();
         command.CommandText = request.CommandText;
         command.CommandTimeout = request.TimeoutSeconds;

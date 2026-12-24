@@ -17,6 +17,11 @@ public sealed class ApplicationDefinition
     public Dictionary<string, string> Environment { get; set; } = [];
     /// <summary>Configuration keys a job may set: exact names (<c>Report:Day</c>) or a whole section (<c>Report:*</c>).</summary>
     public string[] AllowedSettings { get; set; } = [];
+    /// <summary>
+    /// Settings with a secret value: setting name → <c>secret/NAME</c> or <c>connection/NAME</c>. The value is looked up when
+    /// the application starts; jobs neither contain it nor can they set these names.
+    /// </summary>
+    public Dictionary<string, string> SecretSettings { get; set; } = [];
     /// <summary>Loads Runner's startup hook into the .NET 6+ application: its ILogger messages and spans then reach the job.</summary>
     public bool Attach { get; set; }
     /// <summary>
@@ -30,7 +35,7 @@ public sealed class ApplicationDefinition
 public sealed record ProcessRequest(string Application, string[]? Arguments = null, int TimeoutSeconds = 300, Dictionary<string, JsonElement>? Settings = null);
 public sealed record ProcessResult(int ExitCode, string StandardOutput, string StandardError, bool OutputTruncated);
 
-public sealed partial class ApplicationCommands(IOptions<OperationOptions> options, ApplicationCatalog? catalog = null)
+public sealed partial class ApplicationCommands(IOptions<OperationOptions> options, ApplicationCatalog? catalog = null, ConnectionCatalog? connections = null)
 {
     private const int MaxHookLine = 256 * 1024;
     public static string HookPath => Path.Combine(AppContext.BaseDirectory, "hooks", "Runner.AppHook.dll");
@@ -53,7 +58,7 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
 
     // Settings become environment variables of the application, so a name outside the administrator's list could reach
     // the loader or the runtime (PATH, DOTNET_*). A section pattern is safe because its variables always contain "__".
-    private static bool Allowed(ApplicationDefinition application, string name) => name.Length <= 200 && SettingName().IsMatch(name) &&
+    private static bool Allowed(ApplicationDefinition application, string name) => !application.SecretSettings.Keys.Any(x => x.Equals(name, StringComparison.OrdinalIgnoreCase)) && name.Length <= 200 && SettingName().IsMatch(name) &&
         application.AllowedSettings.Any(x => x.Length > 2 && x.EndsWith(":*", StringComparison.Ordinal)
             ? name.StartsWith(x[..^1], StringComparison.OrdinalIgnoreCase) : name.Equals(x, StringComparison.OrdinalIgnoreCase));
 
@@ -80,6 +85,10 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         return result;
     }
 
+    /// <summary>An isolated child has no catalog: its parent resolved everything into the options.</summary>
+    private async Task<(string Value, string[] Hidden)?> SecretAsync(string reference, CancellationToken ct) =>
+        await (connections ?? new ConnectionCatalog(options, Options.Create(new ConnectorOptions()))).SecretAsync(reference, ct);
+
     private static async Task ReportAsync(ApplicationLog log, JobContext context, CancellationToken ct)
     {
         if (context.InvokeHostAsync is not { } invoke) return;
@@ -97,15 +106,22 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         var fileName = definition.FileName;
         var folder = string.IsNullOrEmpty(definition.WorkingDirectory) ? Path.GetDirectoryName(definition.FileName)! : definition.WorkingDirectory;
         var arguments = definition.Arguments.Concat(request.Arguments ?? []);
-        var settings = (request.Settings ?? []).ToDictionary(x => x.Key, x => Text(x.Value)!);
+        var values = new Dictionary<string, JsonElement>(request.Settings ?? []); var hidden = new List<string>();
+        foreach (var (name, reference) in definition.SecretSettings)
+        {
+            if (await SecretAsync(reference, ct) is not var (value, hide)) throw new JobExecutionException("application_secret_not_configured");
+            values[name] = JsonSerializer.SerializeToElement(value); hidden.AddRange(hide);
+        }
+        log?.Hide(hidden);
+        var settings = values.ToDictionary(x => x.Key, x => Text(x.Value)!);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(request.TimeoutSeconds));
         ApplicationCopy? copy = null;
         try
         {
-            if (definition.SettingsFile.Length > 0 && request.Settings is { Count: > 0 })
+            if (definition.SettingsFile.Length > 0 && values.Count > 0)
             {
-                copy = await Task.Run(() => ApplicationCopy.Create(folder, definition.SettingsFile, request.Settings, timeout.Token), timeout.Token);
+                copy = await Task.Run(() => ApplicationCopy.Create(folder, definition.SettingsFile, values, timeout.Token), timeout.Token);
                 (fileName, arguments, folder) = (copy.Relocate(fileName), arguments.Select(copy.Relocate).ToArray(), copy.Folder);
                 settings = [];
             }
@@ -122,7 +138,8 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
             if (trace is not null) start.Environment["TRACEPARENT"] = trace.Id;
             foreach (var argument in arguments) start.ArgumentList.Add(argument);
             using var hook = log is not null && definition.Attach ? OpenHook(start, settings, log) : null;
-            return await RunAsync(start, hook, log, trace, timeout, ct);
+            var result = await RunAsync(start, hook, log, trace, timeout, ct);
+            return hidden.Count == 0 ? result : result with { StandardOutput = ApplicationLog.Hide(result.StandardOutput, hidden), StandardError = ApplicationLog.Hide(result.StandardError, hidden) };
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw new JobExecutionException("process_timeout"); }
         finally { copy?.Dispose(); }

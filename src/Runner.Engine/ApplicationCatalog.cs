@@ -23,6 +23,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     private static readonly string[] Shells = ["cmd", "command", "powershell", "pwsh", "wscript", "cscript", "mshta", "sh", "bash", "dash", "zsh", "ksh", "fish", "csh", "tcsh", "busybox"];
 
     [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")] private static partial Regex ApplicationName();
+    [GeneratedRegex("^(secret|connection)/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")] private static partial Regex SecretReference();
     [GeneratedRegex("^[A-Za-z_][A-Za-z0-9_.()-]{0,199}$")] private static partial Regex VariableName();
 
     public async Task<ApplicationDefinition?> FindAsync(string name, CancellationToken ct)
@@ -36,7 +37,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     {
         var all = new Dictionary<string, ApplicationDefinition>(options.Value.Applications, StringComparer.Ordinal);
         foreach (var record in await ListAsync(ct)) if (Read(record) is { } definition) all.TryAdd(record.Name, definition);
-        return new() { Connections = options.Value.Connections, Applications = all, ApplicationFolders = options.Value.ApplicationFolders };
+        return new() { Connections = options.Value.Connections, Secrets = options.Value.Secrets, Applications = all, ApplicationFolders = options.Value.ApplicationFolders };
     }
 
     public async Task<List<ApplicationRecord>> ListAsync(CancellationToken ct)
@@ -62,7 +63,7 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
     public string? Problem(string name, ApplicationDefinition x)
     {
         if (!ApplicationName().IsMatch(name)) return "Use letters, digits, '.', '-' and '_' in the name (at most 64)";
-        if (x.FileName is null || x.WorkingDirectory is null || x.SettingsFile is null || x.Arguments is null || x.AllowedSettings is null || x.Environment is null) return "The definition is incomplete";
+        if (x.FileName is null || x.WorkingDirectory is null || x.SettingsFile is null || x.Arguments is null || x.AllowedSettings is null || x.Environment is null || x.SecretSettings is null) return "The definition is incomplete";
         if (!Path.IsPathFullyQualified(x.FileName) || x.FileName.Contains('\0') || !File.Exists(x.FileName)) return "The program was not found on this server, or Runner's account may not read it";
         if (!Permitted(x.FileName)) return "Programs in this folder are not allowed (Operations:ApplicationFolders)";
         // Batch files are run by cmd.exe, which interprets their arguments.
@@ -72,6 +73,8 @@ public sealed partial class ApplicationCatalog(IDbContextFactory<RunnerDb> facto
         if (x.Arguments.Length > 32 || x.Arguments.Any(a => a is null || a.Contains('\0'))) return "At most 32 fixed arguments are allowed";
         if (x.AllowedSettings.Length > 64 || x.AllowedSettings.Any(s => s is null || s.Length > 200 || !ApplicationCommands.SettingName().IsMatch(s.EndsWith(":*", StringComparison.Ordinal) ? s[..^2] : s)))
             return "A parameter name is not valid, or there are more than 64";
+        if (x.SecretSettings.Count > 32 || x.SecretSettings.Any(s => s.Key.Length > 200 || !ApplicationCommands.SettingName().IsMatch(s.Key) || s.Value is null || !SecretReference().IsMatch(s.Value)))
+            return "A secret setting is not valid, or there are more than 32";
         if (x.Environment.Any(e => !VariableName().IsMatch(e.Key) || e.Value is null || e.Value.Contains('\0'))) return "An environment variable is not valid";
         var folder = x.WorkingDirectory.Length > 0 ? x.WorkingDirectory : Path.GetDirectoryName(x.FileName)!;
         if (x.SettingsFile.Length > 0 && (Path.IsPathRooted(x.SettingsFile) || x.SettingsFile.Split('/', '\\').Contains("..") || !File.Exists(Path.Combine(folder, x.SettingsFile)))) return "The settings file was not found in the application's folder";

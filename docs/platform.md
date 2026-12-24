@@ -6,7 +6,7 @@ This release adds schema version 6. Stop **all** hosts, back up the database and
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-The command applies core versions 2–7 and 13–15 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
+The command applies core versions 2–7 and 13–16 and then module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), preserves existing definitions/jobs/packages, initializes existing channels with unlimited parallel capacity unless already sequential, and can be rerun. New installations use `--initialize`. Runtime identities need DML privileges; upgrades need a separate DDL identity. Rollback uses the backup and matching application version. Do not mix old and new hosts: older versions do not enforce placement, drain, cluster limits or workflow dependencies.
 
 ## 1. Server inventory and drain
 
@@ -136,6 +136,34 @@ Cron uses **five fields**, minute resolution, via the small Cronos expression li
 - `Skip` advances from now and drops occurrences more than 60 seconds late.
 - `CatchUp` advances from the previous occurrence and emits at most **one per schedule per scheduler cycle**, within the 50-schedule batch. Backlog drains gradually.
 
+### Every few days or weeks, and working days
+
+A schedule can have a `rule` instead of `cron`. The dashboard offers it as **Calendar rule**, and for applications directly under **Repeat**.
+
+| Rule | Meaning |
+|---|---|
+| `{"every":"day","count":3,"time":"09:00","from":"2027-01-04"}` | Every third day, counted from that day |
+| `{"every":"week","count":2,"time":"09:00","from":"2027-01-04","days":[1,5]}` | Monday and Friday of every second week. Weeks start on Monday; 0 is Sunday |
+| `{"every":"workday","count":-1,"time":"18:00"}` | Last working day of the month; `1` is the first, `-2` the second to last. A month without that day is left out |
+
+![Last working day of the month](images/application-timetable.png)
+
+`holidayCalendar` names a calendar from [Set up](set-up.md#holidays-and-days-off). A schedule of any kind does not run on its days off. The day is the local day in the schedule's time zone. Without a calendar, working days are Monday to Friday. Daylight saving works as for cron.
+
+### If the previous run has not finished
+
+`overlapPolicy` decides what happens when a run is due and the job of the previous one is still open. Waiting for a retry counts as open.
+
+| Policy | Effect |
+|---|---|
+| `Skip` | The run is left out and shown in the history. It raises no deadline alert. The dashboard's choice for new schedules |
+| `Wait` | The run starts as soon as the previous one has ended. Runs that became due in the meantime are made up according to the missed-run policy, so `Skip` is not possible there |
+| `Allow` | Both run. The default of the API and of existing schedules |
+
+![Calendar rule and overlap choice in the editor](images/schedule-rule.png)
+
+**Run now** follows the same rule and answers 409 while a run is open. The decision is made in the database, so it holds on a cluster. It covers the latest job of the schedule: retrying an older failed job by hand is not held back.
+
 ### Names, edits, pause and run now
 
 A schedule has an optional `name` (up to 120 characters). **Open** in the dashboard, or `GET /api/schedules/{id}`, shows its next five occurrences and its recorded runs. Editing sends the `revision` that was read; if someone else changed the schedule first, the server answers 409 and changes nothing. A pause stops new dispatches only: jobs already queued continue. A resumed schedule starts at its next future occurrence and does not make up for the time it was paused. **Run now** queues one job and leaves the timetable alone.
@@ -144,7 +172,7 @@ Each dispatch records a run in the same transaction as its job. Runs outlive the
 
 ### Alert when a run is missed
 
-`deadlineSeconds` (60–86400) raises one `schedule_missed` alert when a due run has not **succeeded** within that time, whether it failed, is still waiting, or was never dispatched. Alerts use the normal inbox and webhook outbox; the body carries `scheduleId`. Only the elected scheduler node checks deadlines. If no node runs at all, nobody can raise the alert, so also monitor `/health/ready` from outside.
+`deadlineSeconds` (60–86400) raises one `schedule_missed` alert when a due run has not **succeeded** within that time, whether it failed, is still waiting, or was never dispatched. Alerts use the normal inbox and webhook outbox; the body carries `scheduleId`. Only the elected scheduler node checks deadlines. If no node runs at all, nobody can raise the alert, so also set up an [outside monitor](set-up.md#notice-when-runner-itself-stops).
 
 Schedule advancement and the pinned job insert remain one transaction; competing/stale schedulers use compare-and-swap. Cron is calculated only for due schedules. There are no per-schedule timers, polling loops or persisted tick rows. Schedule dispatch resolution also includes `Runner__SchedulerSeconds` (default 5 seconds) and worker discovery latency.
 

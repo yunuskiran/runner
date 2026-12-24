@@ -47,7 +47,7 @@ public sealed class IntegrationModule : IRunnerModule
     ];
 }
 
-public sealed class IntegrationPayloadValidator(FlowConnectors connectors, IOptions<OperationOptions> operations) : IJobPayloadValidator
+public sealed class IntegrationPayloadValidator(ConnectionCatalog catalog) : IJobPayloadValidator
 {
     public bool Handles(string type) => type == IntegrationJobHandler.JobType;
     public async Task<string?> ValidateAsync(string type, JsonElement payload, RunnerDb db, CancellationToken ct)
@@ -58,12 +58,12 @@ public sealed class IntegrationPayloadValidator(FlowConnectors connectors, IOpti
         if (request?.Integration is null || !IntegrationParser.IntegrationName().IsMatch(request.Integration) || request.Version < 1) return "Integration payload needs a name and a pinned version";
         var record = await db.Set<IntegrationRecord>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == request.Integration && x.Version == request.Version, ct);
         if (record is null || !record.Enabled) return "Unknown or disabled integration version";
-        return MissingResources(IntegrationParser.Parse(record.DefinitionJson), connectors, operations.Value);
+        return MissingResources(IntegrationParser.Parse(record.DefinitionJson), await catalog.NamesAsync(ct));
     }
 
-    public static string? MissingResources(IntegrationDocument d, FlowConnectors connectors, OperationOptions operations)
+    public static string? MissingResources(IntegrationDocument d, ResourceNames resources)
     {
-        bool Has(string type, string name) => type == "database" ? operations.Connections.TryGetValue(name, out var c) && c.Provider is "Postgres" or "Mssql" : connectors.HasHttp(name);
+        bool Has(string type, string name) => type == "database" ? resources.Databases.TryGetValue(name, out var provider) && provider is "Postgres" or "Mssql" : resources.Http.Contains(name);
         if (!Has(d.Source.Type, d.Source.Connection)) return $"Source {d.Source.Type} connection '{d.Source.Connection}' is not configured";
         if (!Has(d.Target.Type, d.Target.Connection)) return $"Target {d.Target.Type} connection '{d.Target.Connection}' is not configured";
         return null;
@@ -110,24 +110,24 @@ public static class IntegrationRegistration
             var record = await db.Set<IntegrationRecord>().AsNoTracking().SingleOrDefaultAsync(x => x.Name == name && x.Version == version, ct);
             return record is null ? Results.NotFound() : Results.Ok(new { record.Id, record.Name, record.Version, record.Enabled, record.CreatedUtc, definition = JsonNode.Parse(record.DefinitionJson) });
         });
-        group.MapPost("/validate", (JsonElement definition, FlowConnectors connectors, IOptions<OperationOptions> operations) =>
+        group.MapPost("/validate", async (JsonElement definition, ConnectionCatalog catalog, CancellationToken ct) =>
         {
             try
             {
-                var document = IntegrationParser.Parse(definition.GetRawText());
-                return Results.Ok(new { valid = true, warning = IntegrationPayloadValidator.MissingResources(document, connectors, operations.Value),
-                    previewSql = document.Target.Type == "database" ? IntegrationSql.Build(document, operations.Value.Connections.GetValueOrDefault(document.Target.Connection)?.Provider == "Mssql", 1) : null });
+                var document = IntegrationParser.Parse(definition.GetRawText()); var resources = await catalog.NamesAsync(ct);
+                return Results.Ok(new { valid = true, warning = IntegrationPayloadValidator.MissingResources(document, resources),
+                    previewSql = document.Target.Type == "database" ? IntegrationSql.Build(document, resources.Databases.GetValueOrDefault(document.Target.Connection) == "Mssql", 1) : null });
             }
             catch (IntegrationValidationException e) { return Results.BadRequest(new { valid = false, error = e.Message }); }
         });
-        group.MapPost("/", async (RegisterIntegration input, FlowConnectors connectors, IOptions<OperationOptions> operations, IDbContextFactory<RunnerDb> factory, HttpContext http, CancellationToken ct) =>
+        group.MapPost("/", async (RegisterIntegration input, ConnectionCatalog catalog, IDbContextFactory<RunnerDb> factory, HttpContext http, CancellationToken ct) =>
         {
             if (input.Name is null || !IntegrationParser.IntegrationName().IsMatch(input.Name) || input.Version is < 1 or > 1000000 || input.Definition.ValueKind != JsonValueKind.Object)
                 return Results.BadRequest(new { error = "Name must use letters, digits, '.', '_' or '-'; version 1–1000000; definition must be an object" });
             var json = input.Definition.GetRawText();
             try
             {
-                if (IntegrationPayloadValidator.MissingResources(IntegrationParser.Parse(json), connectors, operations.Value) is { } missing) return Results.BadRequest(new { error = missing });
+                if (IntegrationPayloadValidator.MissingResources(IntegrationParser.Parse(json), await catalog.NamesAsync(ct)) is { } missing) return Results.BadRequest(new { error = missing });
             }
             catch (IntegrationValidationException e) { return Results.BadRequest(new { error = e.Message }); }
             var record = new IntegrationRecord { Name = input.Name, Version = input.Version, DefinitionJson = json,

@@ -82,7 +82,7 @@ public sealed partial class StoreTests
     [Fact] public async Task Upgrade_from_before_schedule_operations_applies_both_versions()
     {
         await AddSchedule(); await using var db = factory.CreateDbContext();
-        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"Applications\"; DROP TABLE \"ScheduleRuns\"; ALTER TABLE \"Schedules\" DROP COLUMN \"MaxAttempts\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Name\"; ALTER TABLE \"Schedules\" DROP COLUMN \"DeadlineSeconds\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Revision\"; ALTER TABLE \"Alerts\" DROP COLUMN \"ScheduleId\"; ALTER TABLE \"Jobs\" DROP COLUMN \"WakeRequested\";");
+        await UndoSetupAsync(db); await db.Database.ExecuteSqlRawAsync("DROP TABLE \"Applications\"; DROP TABLE \"ScheduleRuns\"; ALTER TABLE \"Schedules\" DROP COLUMN \"MaxAttempts\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Name\"; ALTER TABLE \"Schedules\" DROP COLUMN \"DeadlineSeconds\"; ALTER TABLE \"Schedules\" DROP COLUMN \"Revision\"; ALTER TABLE \"Alerts\" DROP COLUMN \"ScheduleId\"; ALTER TABLE \"Jobs\" DROP COLUMN \"WakeRequested\";");
         await SchemaUpgrade.ApplyAllAsync(db);
         Assert.Equal(5, (await db.Schedules.AsNoTracking().SingleAsync()).MaxAttempts);
     }

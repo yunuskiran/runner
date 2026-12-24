@@ -91,8 +91,8 @@ public static class PlainJobCommands
           INSERT INTO [dbo].[JobLogs]([Id],[JobId],[LeaseToken],[TimestampUtc],[Level],[Message])
             VALUES(@logId,@id,@token,@now,@level,@message);
           IF @alert=1
-            INSERT INTO [dbo].[Alerts]([Id],[JobId],[JobType],[ErrorCode],[CreatedUtc],[Acknowledged],[DeliveryState],[DeliveryAttempts],[NextDeliveryUtc],[DeliveryToken],[DeliveryLeaseUtc])
-              VALUES(@token,@id,@type,@alertError,@now,0,N'Pending',0,@now,NULL,NULL);
+            INSERT INTO [dbo].[Alerts]([Id],[JobId],[JobType],[ErrorCode],[CreatedUtc],[Acknowledged],[Routed],[DeliveryState],[DeliveryAttempts],[NextDeliveryUtc],[DeliveryToken],[DeliveryLeaseUtc])
+              VALUES(@token,@id,@type,@alertError,@now,0,0,N'Pending',0,@now,NULL,NULL);
           COMMIT TRANSACTION; SELECT 1;
         END
         ELSE BEGIN ROLLBACK TRANSACTION; SELECT 0; END
@@ -113,8 +113,8 @@ public static class PlainJobCommands
           INSERT INTO "JobLogs"("Id","JobId","LeaseToken","TimestampUtc","Level","Message")
           SELECT @logId,@id,@token,@now,@level,@message FROM completed),
         alert AS (
-          INSERT INTO "Alerts"("Id","JobId","JobType","ErrorCode","CreatedUtc","Acknowledged","DeliveryState","DeliveryAttempts","NextDeliveryUtc","DeliveryToken","DeliveryLeaseUtc")
-          SELECT @token,@id,@type,@alertError,@now,FALSE,'Pending',0,@now,NULL,NULL FROM completed WHERE @alert)
+          INSERT INTO "Alerts"("Id","JobId","JobType","ErrorCode","CreatedUtc","Acknowledged","Routed","DeliveryState","DeliveryAttempts","NextDeliveryUtc","DeliveryToken","DeliveryLeaseUtc")
+          SELECT @token,@id,@type,@alertError,@now,FALSE,FALSE,'Pending',0,@now,NULL,NULL FROM completed WHERE @alert)
         SELECT COUNT(*)::int FROM completed
         """;
 

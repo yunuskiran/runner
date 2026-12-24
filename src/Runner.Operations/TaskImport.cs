@@ -1,17 +1,18 @@
 using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using Runner.Engine;
 namespace Runner.Operations;
 
-/// <summary>One timetable of a task: a five-field cron expression, or an interval when cron cannot express it.</summary>
-public sealed record ImportedTimetable(string Text, string? Cron, int IntervalSeconds, string TimeZoneId, string MisfirePolicy);
+/// <summary>One timetable of a task: a five-field cron expression, a calendar rule for every few days or weeks, or an interval.</summary>
+public sealed record ImportedTimetable(string Text, string? Cron, int IntervalSeconds, string TimeZoneId, string MisfirePolicy, string? Rule = null);
 /// <param name="Problem">Why the task cannot be imported; null when it can.</param>
 /// <param name="Notes">What differs from Task Scheduler and is worth knowing before switching over.</param>
 public sealed record ImportedTask(string Name, bool Enabled, string Program, ApplicationDefinition? Definition, int TimeoutSeconds, int MaxAttempts,
-    IReadOnlyList<ImportedTimetable> Timetables, IReadOnlyList<string> Notes, string? Problem);
+    IReadOnlyList<ImportedTimetable> Timetables, IReadOnlyList<string> Notes, string? Problem, string OverlapPolicy = OverlapPolicies.Skip);
 
 /// <summary>Reads tasks exported from Windows Task Scheduler (<c>Export…</c>, or <c>schtasks /query /xml</c>). It only reads: nothing is run or saved.</summary>
 public static partial class TaskImport
@@ -77,12 +78,15 @@ public static partial class TaskImport
         if (definition is not null && new[] { definition.FileName, definition.WorkingDirectory }.Concat(definition.Arguments).Select(x => Variable().Match(x)).FirstOrDefault(x => x.Success) is { } left)
             notes.Add($"{left.Value} is not replaced by Runner. Change the application after the import");
         var misfire = Text(settings, "StartWhenAvailable") == "true" ? "Coalesce" : "Skip";
-        var timetables = new List<ImportedTimetable>(); var repeats = false;
+        // Task Scheduler's default does not start a second instance.
+        var instances = Text(settings, "MultipleInstancesPolicy"); var overlap = instances switch { "Parallel" => OverlapPolicies.Allow, "Queue" => OverlapPolicies.Wait, _ => OverlapPolicies.Skip };
+        if (instances == "StopExisting") notes.Add("Task Scheduler stopped the running program for the next one. Runner leaves out the next run instead, until the running one has finished");
+        if (overlap == OverlapPolicies.Wait && misfire == "Skip") { misfire = "Coalesce"; notes.Add("A start missed while Runner was stopped is made up once, because this task waits for its previous run"); }
+        var timetables = new List<ImportedTimetable>();
         foreach (var trigger in Child(task, "Triggers")?.Elements() ?? [])
         {
             if (Text(trigger, "Enabled") == "false") continue;
             if (Instant(Text(trigger, "EndBoundary")) is { } end) { if (end.Time < localNow) continue; notes.Add($"One timetable ends on {end.Time:yyyy-MM-dd}. Runner has no end date: pause the schedule then"); }
-            repeats |= Child(trigger, "Repetition") is not null;
             var found = Convert(trigger, out var note);
             if (note is not null) notes.Add(note);
             if (Instant(Text(trigger, "StartBoundary")) is { } start && start.Time > localNow && found.Count > 0) notes.Add($"One timetable starts on {start.Time:yyyy-MM-dd}. Resume the schedule then");
@@ -91,13 +95,11 @@ public static partial class TaskImport
         timetables = [.. timetables.Distinct()];
         if (timetables.Count > MaxTimetables) { problem ??= "The task has too many different start times"; timetables.Clear(); }
         if (timetables.Count == 0) notes.Add("No timetable is imported. Start it by hand, or add a schedule afterwards");
-        // Task Scheduler's default starts no second instance; Runner's schedules do not wait for the previous run.
-        if (repeats && Text(settings, "MultipleInstancesPolicy") is not "Parallel") notes.Add("Runner starts the next run even if the previous one is still running. Choose a time limit shorter than the repetition");
         var principal = Child(Child(task, "Principals"), "Principal");
         if ((Text(principal, "UserId") ?? Text(principal, "GroupId")) is { Length: > 0 } user) notes.Add($"It ran as {(user == "S-1-5-18" ? "SYSTEM" : user)}. In Runner it runs as Runner's own user, which needs the same access");
         var limit = Duration(Text(settings, "ExecutionTimeLimit")) ?? TimeSpan.FromDays(3);
         var restart = Child(settings, "RestartOnFailure"); var attempts = int.TryParse(Text(restart, "Count"), NumberStyles.None, CultureInfo.InvariantCulture, out var count) ? Math.Min(count, 19) + 1 : 1;
-        return new(name, Text(settings, "Enabled") != "false", program, definition, limit <= TimeSpan.Zero ? 86400 : (int)Math.Clamp(limit.TotalSeconds, 1, 86400), attempts, timetables, notes, problem);
+        return new(name, Text(settings, "Enabled") != "false", program, definition, limit <= TimeSpan.Zero ? 86400 : (int)Math.Clamp(limit.TotalSeconds, 1, 86400), attempts, timetables, notes, problem, overlap);
     }
 
     /// <summary>Only well-known folders: the server's environment also holds secrets, which a file must not be able to read.</summary>
@@ -164,15 +166,22 @@ public static partial class TaskImport
         var text = step == 0 ? $"at {start.Time:HH:mm}" : $"every {Span(step)} from {start.Time:HH:mm}" + (window < Day ? $" for {Span(window)}" : "");
         if (Child(trigger, "ScheduleByDay") is { } daily)
         {
-            if (Number(daily, "DaysInterval") is var days and not 1) { note = $"\"Every {days} days\" cannot be expressed as a timetable; it was left out"; return []; }
+            var days = Number(daily, "DaysInterval");
+            if (days != 1 && step == 0 && days is >= 1 and <= 366)
+                return [Rule($"Every {days} days {text}, counted from {start.Time:yyyy-MM-dd}", new("day", days, $"{start.Time:HH:mm}", DateOnly.FromDateTime(start.Time)))];
+            if (days != 1) { note = $"\"Every {days} days\" with a repetition cannot be taken over exactly; it was left out"; return []; }
             return Crons([.. times.Select(x => x % Day)], "* * *", "Every day " + text, out note);
         }
         if (times[^1] >= Day) { note = "A repetition past midnight on selected days was left out"; return []; }
         if (Child(trigger, "ScheduleByWeek") is { } weekly)
         {
-            if (Number(weekly, "WeeksInterval") is var weeks and not 1) { note = $"\"Every {weeks} weeks\" cannot be expressed as a timetable; it was left out"; return []; }
-            var days = Names(Child(weekly, "DaysOfWeek"), Weekdays);
+            var days = Names(Child(weekly, "DaysOfWeek"), Weekdays); var weeks = Number(weekly, "WeeksInterval");
             if (days.Count == 0) { note = "A weekly trigger without a day was left out"; return []; }
+            // Which week a day before the start day belongs to depends on where a week begins, so such a combination is not guessed.
+            var first = (int)start.Time.DayOfWeek;
+            if (weeks is > 1 and <= 52 && step == 0 && (days is [var only] ? only == first : first > 0 && days.All(x => x >= first)))
+                return [Rule($"{string.Join(", ", days.Select(x => Weekdays[x]))} {text}, every {weeks} weeks counted from {start.Time:yyyy-MM-dd}", new("week", weeks, $"{start.Time:HH:mm}", DateOnly.FromDateTime(start.Time), [.. days]))];
+            if (weeks != 1) { note = $"\"Every {weeks} weeks\" with these days or repetitions cannot be taken over exactly; it was left out"; return []; }
             return Crons(times, "* * " + List(days), string.Join(", ", days.Select(x => Weekdays[x])) + " " + text, out note);
         }
         var months = Names(Child(Child(trigger, "ScheduleByMonth") ?? Child(trigger, "ScheduleByMonthDayOfWeek"), "Months"), Months).Select(x => x + 1).ToList();
@@ -198,6 +207,8 @@ public static partial class TaskImport
         }
         note = "A trigger was not understood and left out"; return [];
     }
+
+    private static ImportedTimetable Rule(string text, CalendarRule rule) => new(text, null, 60, "", "", JsonSerializer.Serialize(rule, JsonSerializerOptions.Web));
 
     /// <summary>Hours with the same minutes share one expression: 09:00 every 40 minutes becomes <c>0,40</c> and <c>20</c> in alternating hours.</summary>
     private static List<ImportedTimetable> Crons(int[] times, string days, string text, out string? note)

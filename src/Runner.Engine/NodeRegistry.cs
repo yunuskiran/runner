@@ -110,7 +110,10 @@ public sealed class NodeRegistry(IDbContextFactory<RunnerDb> factory, IOptions<R
         var versions = await db.PluginPackages.AsNoTracking().OrderBy(x => x.PackageId).ThenBy(x => x.Version)
             .Select(x => new { x.PackageId, x.Version, x.ManifestJson }).Take(10001).ToListAsync(ct);
         if (versions.Count > 10000) throw new InvalidOperationException("Package registry exceeds the supported 10000-version placement limit");
-        Volatile.Write(ref compatiblePackages, versions.Where(x => PluginManifest.Parse(x.ManifestJson).Incompatibilities(Capabilities).Length == 0)
+        // Database connections entered in the dashboard exist on every node.
+        var stored = await db.Connections.AsNoTracking().Where(x => x.Kind == ConnectionKinds.Database).Select(x => x.Name).ToListAsync(ct);
+        var capabilities = Capabilities with { Resources = [.. Capabilities.Resources.Union(stored.Select(x => "connection:" + x))] };
+        Volatile.Write(ref compatiblePackages, versions.Where(x => PluginManifest.Parse(x.ManifestJson).Incompatibilities(capabilities).Length == 0)
             .Select(x => x.PackageId + "@" + x.Version).ToArray());
         refreshedStamp = stamp; packagesLoaded = true;
     }

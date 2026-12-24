@@ -170,10 +170,10 @@ public static class SchemaUpgrade
     private static readonly ModuleUpgrade ScheduleOperations = new(ScheduleOperationsVersion, "ScheduleRuns", typeof(SchemaUpgrade).Assembly,
         "Runner.Engine.Migrations.013-schedule-operations", async (db, ct) =>
         {
-            await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
+            await db.ScheduleRuns.Probe(db).Select(x => new { x.ScheduleId, x.DueUtc, x.JobId, x.Manual, x.CheckUtc, x.Missed }).Take(1).ToListAsync(ct);
             // Only this version's columns: later versions add more to the same table.
             await db.Schedules.Probe(db).Select(x => new { x.Name, x.DeadlineSeconds, x.Revision }).Take(1).ToListAsync(ct);
-            await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
+            await db.Alerts.Probe(db).Select(x => x.ScheduleId).Take(1).ToListAsync(ct);
             await db.Jobs.Probe(db).Take(1).ToListAsync(ct);
         });
 
@@ -192,14 +192,28 @@ public static class SchemaUpgrade
         "Runner.Engine.Migrations.015-usual-runs", async (db, ct) =>
         {
             await db.RunMeasurements.Probe(db).Take(1).ToListAsync(ct);
-            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+            await db.Schedules.Probe(db).Select(x => x.WatchUnusual).Take(1).ToListAsync(ct);
         });
 
-    /// <summary>Core versions 2–7 and 13–15 together with every registered module upgrade, in version order. Repeatable.</summary>
+    /// <summary>Version 16: overlap policy, calendar rules and holidays of schedules, stored connections and alert recipients.</summary>
+    public const int OperatorSetupVersion = 16;
+    private static readonly ModuleUpgrade OperatorSetup = new(OperatorSetupVersion, "AlertRoutes", typeof(SchemaUpgrade).Assembly,
+        "Runner.Engine.Migrations.016-operator-setup", async (db, ct) =>
+        {
+            await db.Schedules.Probe(db).Take(1).ToListAsync(ct);
+            await db.ScheduleRuns.Probe(db).Take(1).ToListAsync(ct);
+            await db.Alerts.Probe(db).Take(1).ToListAsync(ct);
+            await db.HolidayCalendars.Probe(db).Take(1).ToListAsync(ct);
+            await db.Connections.Probe(db).Take(1).ToListAsync(ct);
+            await db.AlertRoutes.Probe(db).Take(1).ToListAsync(ct);
+            await db.AlertDeliveries.Probe(db).Take(1).ToListAsync(ct);
+        });
+
+    /// <summary>Core versions 2–7 and 13–16 together with every registered module upgrade, in version order. Repeatable.</summary>
     public static async Task ApplyAllAsync(RunnerDb db, CancellationToken ct = default)
     {
         await ApplyCheckpointsAsync(db, ct);
-        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).Append(UsualRunsUpgrade).OrderBy(x => x.Version).ToList();
+        var upgrades = RunnerModules.All.SelectMany(x => x.Upgrades).Append(ScheduleOperations).Append(Applications).Append(UsualRunsUpgrade).Append(OperatorSetup).OrderBy(x => x.Version).ToList();
         if (upgrades.Select(x => x.Version).Distinct().Count() != upgrades.Count || upgrades.Any(x => x.Version <= 7))
             throw new InvalidOperationException("Module schema versions must be unique, greater than 7 and not a core version");
         foreach (var upgrade in upgrades) await ApplyVersionAsync(db, upgrade, ct);

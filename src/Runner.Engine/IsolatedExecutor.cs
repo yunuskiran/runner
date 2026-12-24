@@ -43,7 +43,7 @@ public static class HostCallProtocol
 }
 
 /// <summary>Crash/timeout isolation for trusted code. It does not restrict OS permissions or network access.</summary>
-public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOptions<OperationOptions> operations, ApplicationCatalog? applications = null)
+public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOptions<OperationOptions> operations, ApplicationCatalog? applications = null, ConnectionCatalog? connections = null)
 {
     public bool Enabled => options.Value.Isolation == "Process";
 
@@ -51,8 +51,10 @@ public sealed class IsolatedExecutor(IOptions<ExecutionOptions> options, IOption
     {
         var token = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(24));
         var trace = Activity.Current is { IdFormat: ActivityIdFormat.W3C } current ? current : null; // job.execute, when traced
+        var resources = applications is null ? operations.Value : await applications.LoadAsync(ct);
+        if (connections is not null) resources = await connections.ResolveAsync(resources, ct);
         var request = new ChildRequest(context.JobId, context.Attempt, context.Payload, directory,
-            package?.EntryAssembly, package?.EntryType, source, applications is null ? operations.Value : await applications.LoadAsync(ct), token, trace?.Id);
+            package?.EntryAssembly, package?.EntryType, source, resources, token, trace?.Id);
         var start = new ProcessStartInfo(Environment.ProcessPath ?? throw new InvalidOperationException("Executable path unavailable"))
         { RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true, UseShellExecute = false, CreateNoWindow = true };
         if (Path.GetFileNameWithoutExtension(start.FileName).Equals("dotnet", StringComparison.OrdinalIgnoreCase))

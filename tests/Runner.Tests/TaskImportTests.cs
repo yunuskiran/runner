@@ -1,3 +1,4 @@
+using Runner.Engine;
 using System.Text;
 using Cronos;
 using Runner.Operations;
@@ -44,14 +45,29 @@ public sealed class TaskImportTests
 
     [Fact] public void What_runner_cannot_do_is_said_and_never_guessed()
     {
-        foreach (var (trigger, text) in new[] { ("<LogonTrigger/>", "at log on"), (Calendar("<ScheduleByDay><DaysInterval>2</DaysInterval></ScheduleByDay>"), "Every 2 days"),
-            (Calendar("<ScheduleByWeek><WeeksInterval>2</WeeksInterval><DaysOfWeek><Monday/></DaysOfWeek></ScheduleByWeek>"), "Every 2 weeks"), ("<TimeTrigger><StartBoundary>2024-01-01T01:00:00</StartBoundary></TimeTrigger>", "ran once") })
+        foreach (var (trigger, text) in new[] { ("<LogonTrigger/>", "at log on"), (Calendar("<ScheduleByDay><DaysInterval>2</DaysInterval></ScheduleByDay>", repetition: Repeat("PT1H")), "Every 2 days"),
+            (Calendar("<ScheduleByWeek><WeeksInterval>2</WeeksInterval><DaysOfWeek><Monday/><Sunday/></DaysOfWeek></ScheduleByWeek>"), "Every 2 weeks"), ("<TimeTrigger><StartBoundary>2024-01-01T01:00:00</StartBoundary></TimeTrigger>", "ran once") })
         { var task = One(Task(trigger)); Assert.Empty(task.Timetables); Assert.Contains(task.Notes, x => x.Contains(text)); Assert.Null(task.Problem); }
         Assert.Contains("several actions", One(Task("", action: "<Exec><Command>a</Command></Exec><Exec><Command>b</Command></Exec>")).Problem);
         Assert.Contains("does not start", One(Task("", action: "<ComHandler/>")).Problem);
         Assert.Contains("variables", One(Task("", action: "<Exec><Command>a</Command><Arguments>$(Arg0)</Arguments></Exec>")).Problem);
         var drifting = One(Task("<TimeTrigger><Repetition><Interval>PT7H</Interval></Repetition><StartBoundary>2024-01-01T00:00:00</StartBoundary></TimeTrigger>")).Timetables[0]; Assert.Equal((null, 25200), (drifting.Cron, drifting.IntervalSeconds));
         Assert.Empty(One(Task($"<CalendarTrigger><StartBoundary>2024-01-01T01:00:00</StartBoundary><EndBoundary>2025-01-01T00:00:00</EndBoundary>{Daily}</CalendarTrigger>")).Timetables);
+    }
+
+    [Fact] public void Every_few_days_or_weeks_become_rules()
+    {
+        string? Rule(string body) => Assert.Single(One(Task(Calendar(body))).Timetables).Rule;
+        Assert.Equal("""{"every":"day","count":2,"time":"09:30","from":"2024-01-15","days":null}""", Rule("<ScheduleByDay><DaysInterval>2</DaysInterval></ScheduleByDay>"));
+        Assert.Equal("""{"every":"week","count":2,"time":"09:30","from":"2024-01-15","days":[1,5]}""", Rule("<ScheduleByWeek><WeeksInterval>2</WeeksInterval><DaysOfWeek><Monday/><Friday/></DaysOfWeek></ScheduleByWeek>"));
+    }
+
+    [Theory] [InlineData("", "Skip", "Skip")] [InlineData("IgnoreNew", "Skip", "Skip")] [InlineData("Parallel", "Allow", "Skip")] [InlineData("Queue", "Wait", "Coalesce")] [InlineData("StopExisting", "Skip", "Skip")]
+    public void The_rule_for_running_instances_is_taken_over(string policy, string overlap, string misfire)
+    {
+        var task = One(Task(Calendar(Daily), policy.Length == 0 ? "" : $"<MultipleInstancesPolicy>{policy}</MultipleInstancesPolicy>"));
+        Assert.Equal((overlap, misfire), (task.OverlapPolicy, task.Timetables[0].MisfirePolicy)); Assert.Equal(policy == "StopExisting", task.Notes.Any(x => x.Contains("stopped the running program")));
+        CalendarSchedule.Validate(new Schedule { Cron = task.Timetables[0].Cron, OverlapPolicy = task.OverlapPolicy, MisfirePolicy = task.Timetables[0].MisfirePolicy });
     }
 
     [Fact] public void Settings_and_program_are_taken_over()

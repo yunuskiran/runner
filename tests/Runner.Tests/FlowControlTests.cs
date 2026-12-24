@@ -21,7 +21,7 @@ public sealed class FlowControlTests
     public FlowControlTests() => clock = start;
 
     private sealed class Time(FlowControlTests test) : TimeProvider { public override DateTimeOffset GetUtcNow() => new(test.clock); }
-    private FlowRunner Runner() => new(new FlowConnectors(api, Options.Create(new FlowOptions
+    private FlowRunner Runner() => new(new FlowConnectors(api, TestCatalog.Of(new FlowOptions
     {
         Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } },
         Smtp = { ["smtp"] = new SmtpConnection { Host = "smtp.example.com", From = "runner@example.com" } }

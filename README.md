@@ -43,6 +43,12 @@ Real screenshots captured from the running application. The function registry is
 
 </details>
 
+## Set up from the dashboard
+
+Database, mail and web connections, passwords for applications, alert recipients (e-mail and Teams), an outside monitor and holidays are entered on the **Set up** screen. No files or restarts are needed. See [docs/set-up.md](docs/set-up.md).
+
+![Set up](docs/images/setup.png)
+
 ## Quick start
 
 Requirements: the .NET 11 SDK specified in `global.json`, Bash, and OpenSSL. Node.js is not required.
@@ -137,7 +143,7 @@ Existing installations need the explicit, repeatable upgrade with **all workers 
 dotnet Runner.Host.dll --upgrade-platform
 ```
 
-It applies core versions 2–7 and 13–15 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
+It applies core versions 2–7 and 13–16 and then installed module versions (8 and 12: flows, 9: integration, 10: scripting function registry, 11: dbqueue), including node inventory, manifests, audit, bounded concurrency and workflow/calendar fields, while preserving installed versions and existing policies. The development script handles this locally.
 
 ## NuGet SDK for plugin authors
 
@@ -289,7 +295,7 @@ Use **Ready-to-run operations** in the dashboard to select a provider and named 
 
 ### Named database connections
 
-Runner's own job storage supports SQLite, PostgreSQL, and Microsoft SQL Server. External business database commands support **PostgreSQL** (`Postgres`) and **Microsoft SQL Server** (`Mssql`). Configure resources outside job payloads and function source:
+Runner's own job storage supports SQLite, PostgreSQL, and Microsoft SQL Server. External business database commands support **PostgreSQL** (`Postgres`) and **Microsoft SQL Server** (`Mssql`). The easiest way is **Set up → Add a database** in the dashboard ([docs/set-up.md](docs/set-up.md)). In configuration:
 
 ```bash
 # Supply actual connection strings through your deployment's secret manager.
@@ -369,7 +375,7 @@ Console applications that run from Windows Task Scheduler and read `appsettings.
 
 1. In **Ready to run**, an administrator opens **Set up applications → Add an application** and chooses the program on the server.
 2. Runner reads the names (never the values) in its `appsettings.json` or `.config` file. Tick the ones that may be set for each run and save.
-3. **Run an application** now shows a field for each of them. **Run it on a schedule** offers daily, weekday, weekly, monthly, hourly and cron timetables. **Attempts if it fails** is 1 by default, so a failed run is not started again.
+3. **Run an application** now shows a field for each of them. **Run it on a schedule** offers daily, weekday, weekly, monthly, hourly and cron timetables, every few days or weeks, and working days of the month. By default a run is left out while the previous one is still running. **Attempts if it fails** is 1 by default, so a failed run is not started again.
 
 ![Choosing the settings of an application](docs/images/application-setup.png)
 
@@ -377,8 +383,8 @@ Console applications that run from Windows Task Scheduler and read `appsettings.
 
 **Many tasks at once.** **Set up applications → Import from Windows Task Scheduler** reads the XML that Task Scheduler exports (one task with **Export…**, or all of them with `schtasks /query /xml ONE | Out-File tasks.xml`). Runner shows each task's program and timetable, and says what it cannot take over. The ticked tasks become applications with schedules, which are created paused so that no program runs twice. For each one: disable the task in Task Scheduler, then press **Resume** under **Schedules**.
 
-- Taken over: program, arguments, working folder, daily, weekly and monthly timetables, repetitions, time limit, "run as soon as possible after a missed start" and the number of restarts.
-- Not taken over, and shown on the screen: shells and scripts, tasks with several actions, triggers such as log on or startup, "every 2 days" and "every 2 weeks". The task's user is not used either: programs run as Runner's own user.
+- Taken over: program, arguments, working folder, daily, weekly and monthly timetables, repetitions, time limit, "run as soon as possible after a missed start", the number of restarts, and the rule for a task that is already running.
+- Not taken over, and shown on the screen: shells and scripts, tasks with several actions, triggers such as log on or startup, repetitions within "every 2 days" or "every 2 weeks", and a few day combinations of "every 2 weeks" that depend on where a week starts. The task's user is not used either: programs run as Runner's own user.
 - The file is only read. Nothing is started, and the tasks in Task Scheduler are not changed.
 
 ![Tasks found in the exported file](docs/images/task-import.png)
@@ -405,7 +411,7 @@ The same can be done in configuration. An application defined there cannot be ch
 { "type": "runner.process", "payload": { "application": "DailyReport", "settings": { "Report:Day": "2026-12-22" } }, "maxAttempts": 1 }
 ```
 
-`AllowedSettings` lists the configuration keys a job may set: exact names, or a section with `:*`. Everything else is refused. Settings are stored in the job payload, so do not use them for secrets.
+`AllowedSettings` lists the configuration keys a job may set: exact names, or a section with `:*`. Everything else is refused. Settings are stored in the job payload, so do not use them for secrets. Give those to the application as stored values on the set-up screen: [Passwords for applications](docs/set-up.md#passwords-for-applications).
 
 There are three ways a setting reaches the application, from least to most intrusive:
 
@@ -484,7 +490,7 @@ Application logs use structured JSON console output. Exporting telemetry is opt-
 
 The dashboard reports attempts by job type/outcome over the last 24 hours and exports CSV. `/api/reports/summary?hours=24` and `/api/reports/summary.csv?hours=24` accept 1–720 hours; available history is bounded by retention. Reports count attempts, including retries, rather than unique jobs. Job logs and finished attempts follow `Runner__RetentionDays`. Dead-letter jobs and unacknowledged/undelivered alerts are retained for investigation.
 
-The **alert inbox** works without an external service. Optionally configure delivery:
+The **alert inbox** works without an external service. To be told by e-mail or in Teams, add a recipient under [Set up](docs/set-up.md#alert-recipients). For your own receiver, configure a signed webhook:
 
 ```bash
 export Alerts__WebhookUrl="$OPERATIONS_ALERT_WEBHOOK_URL"
@@ -492,7 +498,7 @@ export Alerts__SigningKey="$OPERATIONS_ALERT_SIGNING_KEY"
 export Alerts__DeliveryEnabled=true
 ```
 
-Only HTTPS endpoints are accepted in production; Development also permits loopback HTTP for tests. The URL is deployment-controlled, omitted from resource API responses, and redirects are disabled. The generic JSON event contains `id`, `jobId`, `jobType`, `errorCode`, and `createdUtc`; it excludes payloads, results, SQL, connection strings, and process arguments. Connect a receiver/bridge for email, Slack, or your incident system; their native payload formats are not implemented directly.
+Only HTTPS endpoints are accepted in production; Development also permits loopback HTTP for tests. The URL is deployment-controlled, omitted from resource API responses, and redirects are disabled. The generic JSON event contains `id`, `jobId`, `jobType`, `errorCode`, and `createdUtc`; it excludes payloads, results, SQL, connection strings, and process arguments. Connect a receiver/bridge for Slack or your incident system.
 
 Delivery uses a leased DB outbox across replicas, a 10-second request timeout, exponential retry delay, and at most eight attempts before parking. Network failures, non-2xx responses, and expired delivery leases can cause redelivery. Receivers must deduplicate by `X-Runner-Alert-Id`. With a signing key, verify `X-Runner-Signature` as lowercase hexadecimal HMAC-SHA256 over the exact request body. There is no exactly-once delivery guarantee. Acknowledgement marks investigation state independently of delivery. Parked deliveries can be retried from the dashboard; acknowledged alerts are eligible for retention deletion only after delivery or parking. Without a webhook, alerts remain pending in the inbox. Changing the configured endpoint affects pending delivery; drain or disable delivery before rotating destinations if needed.
 
@@ -634,6 +640,11 @@ All `/api/*` requests require an operator cookie or `X-Runner-Key`. Mutations al
 | POST | `/api/jobs/{id}/cancel` | Request cooperative cancellation |
 | POST | `/api/jobs/{id}/retry` | Reset and requeue a dead-letter or cancelled job |
 | POST | `/api/jobs/bulk-retry` | Requeue up to 1,000 dead-letter or cancelled jobs matching the same filter, oldest first; returns `processed`, `remaining` and `queueDeliveries` |
+| GET | `/api/connections` | Stored connections without secrets, and configured names (Admin) |
+| PUT / DELETE | `/api/connections/{kind}/{name}` | Save or remove a connection; kinds: `database`, `mail`, `http`, `secret`, `heartbeat` (Admin) |
+| POST | `/api/connections/{kind}/{name}/test` | Try a stored connection (Admin) |
+| GET / PUT / DELETE | `/api/alert-routes`, `/api/alert-routes/{id}` | Alert recipients; `POST …/{id}/test` sends a test (Admin) |
+| GET / PUT / DELETE | `/api/calendars`, `/api/calendars/{name}` | Holiday calendars |
 | GET / POST | `/api/schedules` | List the first 100 schedules or create a schedule |
 | GET | `/api/schedules/{id}?page=0` | Schedule, next five occurrences and 20 recorded runs per page |
 | PUT | `/api/schedules/{id}` | Replace the editable fields; needs the current `revision`, otherwise 409 |
@@ -673,7 +684,7 @@ Configuration follows ASP.NET Core conventions: appsettings, environment variabl
 | `Storage__ConnectionString` | Local SQLite; supply a PostgreSQL or SQL Server DSN through a secret manager in production |
 | `Storage__Initialize` | `false`; create the schema during development |
 | `Security__ApiKey` | Bootstrap administrator key; required unless OIDC/named keys provide access; at least 32 characters; preferably 32 random bytes encoded as 64 hexadecimal characters |
-| `Security__KeyDirectory` | Cookie data protection key directory; use a persistent volume with restricted access |
+| `Security__KeyDirectory` | Keys for sign-in cookies and stored passwords; use a persistent folder with restricted access, shared by all servers |
 | `Security__TrustedProxy` | Optional single reverse proxy IP; forwarded protocol and client IP headers are accepted only from this address |
 | `AllowedHosts` | `localhost;127.0.0.1`; explicitly add the production hostname |
 | `Runner__InstanceName` | Optional readable node name; a unique worker suffix is added per process |

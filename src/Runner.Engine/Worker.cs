@@ -9,7 +9,7 @@ namespace Runner.Engine;
 
 public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerCatalog catalog,
     IOptions<RunnerOptions> options, ILogger<Worker> log, NodeRegistry nodes, QueueSignals signals, WorkflowService workflows,
-    ScheduleService schedules, HostOperationRegistry? host = null, RunMeasures? measures = null) : BackgroundService
+    ScheduleService schedules, HostOperationRegistry? host = null, RunMeasures? measures = null, LifeSignal? life = null) : BackgroundService
 {
     public static readonly ActivitySource Activities = new("Runner");
     private static readonly Meter Meter = new("Runner");
@@ -75,6 +75,7 @@ public sealed class Worker(IServiceScopeFactory scopes, JobStore store, HandlerC
                         var backlog = await store.MaintainAsync(now, config.RetentionDays, ct);
                         maintenance = now.AddSeconds(backlog ? config.SchedulerSeconds : config.MaintenanceSeconds);
                     }
+                    _ = life?.Beat(now, ct);
                 }
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested) { break; }

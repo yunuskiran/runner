@@ -9,9 +9,9 @@ public static class OperationEndpoints
 {
     public static void MapOperations(this RouteGroupBuilder api)
     {
-        api.MapGet("/resources", async (IOptions<OperationOptions> operations, ApplicationCatalog catalog, IOptions<AlertOptions> alerts, CancellationToken ct) => new
+        api.MapGet("/resources", async (ConnectionCatalog connections, ApplicationCatalog catalog, IOptions<AlertOptions> alerts, CancellationToken ct) => new
         {
-            connections = operations.Value.Connections.Select(x => new { name = x.Key, provider = x.Value.Provider }),
+            connections = (await connections.NamesAsync(ct)).Databases.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => new { name = x.Key, provider = x.Value }),
             applications = (await catalog.LoadAsync(ct)).Applications.OrderBy(x => x.Key, StringComparer.Ordinal).Select(x => new { name = x.Key, acceptsArguments = x.Value.AllowAdditionalArguments, settings = x.Value.AllowedSettings, attached = x.Value.Attach }),
             webhookConfigured = !string.IsNullOrWhiteSpace(alerts.Value.WebhookUrl)
         });

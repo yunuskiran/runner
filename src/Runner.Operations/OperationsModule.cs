@@ -41,7 +41,7 @@ public sealed class OperationPayloadValidator(DatabaseCommands database, Applica
         try
         {
             return type == DatabaseJobHandler.JobType
-                ? database.IsValid(payload.Deserialize<DatabaseRequest>(JsonSerializerOptions.Web))
+                ? await database.IsValidAsync(payload.Deserialize<DatabaseRequest>(JsonSerializerOptions.Web), ct)
                 : await applications.IsValidAsync(payload.Deserialize<ProcessRequest>(JsonSerializerOptions.Web), ct);
         }
         catch (JsonException) { return false; }

@@ -93,6 +93,7 @@ jobs:
       - run: node -e "const fs=require('fs'),path=require('path'),p=require('./scripts/browser-tests/node_modules/playwright');fs.appendFileSync(process.env.GITHUB_ENV,'NODE_PATH='+path.resolve('scripts/browser-tests/node_modules')+'\nCHROMIUM_PATH='+p.chromium.executablePath()+'\n');"
       - run: node scripts/oidc_smoke.cjs
       - run: python3 scripts/platform_browser.py
+      - run: python3 scripts/setup_browser.py
       - run: python3 scripts/dbqueue_browser.py
       - run: python3 scripts/package_browser.py
       - run: python3 scripts/flow_browser.py
