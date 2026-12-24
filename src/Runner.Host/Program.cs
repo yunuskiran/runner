@@ -24,6 +24,12 @@ TelemetrySetup.Configure(builder);
 builder.Services.AddOptions<OperationOptions>().BindConfiguration("Operations").Validate(o =>
     o.Connections.All(c => c.Value.Provider is "Mssql" or "Postgres" && !string.IsNullOrWhiteSpace(c.Value.ConnectionString)),
     "Configured connections must specify Mssql or Postgres and a connection string").ValidateOnStart();
+// Connections of flows, integrations and alerts; more can be entered in the dashboard.
+builder.Services.Configure<ConnectorOptions>(builder.Configuration.GetSection("Flows"));
+builder.Services.AddSingleton<ConnectionCatalog>(); builder.Services.AddSingleton<IMailSender, SmtpMailSender>();
+builder.Services.AddSingleton<AlertRouteStore>(); builder.Services.AddSingleton<AlertSender>(); builder.Services.AddSingleton<LifeSignal>();
+foreach (var client in new[] { AlertSender.ClientName, LifeSignal.ClientName, SetupEndpoints.TestClient }) // Their addresses are secrets, so they are neither logged nor followed elsewhere.
+    builder.Services.AddHttpClient(client).ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler { AllowAutoRedirect = false, PooledConnectionLifetime = TimeSpan.FromMinutes(5) }).RemoveAllLoggers();
 builder.Services.AddSingleton<ApplicationCatalog>(); builder.Services.AddSingleton<DatabaseCommands>(); builder.Services.AddSingleton<ApplicationCommands>();
 builder.Services.AddOptions<AlertOptions>().BindConfiguration("Alerts").Validate(o => string.IsNullOrEmpty(o.WebhookUrl) ||
     (Uri.TryCreate(o.WebhookUrl, UriKind.Absolute, out var url) && (url.Scheme == "https" ||
@@ -102,7 +108,7 @@ if (args.Contains("--schema"))
 if (args.Contains("--upgrade-platform"))
 {
     await using var db = await factory.CreateDbContextAsync(); await SchemaUpgrade.ApplyAllAsync(db);
-    Console.WriteLine($"Schema verified: core versions 2–7 and 13–15 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
+    Console.WriteLine($"Schema verified: core versions 2–7 and 13–16 and modules {string.Join(", ", RunnerModules.All.Select(m => m.Name))} are available."); return;
 }
 if (args.Contains("--upgrade-concurrency"))
 {
@@ -189,12 +195,14 @@ app.MapPost("/login", async (HttpContext c, IAntiforgery af) =>
 }).RequireRateLimiting("login");
 app.MapGet("/style.css", () => Results.File(Path.Combine(app.Environment.WebRootPath, "style.css"), "text/css"));
 app.MapGet("/app.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "app.js"), "text/javascript")).RequireAuthorization();
+app.MapGet("/setup.js", () => Results.File(Path.Combine(app.Environment.WebRootPath, "setup.js"), "text/javascript")).RequireAuthorization();
 app.MapGet("/", () => Results.File(Path.Combine(app.Environment.WebRootPath, "index.html"), "text/html")).RequireAuthorization();
 var api = app.MapGroup("/api").RequireAuthorization();
 api.MapOperations();
 api.MapPackages();
 api.MapPlatform();
 api.MapSchedules();
+api.MapSetup();
 HostModules.Map(app, api);
 api.MapPost("/logout", async (HttpContext c) => { await c.SignOutAsync(); return Results.NoContent(); });
 api.MapGet("/handlers", (HandlerCatalog c) => c.Types.Keys.Order());

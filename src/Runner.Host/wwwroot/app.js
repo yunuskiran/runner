@@ -21,7 +21,7 @@ async function refresh() {
     $('overview').innerHTML=['Pending','Running','Succeeded','DeadLetter','Cancelled'].map(s=>`<article><span>${s==='DeadLetter'?'Dead letter':s}</span><strong>${stats.find(x=>x.state===s)?.count??0}</strong><small>${s==='Running'?'Leased to a worker':s==='DeadLetter'?'Needs attention':'In retained history'}</small></article>`).join('');
     $('rows').innerHTML=jobs.length?jobs.map(j=>`<tr><td><strong>${esc(j.type)}</strong><small>${esc(j.id)}</small></td><td><span class="badge ${esc(j.state.toLowerCase())}">${esc(j.state)}</span>${j.cancellationRequested?'<small>Cancellation requested</small>':''}${j.errorCode?`<small>${esc(j.errorCode)}</small>`:''}</td><td>${j.attempts} <span class="muted">/ ${j.maxAttempts}</span></td><td>${esc(new Date(j.createdUtc).toLocaleString())}</td><td>${['Pending','Running','Blocked'].includes(j.state)?`<button class="text" data-action="cancel" data-id="${j.id}">Cancel</button>`:['DeadLetter','Cancelled'].includes(j.state)?`<button class="text" data-action="retry" data-id="${j.id}">Retry</button>`:'—'}<button class="text" data-action="details" data-id="${j.id}">Details</button></td></tr>`).join(''):`<tr><td colspan="5" class="empty">${Object.keys(jobFilter()).length?'No jobs match these filters.':'No jobs here yet. Dispatch one to get started.'}</td></tr>`;
     $('page').textContent=`Page ${page+1}`; $('prev').disabled=page===0; $('next').disabled=jobs.length<50;$('jobs-retry').disabled=!['DeadLetter','Cancelled'].includes($('filter').value);
-    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.name||s.type)}${s.name?`<small>${esc(s.type)}</small>`:''}</strong><span>${s.cron?esc(s.cron)+' · '+esc(s.timeZoneId):'Every '+s.intervalSeconds+'s'} · ${s.enabled?'next '+esc(new Date(s.nextUtc).toLocaleString()):'paused'}${s.deadlineSeconds?' · alert after '+s.deadlineSeconds/60+' min':''} · ${s.maxAttempts===1?'no retry':s.maxAttempts+' attempts'}${s.watchUnusual?' · warns about unusual runs':''}</span><div><button class="text" data-schedule="${s.id}" data-schedule-action="open">Open</button><button class="text" data-schedule="${s.id}" data-schedule-action="run">Run now</button><button class="text" data-schedule="${s.id}" data-schedule-action="${s.enabled?'pause':'resume'}">${s.enabled?'Pause':'Resume'}</button><button class="text" data-schedule="${s.id}" data-schedule-action="delete">Delete</button></div></div>`).join(''):'<p>No recurring schedules.</p>';
+    $('schedule-list').innerHTML=schedules.length?schedules.map(s=>`<div class="schedule-item"><strong>${esc(s.name||s.type)}${s.name?`<small>${esc(s.type)}</small>`:''}</strong><span>${esc(timetableText(s))} · ${s.enabled?'next '+esc(new Date(s.nextUtc).toLocaleString()):'paused'}${s.deadlineSeconds?' · alert after '+s.deadlineSeconds/60+' min':''} · ${s.maxAttempts===1?'no retry':s.maxAttempts+' attempts'}${s.overlapPolicy==='Allow'?'':s.overlapPolicy==='Wait'?' · waits for the previous run':' · never twice at once'}${s.holidayCalendar?' · not on '+esc(s.holidayCalendar)+' days off':''}${s.watchUnusual?' · warns about unusual runs':''}</span><div><button class="text" data-schedule="${s.id}" data-schedule-action="open">Open</button><button class="text" data-schedule="${s.id}" data-schedule-action="run">Run now</button><button class="text" data-schedule="${s.id}" data-schedule-action="${s.enabled?'pause':'resume'}">${s.enabled?'Pause':'Resume'}</button><button class="text" data-schedule="${s.id}" data-schedule-action="delete">Delete</button></div></div>`).join(''):'<p>No recurring schedules.</p>';
     for(const hook of moduleRefreshHooks) await hook();
     await refreshOperations();
     if(packagesEnabled) await refreshPackages();
@@ -34,9 +34,10 @@ async function refresh() {
 }
 async function act(fn, message) {try{await fn();status(message);await refresh();}catch(e){status(e.message,true);}}
 $('dispatch').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),maxAttempts:Number($('attempts').value),delaySeconds:Number($('delay').value),idempotencyKey:$('key').value||null,queue:$('job-queue').value,priority:Number($('job-priority').value)}),'Job accepted.');};
-$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value,name:$('schedule-name').value||null,deadlineSeconds:minutes('schedule-deadline'),maxAttempts:Number($('schedule-attempts').value),watchUnusual:$('schedule-unusual').checked}),'Schedule created.');};
+$('schedule').onsubmit=e=>{e.preventDefault();act(()=>api('/schedules','POST',{type:$('handler').value,payload:JSON.parse($('payload').value),intervalSeconds:Number($('interval').value),cron:$('cron-expression').value||null,timeZoneId:$('cron-timezone').value,misfirePolicy:$('cron-misfire').value,name:$('schedule-name').value||null,deadlineSeconds:minutes('schedule-deadline'),maxAttempts:Number($('schedule-attempts').value),watchUnusual:$('schedule-unusual').checked,rule:scheduleRule.read(),overlapPolicy:$('schedule-overlap').value,holidayCalendar:$('schedule-calendar').value||null}),'Schedule created.');};
+async function openJob(id) {$('detail-title').textContent='Job details';const [job,attempts,why]=await Promise.all([api(`/jobs/${id}`),api(`/jobs/${id}/attempts`),api(`/jobs/${id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts},null,2);$('job-detail').showModal();followLog(job);document.dispatchEvent(new CustomEvent('runner:job-detail',{detail:job}));}
 $('rows').onclick=e=>{const b=e.target.closest('[data-action]');if(!b)return;
-  if(b.dataset.action==='details') act(async()=>{$('detail-title').textContent='Job details';const [job,attempts,why]=await Promise.all([api(`/jobs/${b.dataset.id}`),api(`/jobs/${b.dataset.id}/attempts`),api(`/jobs/${b.dataset.id}/why`).catch(()=>null)]);showWhy(why);$('job-detail-content').textContent=JSON.stringify({...job,result:job.resultJson ? JSON.parse(job.resultJson) : null,attempts},null,2);$('job-detail').showModal();followLog(job);document.dispatchEvent(new CustomEvent('runner:job-detail',{detail:job}));},'Job details loaded.');
+  if(b.dataset.action==='details') act(()=>openJob(b.dataset.id),'Job details loaded.');
   else act(()=>api(`/jobs/${b.dataset.id}/${b.dataset.action}`,'POST'),'Operation accepted.');
 };
 $('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(!b)return;const id=b.dataset.schedule,action=b.dataset.scheduleAction;
@@ -44,17 +45,67 @@ $('schedule-list').onclick=e=>{const b=e.target.closest('[data-schedule]');if(!b
   else if(action==='run')act(()=>api(`/schedules/${id}/run`,'POST'),'Job queued. The regular timetable is unchanged.');
   else if(action==='delete'){if(confirm('Delete this schedule and its run history?'))act(()=>api(`/schedules/${id}`,'DELETE'),'Schedule deleted.');}
   else act(()=>api(`/schedules/${id}/enabled`,'POST',{enabled:action==='resume'}),action==='resume'?'Schedule resumed.':'Schedule paused.');};
+// ---- Calendar rules (every few days or weeks, working day of the month), shared with the modules' screens ----
+const weekdayNames=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const workdayText=n=>n===-1?'last':n<0?`${-n}. to last`:n===1?'first':`${n}.`;
+function ruleText(rule) {
+  return rule.every==='workday'?`On the ${workdayText(rule.count)} working day of the month at ${rule.time}`
+    :rule.every==='week'?`${rule.count===1?'Every week':`Every ${rule.count} weeks`} on ${(rule.days||[]).map(x=>weekdayNames[x]).join(', ')} at ${rule.time}, counted from ${rule.from}`
+    :`${rule.count===1?'Every day':`Every ${rule.count} days`} at ${rule.time}, counted from ${rule.from}`;
+}
+const timetableText=s=>s.rule?ruleText(JSON.parse(s.rule))+' · '+s.timeZoneId:s.cron?s.cron+' · '+s.timeZoneId:'Every '+s.intervalSeconds+'s';
+/** Draws the fields into box. kind() may fix the kind from outside; otherwise a selector is shown. */
+function ruleFields(box,fixed) {
+  const today=()=>{const d=new Date();return new Date(d-d.getTimezoneOffset()*60000).toISOString().slice(0,10);};
+  const nth=[1,2,3,4,5,6,7,8,9,10,-1,-2,-3];
+  box.innerHTML=`<label ${fixed?'hidden':''}>Calendar rule<select data-rule="every"><option value="">None · use cron or the interval</option><option value="day">Every few days</option><option value="week">Every few weeks</option><option value="workday">Working day of the month</option></select></label>
+    <label data-for="day week"><span data-rule-unit>Days between runs</span><input data-rule="count" type="number" min="1" max="366" value="2"></label>
+    <label data-for="workday">Working day<select data-rule="nth">${nth.map(n=>`<option value="${n}">${workdayText(n)}</option>`).join('')}</select></label>
+    <label data-for="day week workday">Time<input data-rule="time" type="time" value="09:00"></label>
+    <label data-for="day week">Counted from<input data-rule="from" type="date"></label>
+    <div data-for="week" class="rule-days">${[1,2,3,4,5,6,0].map(d=>`<label class="check"><input type="checkbox" value="${d}"> ${weekdayNames[d]}</label>`).join('')}</div>`;
+  const field=name=>box.querySelector(`[data-rule="${name}"]`),kind=()=>field('every').value;
+  const show=()=>{for(const x of box.querySelectorAll('[data-for]'))x.hidden=!x.dataset.for.split(' ').includes(kind());box.querySelector('[data-rule-unit]').textContent=kind()==="week"?"Weeks between runs":"Days between runs";};
+  field('every').onchange=show;field('from').value=today();field('nth').value='-1';show();
+  return {
+    kind(value){field('every').value=value;show();},
+    read(){
+      if(!kind())return null;
+      if(!field('time').value)throw Error('Choose a time.');
+      if(kind()==='workday')return {every:'workday',count:Number(field('nth').value),time:field('time').value};
+      if(!field('from').value)throw Error('Choose the first day.');
+      const count=Number(field('count').value),days=[...box.querySelectorAll('.rule-days input:checked')].map(x=>Number(x.value)).sort();
+      if(!Number.isInteger(count)||count<1)throw Error('Enter a whole number of days or weeks.');
+      if(kind()==='week'&&!days.length)throw Error('Tick at least one day of the week.');
+      return {every:kind(),count,time:field('time').value,from:field('from').value,...(kind()==='week'?{days}:{})};
+    },
+    write(json){
+      const rule=json?JSON.parse(json):{every:''};field('every').value=rule.every;field('time').value=rule.time||'09:00';field('from').value=rule.from||today();
+      if(rule.every==='workday'){if(![...field('nth').options].some(x=>Number(x.value)===rule.count))field('nth').add(new Option(workdayText(rule.count),rule.count));field('nth').value=rule.count;}
+      else field('count').value=rule.count||2;
+      for(const x of box.querySelectorAll('.rule-days input'))x.checked=(rule.days||[]).includes(Number(x.value));
+      show();
+    }
+  };
+}
+const scheduleRule=ruleFields($('schedule-rule')),editRule=ruleFields($('edit-rule'));
+let holidayCalendars=[];
+async function loadCalendars() {
+  holidayCalendars=await api('/calendars');
+  for(const select of document.querySelectorAll('select[data-calendars]')){const value=select.value;select.replaceChildren(new Option('None',''),...holidayCalendars.map(x=>new Option(x.name,x.name)));if(holidayCalendars.some(x=>x.name===value))select.value=value;}
+}
+loadCalendars().catch(e=>status(e.message,true));
 const minutes=id=>$(id).value===''?null:Math.round(Number($(id).value)*60);
 // ---- Schedule details: edit form, next occurrences and run history ----
 let openedSchedule=null,runPage=0;
 const measured=m=>Object.entries(m).filter(([name,value])=>name!=='duration'&&(value||name==='sqlCommands')).map(([name,value])=>`${value.toLocaleString()} ${{logLines:'log lines',sqlCommands:'SQL',httpRequests:'HTTP'}[name]||name}`).join(' · ');
 $('schedule-runs').onclick=e=>{const b=e.target.closest('[data-normal]');if(b)act(async()=>{await api(`/schedules/${openedSchedule.id}/runs/${b.dataset.normal}/normal`,'POST');await loadRuns();},'Noted. Similar runs no longer raise a warning.');};
 async function loadRuns() {
-  const {schedule,upcoming,runs,learnedRuns,neededRuns}=await api(`/schedules/${openedSchedule.id}?page=${runPage}`);
-  $('schedule-upcoming').textContent=schedule.enabled?'Next: '+upcoming.map(x=>new Date(x).toLocaleString()).join(' · '):'Paused. No upcoming runs.';
+  const {schedule,upcoming,runs,learnedRuns,neededRuns,waitingFor}=await api(`/schedules/${openedSchedule.id}?page=${runPage}`);
+  $('schedule-upcoming').textContent=waitingFor?'The next run is due and starts when the previous one ends.':schedule.enabled?'Next: '+upcoming.map(x=>new Date(x).toLocaleString()).join(' · '):'Paused. No upcoming runs.';
   $('edit-learning').textContent=!schedule.watchUnusual?'Runner learns how long successful runs take and how much they do, then warns when one differs. No rules are needed.'
     :learnedRuns<neededRuns?`Learning: ${learnedRuns} of ${neededRuns} runs seen. No warnings yet.`:`Compared with the last ${learnedRuns} usual runs. Switch this off and on to learn again after the work has changed.`;
-  $('schedule-runs').innerHTML=runs.map(r=>`<tr><td>${esc(new Date(r.dueUtc).toLocaleString())}${r.manual?'<small>Run now</small>':''}</td><td><span class="badge ${esc(r.outcome.toLowerCase())}">${esc({NotStarted:'Not started',Expired:'Job removed by retention'}[r.outcome]||r.outcome)}</span>${r.missed?'<small class="missed">Missed its deadline</small>':''}${r.errorCode?`<small>${esc(r.errorCode)}</small>`:''}${(r.unusual||[]).map(x=>`<small class="${r.accepted?'':'missed'}">${esc(x)}</small>`).join('')}${r.unusual?(r.accepted?'<small>Accepted as normal</small>':`<button class="text" type="button" data-normal="${r.jobId}">This was normal</button>`):''}</td><td>${r.finishedUtc?esc(new Date(r.finishedUtc).toLocaleString()):'—'}</td><td>${r.durationMilliseconds==null?'—':Math.round(r.durationMilliseconds)+' ms'}${r.measures?`<small>${esc(measured(r.measures))}</small>`:''}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">No runs recorded yet.</td></tr>';
+  $('schedule-runs').innerHTML=runs.map(r=>`<tr><td>${esc(new Date(r.dueUtc).toLocaleString())}${r.manual?'<small>Run now</small>':''}</td><td><span class="badge ${esc(r.outcome.toLowerCase())}">${esc({NotStarted:'Not started',Expired:'Job removed by retention',Skipped:'Left out: the previous run had not finished'}[r.outcome]||r.outcome)}</span>${r.missed?'<small class="missed">Missed its deadline</small>':''}${r.errorCode?`<small>${esc(r.errorCode)}</small>`:''}${(r.unusual||[]).map(x=>`<small class="${r.accepted?'':'missed'}">${esc(x)}</small>`).join('')}${r.unusual?(r.accepted?'<small>Accepted as normal</small>':`<button class="text" type="button" data-normal="${r.jobId}">This was normal</button>`):''}</td><td>${r.finishedUtc?esc(new Date(r.finishedUtc).toLocaleString()):'—'}</td><td>${r.durationMilliseconds==null?'—':Math.round(r.durationMilliseconds)+' ms'}${r.measures?`<small>${esc(measured(r.measures))}</small>`:''}</td></tr>`).join('')||'<tr><td colspan="4" class="empty">No runs recorded yet.</td></tr>';
   $('runs-page').textContent=`Page ${runPage+1}`;$('runs-prev').disabled=runPage===0;$('runs-next').disabled=runs.length<20;
   return schedule;
 }
@@ -63,6 +114,7 @@ async function openSchedule(id) {
   $('schedule-detail-title').textContent=s.name||s.type;$('schedule-edit-status').textContent='';
   $('edit-name').value=s.name??'';$('edit-deadline').value=s.deadlineSeconds?s.deadlineSeconds/60:'';$('edit-cron').value=s.cron??'';$('edit-interval').value=s.intervalSeconds;
   $('edit-timezone').value=s.timeZoneId;$('edit-misfire').value=s.misfirePolicy;$('edit-attempts').value=s.maxAttempts;$('edit-unusual').checked=s.watchUnusual;$('edit-payload').value=JSON.stringify(JSON.parse(s.payload),null,2);
+  editRule.write(s.rule);$('edit-overlap').value=s.overlapPolicy;await loadCalendars();$('edit-calendar').value=s.holidayCalendar??'';
   // A module may draw fields for its job type in #edit-fields and keep the JSON box up to date.
   $('edit-fields').hidden=true;$('edit-fields').replaceChildren();$('edit-fields').oninput=null;$('edit-payload').closest('label').hidden=false;
   document.dispatchEvent(new CustomEvent('runner:schedule-detail',{detail:{schedule:s,box:$('edit-fields'),json:$('edit-payload')}}));
@@ -72,7 +124,7 @@ $('schedule-edit').onsubmit=async e=>{e.preventDefault();const box=$('schedule-e
   try {
     const s=openedSchedule;
     await api(`/schedules/${s.id}`,'PUT',{revision:s.revision,name:$('edit-name').value||null,payload:JSON.parse($('edit-payload').value),cron:$('edit-cron').value||null,
-      intervalSeconds:Number($('edit-interval').value),timeZoneId:$('edit-timezone').value,misfirePolicy:$('edit-misfire').value,deadlineSeconds:minutes('edit-deadline'),maxAttempts:Number($('edit-attempts').value),watchUnusual:$('edit-unusual').checked});
+      intervalSeconds:Number($('edit-interval').value),timeZoneId:$('edit-timezone').value,misfirePolicy:$('edit-misfire').value,deadlineSeconds:minutes('edit-deadline'),maxAttempts:Number($('edit-attempts').value),watchUnusual:$('edit-unusual').checked,rule:editRule.read(),overlapPolicy:$('edit-overlap').value,holidayCalendar:$('edit-calendar').value||null});
     await openSchedule(s.id);box.textContent='Saved.';box.className='';await refresh();
   } catch(error){box.textContent=error.message;box.className='missed';}
 };
@@ -261,7 +313,7 @@ function applyPermissions() {
   if(!sessionRoles)return;
   const admin=sessionRoles.includes('Admin'),operator=sessionRoles.includes('Operator');
   for(const form of document.querySelectorAll('form')) {
-    const needed=['package-install','register-function','flow-form','integration-form'].includes(form.id)?admin:operator;
+    const needed=['package-install','register-function','flow-form','integration-form','connection-form','route-form','monitor-form'].includes(form.id)?admin:operator;
     if(!needed)for(const control of form.querySelectorAll('input,select,textarea,button'))control.disabled=true;
   }
   for(const selector of ['[data-action="cancel"]','[data-action="retry"]','[data-schedule]:not([data-schedule-action="open"])','#jobs-retry','[data-alert]','#package-run','#package-schedule','#run-function'])
@@ -280,6 +332,9 @@ $('workflow-create').onsubmit=e=>{e.preventDefault();act(()=>api('/workflows','P
 $('workflow-list').onclick=e=>{const b=e.target.closest('[data-workflow]');if(b)act(async()=>{$('detail-title').textContent='Workflow steps and dependencies';$('job-detail-content').textContent=JSON.stringify(await api('/workflows/'+b.dataset.workflow),null,2);$('job-detail').showModal();},'Workflow loaded.');};
 $('audit-refresh').onclick=()=>act(async()=>{const entries=await api('/audit');$('audit-list').innerHTML=entries.map(a=>`<div class="package-item"><div><strong>${esc(a.actor)}</strong><small>${esc(a.method)} ${esc(a.path)} · ${a.statusCode??'Incomplete'} · ${esc(new Date(a.startedUtc).toLocaleString())}</small></div></div>`).join('')||'<p>No audit entries.</p>';},'Audit trail loaded.');
 $('package-placement').onclick=()=>act(async()=>{if(!selectedPackageVersion)throw Error('Select a package version first.');$('detail-title').textContent='Plugin compatibility by server';$('job-detail-content').textContent=JSON.stringify(await api('/packages/'+encodeURIComponent(selectedPackage)+'/versions/'+encodeURIComponent(selectedPackageVersion)+'/placement'),null,2);$('job-detail').showModal();},'Compatibility report loaded.');
+// Links in alert messages open the job directly.
+const linkedJob=new URLSearchParams(location.search).get('job');
+if(linkedJob&&/^[0-9a-f-]{36}$/i.test(linkedJob)){history.replaceState(null,'','/');act(()=>openJob(linkedJob),'Job details loaded.');}
 api('/session').then(session=>{sessionRoles=session.roles;$('session-identity').textContent=`${session.name} · ${session.roles.join(', ')}`;applyPermissions();}).catch(e=>{sessionRoles=[];applyPermissions();status(e.message,true);});
 
 // Modules (scripting, operations, flows, integration, ...) ship their own screens as /modules/{name}.js.

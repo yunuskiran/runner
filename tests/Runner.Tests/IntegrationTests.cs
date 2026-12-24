@@ -122,8 +122,8 @@ public sealed partial class StoreTests
     private IntegrationRunner IntegrationHarness(FakeIntegrationApi api, OperationOptions? operations = null, TimeSpan? acquireWait = null,
         TimeSpan? lease = null, TimeSpan? renew = null)
     {
-        var flows = Options.Create(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://source.example.com/" } } });
-        return new IntegrationRunner(factory, Options.Create(operations ?? new OperationOptions()), new FlowConnectors(api, flows, new FakeMail()),
+        var flows = TestCatalog.Of(new FlowOptions { Http = { ["api"] = new HttpConnection { BaseUrl = "https://source.example.com/" } } }, operations);
+        return new IntegrationRunner(factory, new FlowConnectors(api, flows, new FakeMail()),
             Options.Create(new RunnerOptions { JobTimeoutSeconds = 60 }))
         { AcquireWait = acquireWait ?? TimeSpan.Zero, LeaseDuration = lease ?? TimeSpan.FromSeconds(60), RenewInterval = renew ?? TimeSpan.FromSeconds(20) };
     }

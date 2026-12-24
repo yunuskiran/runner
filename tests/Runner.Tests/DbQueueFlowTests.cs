@@ -37,7 +37,7 @@ public sealed partial class StoreTests
     {
         var work = new DbQueueWork();
         var host = new HostOperationRegistry(DbQueueHostOperations.Create(new DbQueueStore(factory, work), new DbQueueReceiver(factory, work, clock), new DbQueueSessions(factory, work, clock)));
-        var options = Options.Create(new FlowOptions { Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } } });
+        var options = TestCatalog.Of(new FlowOptions { Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } } });
         var runner = new FlowRunner(new FlowConnectors(api ?? new FakeApi(), options, new FakeMail()), new DatabaseCommands(Options.Create(new OperationOptions())));
         return (runner, host, new JobStore(factory, participants: [new DbQueueParticipant(work)]));
     }
@@ -94,10 +94,10 @@ public sealed partial class StoreTests
     [Fact] public void Flow_validator_rejects_dbqueue_when_module_disabled()
     {
         var actions = FlowParser.Parse("""{"actions":[{"name":"s","type":"dbqueue","operation":"send","queue":"orders","body":"x"}]}""").Actions;
-        var connectors = new FlowConnectors(new FakeApi(), Options.Create(new FlowOptions()), new FakeMail());
-        Assert.Equal("DbQueue module is not enabled", Assert.Single(FlowPayloadValidator.MissingResources(actions, connectors, new OperationOptions(), new HostOperationRegistry([]))));
+        var none = new ResourceNames(new Dictionary<string, string>(), new HashSet<string>(), new HashSet<string>());
+        Assert.Equal("DbQueue module is not enabled", Assert.Single(FlowPayloadValidator.MissingResources(actions, none, new HostOperationRegistry([]))));
         var (_, host, _) = QueueFlowHarness();
-        Assert.Empty(FlowPayloadValidator.MissingResources(actions, connectors, new OperationOptions(), host));
+        Assert.Empty(FlowPayloadValidator.MissingResources(actions, none, host));
     }
 
     [Fact] public async Task Flow_retry_does_not_replay_checkpoints_for_newly_received_messages()

@@ -51,7 +51,7 @@ public sealed record IntegrationRunResult(long RowsRead, long RowsWritten, int B
 /// advances only after every batch committed, fenced by the per-name run token. A failed run reloads from the
 /// previous watermark, so upsert targets converge (at-least-once); insert targets may duplicate on retry.
 /// </summary>
-public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOptions<OperationOptions> operations, FlowConnectors connectors,
+public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, FlowConnectors connectors,
     IOptions<RunnerOptions> runner, ClusterClock? clock = null)
 {
     private DateTime Now => clock?.UtcNow ?? DateTime.UtcNow;
@@ -96,7 +96,7 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
             object? highest = watermark;
             long read = 0, written = 0; var batches = 0;
             var batch = new List<object?[]>(document.BatchSize);
-            var load = CreateLoader(document);
+            var load = await CreateLoaderAsync(document, ct);
             await foreach (var row in ExtractAsync(document, watermark, ct))
             {
                 read++;
@@ -204,7 +204,7 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
 
     private async IAsyncEnumerable<Row> ExtractDatabaseAsync(SourceSpec source, object? watermark, [EnumeratorCancellation] CancellationToken ct)
     {
-        if (!operations.Value.Connections.TryGetValue(source.Connection, out var definition)) throw new JobExecutionException("source_connection_not_configured");
+        if (await connectors.Catalog.DatabaseAsync(source.Connection, ct) is not { } definition) throw new JobExecutionException("source_connection_not_configured");
         await using var connection = DatabaseCommands.CreateConnection(definition);
         await using var command = connection.CreateCommand();
         command.CommandText = source.Query; command.CommandTimeout = source.TimeoutSeconds;
@@ -319,8 +319,8 @@ public sealed class IntegrationRunner(IDbContextFactory<RunnerDb> factory, IOpti
 
     private interface ILoader { int MaxBatch { get; } Task<long> WriteAsync(List<object?[]> rows, CancellationToken ct); }
 
-    private ILoader CreateLoader(IntegrationDocument d) => d.Target.Type == "database"
-        ? new DatabaseLoader(operations.Value.Connections.TryGetValue(d.Target.Connection, out var c) ? c : throw new JobExecutionException("target_connection_not_configured"), d)
+    private async Task<ILoader> CreateLoaderAsync(IntegrationDocument d, CancellationToken ct) => d.Target.Type == "database"
+        ? new DatabaseLoader(await connectors.Catalog.DatabaseAsync(d.Target.Connection, ct) ?? throw new JobExecutionException("target_connection_not_configured"), d)
         : new HttpLoader(connectors, d);
 
     private sealed class HttpLoader(FlowConnectors connectors, IntegrationDocument d) : ILoader

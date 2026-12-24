@@ -275,32 +275,43 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
     public async Task<int> DispatchSchedulesAsync(DateTime now, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
-        var due = await db.Schedules.AsNoTracking().Where(x => x.Enabled && x.NextUtc <= now && (x.PackageId == null || (packagesEnabled && db.PluginChannels.Any(p => p.PackageId == x.PackageId && p.Enabled)))).OrderBy(x => x.NextUtc).Take(50).ToListAsync(ct);
+        // A schedule that waits for its previous run stays due and is left out here, so it cannot hold back others.
+        var due = await db.Schedules.AsNoTracking().Where(x => x.Enabled && x.NextUtc <= now && (x.PackageId == null || (packagesEnabled && db.PluginChannels.Any(p => p.PackageId == x.PackageId && p.Enabled))) &&
+            !(x.OverlapPolicy == OverlapPolicies.Wait && db.Jobs.Any(j => j.Id == x.LastJobId && (j.State == JobState.Pending || j.State == JobState.Running || j.State == JobState.Blocked)))).OrderBy(x => x.NextUtc).Take(50).ToListAsync(ct);
+        var calendars = new Dictionary<string, WorkCalendar?>();
+        // Read after the schedules: a calendar change also raises the revision of its schedules, so an old pair never matches below.
+        foreach (var name in due.Select(x => x.HolidayCalendar).OfType<string>().Distinct())
+            calendars[name] = await db.HolidayCalendars.AsNoTracking().SingleOrDefaultAsync(x => x.Name == name, ct) is { } record ? WorkCalendar.From(record) : null;
         int count = 0;
         foreach (var schedule in due)
         {
+            var calendar = schedule.HolidayCalendar is null ? null : calendars[schedule.HolidayCalendar];
+            DateTime next;
+            try { next = CalendarSchedule.Next(schedule, schedule.MisfirePolicy == "CatchUp" ? schedule.NextUtc : now, calendar); }
+            catch (ArgumentException) { continue; } // No future occurrence: it stays visibly overdue and must not stop the other schedules.
             await using var tx = await db.Database.BeginTransactionAsync(ct);
-            var occurrence = schedule.MisfirePolicy == "CatchUp" ? schedule.NextUtc : now;
-            var next = CalendarSchedule.Next(schedule, occurrence);
-            var emit = schedule.MisfirePolicy != "Skip" || now - schedule.NextUtc <= TimeSpan.FromSeconds(60);
+            // The day may have become a day off after this occurrence was planned.
+            var dayOff = calendar is not null && !calendar.Works(CalendarSchedule.LocalDate(schedule.NextUtc, TimeZoneInfo.FindSystemTimeZoneById(schedule.TimeZoneId)));
+            var emit = !dayOff && (schedule.MisfirePolicy != "Skip" || now - schedule.NextUtc <= TimeSpan.FromSeconds(60));
             await Admission.LockAsync(db, ct);
+            var overlapped = emit && schedule.OverlapPolicy != OverlapPolicies.Allow && await ScheduleService.PreviousRunActiveAsync(db, schedule.Id, ct);
+            if (overlapped && schedule.OverlapPolicy == OverlapPolicies.Wait) continue;
+            emit &= !overlapped;
             if (emit && !await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) continue;
+            var job = !emit ? null : new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
+                IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now };
+            var newest = job?.Id;
             if (await db.Schedules.Where(x => x.Id == schedule.Id && x.Enabled && x.NextUtc == schedule.NextUtc && x.Revision == schedule.Revision &&
                 (x.PackageId == null || (packagesEnabled && db.PluginChannels.Any(p => p.PackageId == x.PackageId && p.Enabled))))
-                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextUtc, next), ct) == 1)
+                .ExecuteUpdateAsync(s => s.SetProperty(x => x.NextUtc, next).SetProperty(x => x.LastJobId, x => newest ?? x.LastJobId), ct) == 1)
             {
-                Job? job = null;
-                if (emit)
-                {
-                    job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
-                        IdempotencyKey = $"schedule:{schedule.Id}:{schedule.NextUtc.Ticks}", AvailableUtc = now, PriorityUtc = now };
-                    db.Jobs.Add(job); count++;
-                }
+                if (job is not null) { db.Jobs.Add(job); count++; }
                 // The deadline check may already have recorded (and alerted) this occurrence while it could not be dispatched.
                 if (await db.ScheduleRuns.Where(x => x.ScheduleId == schedule.Id && x.DueUtc == schedule.NextUtc && !x.Manual)
-                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.JobId, job == null ? (Guid?)null : job.Id), ct) == 0)
-                    db.ScheduleRuns.Add(new ScheduleRun { ScheduleId = schedule.Id, DueUtc = schedule.NextUtc, JobId = job?.Id,
-                        CheckUtc = schedule.DeadlineSeconds is { } deadline ? schedule.NextUtc.AddSeconds(deadline) : null });
+                    .ExecuteUpdateAsync(s => s.SetProperty(x => x.JobId, job == null ? (Guid?)null : job.Id).SetProperty(x => x.Overlapped, overlapped), ct) == 0 && !dayOff)
+                    // An occurrence left out on purpose has no deadline of its own: the run that is still going has one.
+                    db.ScheduleRuns.Add(new ScheduleRun { ScheduleId = schedule.Id, DueUtc = schedule.NextUtc, JobId = job?.Id, Overlapped = overlapped,
+                        CheckUtc = schedule.DeadlineSeconds is { } deadline && !overlapped ? schedule.NextUtc.AddSeconds(deadline) : null });
                 await db.SaveChangesAsync(ct);
             }
             await tx.CommitAsync(ct);
@@ -320,6 +331,8 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         await db.Attempts.Where(x => attempts.Contains(x.Id)).ExecuteDeleteAsync(ct);
         var alerts = await db.Alerts.Where(x => x.CreatedUtc < cutoff && x.Acknowledged && (x.DeliveryState == "Delivered" || x.DeliveryState == "Parked")).OrderBy(x => x.CreatedUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
         await db.Alerts.Where(x => alerts.Contains(x.Id)).ExecuteDeleteAsync(ct);
+        var deliveries = await db.AlertDeliveries.Where(x => x.CreatedUtc < cutoff && x.State != AlertDelivery.Pending && x.State != AlertDelivery.Sending).OrderBy(x => x.CreatedUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
+        await db.AlertDeliveries.Where(x => deliveries.Contains(x.Id)).ExecuteDeleteAsync(ct);
         var jobs = await db.Jobs.Where(x => x.WorkflowId == null && x.FinishedUtc < cutoff && (x.State == JobState.Succeeded || x.State == JobState.Cancelled))
             .OrderBy(x => x.FinishedUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
         await db.Checkpoints.Where(x => jobs.Contains(x.JobId)).ExecuteDeleteAsync(ct);
@@ -327,7 +340,7 @@ public sealed class JobStore(IDbContextFactory<RunnerDb> factory, IOptions<Packa
         var runs = await db.ScheduleRuns.Where(x => x.DueUtc < cutoff && x.CheckUtc == null).OrderBy(x => x.DueUtc).Select(x => x.Id).Take(1000).ToArrayAsync(ct);
         await db.ScheduleRuns.Where(x => runs.Contains(x.Id)).ExecuteDeleteAsync(ct);
         await PruneMeasurementsAsync(db, ct);
-        return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || jobs.Length == 1000 || runs.Length == 1000;
+        return logs.Length == 1000 || attempts.Length == 1000 || alerts.Length == 1000 || deliveries.Length == 1000 || jobs.Length == 1000 || runs.Length == 1000;
     }
     public async Task WriteLogAsync(Job job, string level, string message, CancellationToken ct)
     {

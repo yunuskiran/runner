@@ -91,7 +91,7 @@ function Read-SettingsFromScreen($settings, [string]$root) {
       }
       if (-not $settings['Security__ApiKey'] -and (Read-Answer 'Does another server already run Runner with this database? y/n' 'n') -like 'y*') {
         $settings['Security__ApiKey'] = Read-Secret 'Operator key of that server'
-        $settings['Security__KeyDirectory'] = Read-Answer 'Shared folder for the sign-in keys, the same on every server' ''
+        $settings['Security__KeyDirectory'] = Read-Answer 'Shared folder for the keys that protect sign-ins and stored passwords, the same on every server' ''
       }
     }
   }

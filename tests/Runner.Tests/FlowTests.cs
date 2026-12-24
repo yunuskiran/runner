@@ -91,7 +91,7 @@ internal sealed class FakeApi : HttpMessageHandler, IHttpClientFactory
     }
 }
 
-internal sealed class FakeMail : IFlowMailSender
+internal sealed class FakeMail : IMailSender
 {
     public readonly List<MailMessage> Sent = [];
     public Task SendAsync(SmtpConnection connection, MailMessage message, CancellationToken ct)
@@ -115,7 +115,7 @@ public sealed partial class StoreTests
     private static (FlowRunner Runner, FakeApi Api, FakeMail Mail) FlowHarness()
     {
         var api = new FakeApi(); var mail = new FakeMail();
-        var options = Options.Create(new FlowOptions
+        var options = TestCatalog.Of(new FlowOptions
         {
             Http = { ["shop"] = new HttpConnection { BaseUrl = "https://shop.example.com/api/" } },
             Smtp = { ["smtp"] = new SmtpConnection { Host = "smtp.example.com", From = "runner@example.com" } }

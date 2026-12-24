@@ -43,6 +43,8 @@ public sealed class JobAlert
     public string ErrorCode { get; set; } = "";
     public DateTime CreatedUtc { get; set; }
     public bool Acknowledged { get; set; }
+    /// <summary>The alert has been given to the recipients set up in the dashboard (see <see cref="AlertRoute"/>).</summary>
+    public bool Routed { get; set; }
     public string DeliveryState { get; set; } = "Pending";
     public int DeliveryAttempts { get; set; }
     public DateTime NextDeliveryUtc { get; set; }

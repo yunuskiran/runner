@@ -46,17 +46,20 @@ public sealed class AlertStore(IDbContextFactory<RunnerDb> factory)
 }
 
 public sealed class AlertDispatcher(AlertStore store, IHttpClientFactory clients, IOptions<AlertOptions> options,
-    ILogger<AlertDispatcher> log, AlertSignals signals, ClusterClock clock) : BackgroundService
+    ILogger<AlertDispatcher> log, AlertSignals signals, ClusterClock clock, AlertRouteStore? routes = null, AlertSender? sender = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!options.Value.DeliveryEnabled || string.IsNullOrWhiteSpace(options.Value.WebhookUrl)) return;
+        if (!options.Value.DeliveryEnabled) return;
+        var webhook = !string.IsNullOrWhiteSpace(options.Value.WebhookUrl);
         var backoff = new IdleBackoff(1000, 30);
         while (!stoppingToken.IsCancellationRequested)
         {
             try
             {
-                var alert = await store.ClaimAsync(clock.UtcNow, stoppingToken);
+                // Recipients set up in the dashboard, then the webhook from configuration.
+                if (routes is not null && sender is not null && await RouteAsync(routes, sender, stoppingToken)) { backoff.Reset(); continue; }
+                var alert = webhook ? await store.ClaimAsync(clock.UtcNow, stoppingToken) : null;
                 if (alert is not null)
                 {
                     backoff.Reset();
@@ -82,6 +85,18 @@ public sealed class AlertDispatcher(AlertStore store, IHttpClientFactory clients
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
         }
     }
+    private async Task<bool> RouteAsync(AlertRouteStore routes, AlertSender sender, CancellationToken ct)
+    {
+        var more = await routes.RouteAsync(clock.UtcNow, ct);
+        if (await routes.ClaimAsync(clock.UtcNow, ct) is not var (delivery, route, message)) return more;
+        string? problem;
+        try { problem = await sender.SendAsync(route, message, delivery.AlertId.ToString(), ct); }
+        catch (Exception e) when (e is not OperationCanceledException) { problem = "The message could not be sent: " + e.GetType().Name; }
+        if (problem is not null) log.LogWarning("Alert {AlertId} was not delivered to recipient {RouteId}: {Problem}", delivery.AlertId, route.Id, problem);
+        await routes.FinishAsync(delivery, problem, false, clock.UtcNow, ct);
+        return true;
+    }
+
     public static HttpRequestMessage BuildRequest(JobAlert alert, AlertOptions options)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new { alert.Id, alert.JobId, alert.ScheduleId, alert.JobType, alert.ErrorCode, alert.CreatedUtc }, JsonSerializerOptions.Web);

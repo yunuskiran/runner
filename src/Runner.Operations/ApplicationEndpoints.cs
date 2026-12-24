@@ -82,7 +82,7 @@ public static class ApplicationEndpoints
             application = same ?? application; used.Add(application);
             var problem = task.Problem ?? (same is null ? catalog.Problem(application, task.Definition!) : null);
             if (problem is null && same is null) { task.Definition!.Attach = ApplicationCommands.TargetMajor(task.Definition.FileName) >= 6; existing[application] = task.Definition; }
-            result.Add(new { task.Name, task.Enabled, task.Program, application, exists = same is not null, task.Definition, task.TimeoutSeconds, task.MaxAttempts, task.Timetables, task.Notes, problem });
+            result.Add(new { task.Name, task.Enabled, task.Program, application, exists = same is not null, task.Definition, task.TimeoutSeconds, task.MaxAttempts, task.Timetables, task.OverlapPolicy, task.Notes, problem });
         }
         return result;
     }

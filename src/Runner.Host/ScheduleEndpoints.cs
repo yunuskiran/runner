@@ -13,7 +13,7 @@ public static class JobInput
 
 public static class ScheduleEndpoints
 {
-    private const string InvalidTiming = "Invalid name, cron, time zone, interval, missed-run policy, deadline or attempt limit";
+    private const string InvalidTiming = "Invalid name, timetable, time zone, missed-run or overlap policy, deadline or attempt limit";
 
     public static void MapSchedules(this RouteGroupBuilder api)
     {
@@ -28,9 +28,14 @@ public static class ScheduleEndpoints
             var (plugin, payload, error) = await ResolveAsync(input.Type, input.Payload, catalog, packages, db, http, ct);
             if (error is not null) return Results.BadRequest(new { error });
             var schedule = new Schedule { PackageId = plugin?.PackageId, PackageVersion = plugin?.Version, Type = input.Type, Payload = payload, IntervalSeconds = input.IntervalSeconds,
-                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts, WatchUnusual = input.WatchUnusual, Enabled = input.Enabled };
-            try { ScheduleService.Validate(schedule); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow); }
-            catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
+                Cron = input.Cron, TimeZoneId = input.TimeZoneId, MisfirePolicy = input.MisfirePolicy, Name = NullIfBlank(input.Name), DeadlineSeconds = input.DeadlineSeconds, MaxAttempts = input.MaxAttempts, WatchUnusual = input.WatchUnusual, Enabled = input.Enabled,
+                OverlapPolicy = input.OverlapPolicy, Rule = Json(input.Rule), HolidayCalendar = NullIfBlank(input.HolidayCalendar) };
+            try
+            {
+                var calendar = await WorkCalendar.LoadAsync(db, schedule.HolidayCalendar, ct);
+                ScheduleService.Validate(schedule, calendar); schedule.NextUtc = CalendarSchedule.Next(schedule, clock.UtcNow, calendar);
+            }
+            catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = TimingError(e) }); }
             db.Schedules.Add(schedule); await db.SaveChangesAsync(ct); return Results.Created($"/api/schedules/{schedule.Id}", schedule);
         });
         schedules.MapPut("/{id:guid}", async (Guid id, UpdateSchedule input, ScheduleService service, HandlerCatalog catalog, PackageManager packages,
@@ -44,10 +49,11 @@ public static class ScheduleEndpoints
             http.Items["RunnerAudit"] = new { schedule = id, action = "edit", input.Revision };
             try
             {
-                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds, input.MaxAttempts, input.WatchUnusual);
+                var edit = new ScheduleEdit(NullIfBlank(input.Name), payload, plugin?.PackageId, plugin?.Version, input.IntervalSeconds, input.Cron, input.TimeZoneId, input.MisfirePolicy, input.DeadlineSeconds, input.MaxAttempts, input.WatchUnusual,
+                    input.OverlapPolicy, Json(input.Rule), NullIfBlank(input.HolidayCalendar));
                 return Result(await service.UpdateAsync(id, edit, input.Revision, clock.UtcNow, ct));
             }
-            catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = InvalidTiming }); }
+            catch (Exception e) when (IsTimingError(e)) { return Results.BadRequest(new { error = TimingError(e) }); }
         });
         schedules.MapPost("/{id:guid}/enabled", async (Guid id, ToggleSchedule input, ScheduleService service, ClusterClock clock, HttpContext http, CancellationToken ct) =>
         {
@@ -60,6 +66,7 @@ public static class ScheduleEndpoints
             {
                 (ScheduleChange.Done, { } job) => Results.Created($"/api/jobs/{job}", new { id = job }),
                 (ScheduleChange.NotFound, _) => Results.NotFound(),
+                (ScheduleChange.Busy, _) => Results.Conflict(new { error = "The previous run has not finished, and this schedule does not run twice at the same time" }),
                 _ => Results.Conflict(new { error = "Outstanding job capacity reached" })
             }).RequireRateLimiting("submission");
         schedules.MapPost("/{id:guid}/runs/{jobId:guid}/normal", async (Guid id, Guid jobId, ScheduleService service, HttpContext http, CancellationToken ct) =>
@@ -77,6 +84,10 @@ public static class ScheduleEndpoints
         ScheduleChange.NotFound => Results.NotFound(),
         _ => Results.Conflict(new { error = "The schedule changed. Refresh and retry." })
     };
+    private static string? Json(CalendarRule? rule) => rule is null ? null : JsonSerializer.Serialize(rule, JsonSerializerOptions.Web);
+    // The few messages that help an operator; anything else, such as a parser's text, is replaced by the general one.
+    private static string TimingError(Exception e) => e.Message is var text && (text.StartsWith("Waiting for", StringComparison.Ordinal) || text.StartsWith("Unknown holiday", StringComparison.Ordinal) ||
+        text.StartsWith("The rule has", StringComparison.Ordinal) || text.StartsWith("Cron expression has", StringComparison.Ordinal)) ? text : InvalidTiming;
     private static string? NullIfBlank(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
     private static bool IsTimingError(Exception e) => e is ArgumentException or TimeZoneNotFoundException or InvalidTimeZoneException or Cronos.CronFormatException;
 
@@ -91,7 +102,9 @@ public static class ScheduleEndpoints
     }
 }
 public sealed record SubmitSchedule(string Type, JsonElement Payload, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5, bool WatchUnusual = false, bool Enabled = true);
+    string? Name = null, int? DeadlineSeconds = null, int MaxAttempts = 5, bool WatchUnusual = false, bool Enabled = true,
+    string OverlapPolicy = OverlapPolicies.Allow, CalendarRule? Rule = null, string? HolidayCalendar = null);
 public sealed record UpdateSchedule(JsonElement Payload, int Revision, int IntervalSeconds = 60, string? Cron = null, string TimeZoneId = "UTC", string MisfirePolicy = "Coalesce",
-    string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null, bool? WatchUnusual = null);
+    string? Name = null, int? DeadlineSeconds = null, int? MaxAttempts = null, bool? WatchUnusual = null,
+    string? OverlapPolicy = null, CalendarRule? Rule = null, string? HolidayCalendar = null);
 public sealed record ToggleSchedule(bool Enabled);

@@ -29,9 +29,20 @@ public sealed class ApplicationLog : IAsyncDisposable
 
     private static TaskCompletionSource New() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    private IReadOnlyList<string> hidden = [];
+    /// <summary>Secret values given to the application; they are replaced when it prints them.</summary>
+    public void Hide(IReadOnlyList<string> values) => hidden = values;
+    public static string Hide(string text, IReadOnlyList<string> values)
+    {
+        // Shorter values would blank out ordinary words and numbers.
+        foreach (var value in values.Where(x => x.Length >= 4).OrderByDescending(x => x.Length)) text = text.Replace(value, "***", StringComparison.Ordinal);
+        return text;
+    }
+
     public void Add(string level, string text)
     {
         if (write is null) return;
+        text = Hide(text, hidden);
         lock (gate)
         {
             Measures[UsualRuns.LogLines]++;

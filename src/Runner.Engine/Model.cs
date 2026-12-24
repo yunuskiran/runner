@@ -53,7 +53,25 @@ public sealed class Schedule
     public int MaxAttempts { get; set; } = 5;
     /// <summary>Learn what successful runs usually do and raise an <c>unusual_run</c> alert for one that differs.</summary>
     public bool WatchUnusual { get; set; }
+    /// <summary>One of <see cref="OverlapPolicies"/>.</summary>
+    public string OverlapPolicy { get; set; } = OverlapPolicies.Allow;
+    /// <summary>The newest job of this schedule. Written under the admission lock, so an overlap is decided for the whole cluster.</summary>
+    public Guid? LastJobId { get; set; }
+    /// <summary>A <see cref="CalendarRule"/> as JSON; replaces <see cref="Cron"/>.</summary>
+    public string? Rule { get; set; }
+    /// <summary>Name of the <see cref="HolidayCalendar"/> on whose days off this schedule does not run.</summary>
+    public string? HolidayCalendar { get; set; }
     public int Revision { get; set; }
+}
+
+public sealed class HolidayCalendar
+{
+    public string Name { get; set; } = "";
+    /// <summary>Weekly days off, 0 is Sunday.</summary>
+    public string DaysOffJson { get; set; } = "[6,0]";
+    /// <summary>Date → description.</summary>
+    public string DatesJson { get; set; } = "{}";
+    public DateTime UpdatedUtc { get; set; }
 }
 
 /// <summary>One due occurrence of a schedule (or one manual run) and the job it created, if any.</summary>
@@ -67,6 +85,8 @@ public sealed class ScheduleRun
     /// <summary>When the deadline check is still open; null when there is no deadline or it was settled.</summary>
     public DateTime? CheckUtc { get; set; }
     public bool Missed { get; set; }
+    /// <summary>Left out because the previous run had not finished.</summary>
+    public bool Overlapped { get; set; }
 }
 
 public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(options)
@@ -87,6 +107,10 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
     public DbSet<JobLog> JobLogs => Set<JobLog>();
     public DbSet<JobAlert> Alerts => Set<JobAlert>();
     public DbSet<ApplicationRecord> Applications => Set<ApplicationRecord>();
+    public DbSet<HolidayCalendar> HolidayCalendars => Set<HolidayCalendar>();
+    public DbSet<ConnectionRecord> Connections => Set<ConnectionRecord>();
+    public DbSet<AlertRoute> AlertRoutes => Set<AlertRoute>();
+    public DbSet<AlertDelivery> AlertDeliveries => Set<AlertDelivery>();
     public DbSet<JobCheckpoint> Checkpoints => Set<JobCheckpoint>();
     protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder) =>
         optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Infrastructure.IModelCacheKeyFactory, RunnerModelCacheKeyFactory>();
@@ -143,6 +167,22 @@ public sealed class RunnerDb(DbContextOptions<RunnerDb> options) : DbContext(opt
         b.Entity<RunMeasurement>().HasIndex(x => new { x.ScheduleId, x.FinishedUtc });
         b.Entity<ApplicationRecord>().HasKey(x => x.Name);
         b.Entity<ApplicationRecord>().Property(x => x.Name).HasMaxLength(64);
+        b.Entity<ScheduleRun>().HasIndex(x => x.JobId);
+        b.Entity<Schedule>().Property(x => x.OverlapPolicy).HasMaxLength(16);
+        b.Entity<Schedule>().Property(x => x.HolidayCalendar).HasMaxLength(64);
+        b.Entity<HolidayCalendar>().HasKey(x => x.Name);
+        b.Entity<HolidayCalendar>().Property(x => x.Name).HasMaxLength(64);
+        b.Entity<ConnectionRecord>().HasKey(x => new { x.Kind, x.Name });
+        b.Entity<ConnectionRecord>().Property(x => x.Kind).HasMaxLength(16);
+        b.Entity<ConnectionRecord>().Property(x => x.Name).HasMaxLength(64);
+        b.Entity<JobAlert>().HasIndex(x => new { x.Routed, x.CreatedUtc });
+        b.Entity<AlertRoute>().Property(x => x.Name).HasMaxLength(120);
+        b.Entity<AlertDelivery>().Property(x => x.GroupKey).HasMaxLength(200);
+        b.Entity<AlertDelivery>().Property(x => x.State).HasMaxLength(16);
+        b.Entity<AlertDelivery>().HasIndex(x => new { x.AlertId, x.RouteId }).IsUnique();
+        b.Entity<AlertDelivery>().HasIndex(x => new { x.State, x.NextUtc });
+        b.Entity<AlertDelivery>().HasIndex(x => new { x.RouteId, x.GroupKey, x.CreatedUtc });
+        b.Entity<AlertDelivery>().HasIndex(x => x.CreatedUtc);
         b.Entity<JobCheckpoint>().HasKey(x => new { x.JobId, x.Key });
         b.Entity<JobCheckpoint>().Property(x => x.Key).HasMaxLength(400);
         // Module entities are added before provider conventions so they get the same collation/UTC handling.
