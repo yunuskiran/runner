@@ -120,6 +120,8 @@ public sealed class RunMeasures
     {
         public readonly Dictionary<string, double> Reported = [];
         public readonly Dictionary<string, string> Warnings = [];
+        public readonly Dictionary<string, string> Facts = new(StringComparer.Ordinal);
+        public readonly List<string> Uses = [];
         public int Lines, WarningLines;
     }
     private readonly ConcurrentDictionary<Guid, Attempt> attempts = new();
@@ -146,6 +148,22 @@ public sealed class RunMeasures
             if (attempt.Reported.ContainsKey(UsualRuns.LogLines) && attempt.Lines > 0) { attempt.Lines = attempt.WarningLines = 0; attempt.Warnings.Clear(); }
             foreach (var text in warnings) Warn(attempt, text);
         }
+    }
+
+    /// <summary>What the attempt works with, for <see cref="RunChanges"/>.</summary>
+    public void Report(Job job, Dictionary<string, string> facts, string[] uses)
+    {
+        if (job.LeaseToken is not { } token || !attempts.TryGetValue(token, out var attempt)) return;
+        lock (attempt)
+        {
+            foreach (var (name, value) in facts) if (attempt.Facts.ContainsKey(name) || attempt.Facts.Count < RunFacts.MaxFacts) attempt.Facts[name] = value;
+            if (attempt.Uses.Count < 100) attempt.Uses.AddRange(uses);
+        }
+    }
+    public (Dictionary<string, string> Facts, List<string> Uses) ReadFacts(Job job)
+    {
+        var attempt = attempts.GetValueOrDefault(job.LeaseToken ?? Guid.Empty) ?? new();
+        lock (attempt) return (new(attempt.Facts, StringComparer.Ordinal), [.. attempt.Uses]);
     }
 
     private static void Warn(Attempt attempt, string text)

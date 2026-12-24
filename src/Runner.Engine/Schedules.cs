@@ -4,10 +4,13 @@ namespace Runner.Engine;
 
 public sealed record ScheduleRunView(Guid Id, DateTime DueUtc, bool Manual, bool Missed, DateTime? DeadlineUtc, Guid? JobId, string Outcome,
     DateTime? FinishedUtc, double? DurationMilliseconds, string? ErrorCode,
-    IReadOnlyDictionary<string, double>? Measures = null, IReadOnlyList<string>? Unusual = null, bool Accepted = false);
+    IReadOnlyDictionary<string, double>? Measures = null, IReadOnlyList<string>? Unusual = null, bool Accepted = false, DateOnly? Day = null, RunChanges? Changes = null);
 /// <param name="WaitingFor">The unfinished job that the next run waits for.</param>
+/// <param name="DaysWaiting">Days of a requested range that have not started yet.</param>
 /// <param name="LearnedRuns">Usual runs known so far when <see cref="Schedule.WatchUnusual"/> is on; alerts start at <see cref="UsualRuns.Needed"/>.</param>
-public sealed record ScheduleDetails(Schedule Schedule, IReadOnlyList<DateTime> Upcoming, IReadOnlyList<ScheduleRunView> Runs, int LearnedRuns = 0, int NeededRuns = UsualRuns.Needed, Guid? WaitingFor = null);
+public sealed record ScheduleDetails(Schedule Schedule, IReadOnlyList<DateTime> Upcoming, IReadOnlyList<ScheduleRunView> Runs, int LearnedRuns = 0, int NeededRuns = UsualRuns.Needed, Guid? WaitingFor = null, int DaysWaiting = 0);
+/// <param name="Values">The parameters that depend on the day, with their values for it.</param>
+public sealed record RangeDay(DateOnly Day, IReadOnlyList<RunDates.Change> Values);
 
 /// <summary>Editable part of a schedule. The job type never changes; create another schedule for another handler.</summary>
 public sealed record ScheduleEdit(string? Name, string Payload, string? PackageId, string? PackageVersion, int IntervalSeconds, string? Cron,
@@ -43,6 +46,8 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         var attempts = await db.Attempts.AsNoTracking().Where(x => jobIds.Contains(x.JobId)).Select(x => new { x.JobId, x.Attempt, x.StartedUtc, x.DurationMilliseconds }).ToListAsync(ct);
         var durations = attempts.GroupBy(x => x.JobId).ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.StartedUtc).First().DurationMilliseconds);
         var measured = await db.RunMeasurements.AsNoTracking().Where(x => jobIds.Contains(x.JobId)).ToDictionaryAsync(x => x.JobId, ct);
+        var changed = await db.RunDifferences.AsNoTracking().Where(x => jobIds.Contains(x.JobId)).ToDictionaryAsync(x => x.JobId, ct);
+        var daysWaiting = await db.ScheduleRuns.CountAsync(x => x.ScheduleId == id && x.Waiting, ct);
         var learned = await db.RunMeasurements.CountAsync(x => x.ScheduleId == id && (x.UnusualJson == null || x.Accepted), ct);
         var calendar = schedule.HolidayCalendar is null || await db.HolidayCalendars.AsNoTracking().SingleOrDefaultAsync(x => x.Name == schedule.HolidayCalendar, ct) is not { } record ? null : WorkCalendar.From(record);
         var waiting = schedule is { Enabled: true, OverlapPolicy: OverlapPolicies.Wait } && schedule.NextUtc <= DateTime.UtcNow && await PreviousRunActiveAsync(db, id, ct) ? schedule.LastJobId : null;
@@ -51,10 +56,11 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
             var job = r.JobId is { } j ? jobs.GetValueOrDefault(j) : null;
             var known = r.JobId is { } m ? measured.GetValueOrDefault(m) : null;
             return new ScheduleRunView(r.Id, r.DueUtc, r.Manual, r.Missed, r.CheckUtc, r.JobId,
-                r.JobId is null ? r.Overlapped ? "Skipped" : "NotStarted" : job?.State.ToString() ?? "Expired", job?.FinishedUtc,
+                r.JobId is null ? r.Waiting ? "Waiting" : r.Overlapped ? "Skipped" : "NotStarted" : job?.State.ToString() ?? "Expired", job?.FinishedUtc,
                 r.JobId is { } key ? durations.GetValueOrDefault(key) : null, job?.ErrorCode,
-                UsualRuns.Parse<Dictionary<string, double>>(known?.MeasuresJson), UsualRuns.Parse<string[]>(known?.UnusualJson), known?.Accepted ?? false);
-        }).ToList(), learned, WaitingFor: waiting);
+                UsualRuns.Parse<Dictionary<string, double>>(known?.MeasuresJson), UsualRuns.Parse<string[]>(known?.UnusualJson), known?.Accepted ?? false, r.Day,
+                r.JobId is { } c && changed.GetValueOrDefault(c) is { } difference ? RunChanges.From(difference) : null);
+        }).ToList(), learned, WaitingFor: waiting, DaysWaiting: daysWaiting);
     }
 
     private static List<DateTime> Upcoming(Schedule schedule, WorkCalendar? calendar)
@@ -146,14 +152,76 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         if (schedule is null) return (ScheduleChange.NotFound, null);
         if (schedule.OverlapPolicy != OverlapPolicies.Allow && await PreviousRunActiveAsync(db, id, ct)) return (ScheduleChange.Busy, schedule.LastJobId);
         if (!await Admission.HasCapacityAsync(db, 1, runner?.Value.MaxPendingJobs ?? 100000, ct)) return (ScheduleChange.Conflict, null);
-        var job = new Job { CreatedUtc = now, Type = schedule.Type, Payload = schedule.Payload, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
-            IdempotencyKey = $"schedule:{id}:manual:{Guid.NewGuid():N}", AvailableUtc = now, PriorityUtc = now };
+        var job = await JobForAsync(db, schedule, CalendarSchedule.LocalDate(now, TimeZoneInfo.FindSystemTimeZoneById(schedule.TimeZoneId)), $"schedule:{id}:manual:{Guid.NewGuid():N}", now, ct);
         db.Jobs.Add(job);
         await db.Schedules.Where(x => x.Id == id).ExecuteUpdateAsync(s => s.SetProperty(x => x.LastJobId, job.Id), ct);
         db.ScheduleRuns.Add(new ScheduleRun { ScheduleId = id, DueUtc = now, JobId = job.Id, Manual = true });
         await db.SaveChangesAsync(ct); await tx.CommitAsync(ct);
         return (ScheduleChange.Done, job.Id);
     }
+
+    /// <summary>A job of the schedule that works with the dates of one day.</summary>
+    internal static async Task<Job> JobForAsync(RunnerDb db, Schedule schedule, DateOnly day, string key, DateTime now, CancellationToken ct) => new()
+    {
+        CreatedUtc = now, Type = schedule.Type, PackageId = schedule.PackageId, PackageVersion = schedule.PackageVersion, MaxAttempts = schedule.MaxAttempts,
+        Payload = RunDates.Any(schedule.Payload) ? RunDates.Resolve(schedule.Payload, day, await WorkCalendar.LoadAsync(db, schedule.HolidayCalendar, ct)) : schedule.Payload,
+        IdempotencyKey = key, AvailableUtc = now, PriorityUtc = now
+    };
+
+    // ---- A range of days again -------------------------------------------------------------------------------------
+
+    public const int MaxRangeDays = 100;
+
+    /// <summary>The runs a range would start. Throws <see cref="ArgumentException"/> with a text for the operator when it cannot run.</summary>
+    /// <param name="every">Also days on which the schedule does not run.</param>
+    public async Task<List<RangeDay>?> RangeAsync(Guid id, DateOnly from, DateOnly to, bool every, DateTime now, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await db.Schedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct) is { } schedule ? await RangeAsync(db, schedule, from, to, every, now, ct) : null;
+    }
+
+    private static async Task<List<RangeDay>> RangeAsync(RunnerDb db, Schedule schedule, DateOnly from, DateOnly to, bool every, DateTime now, CancellationToken ct)
+    {
+        if (from > to) throw new ArgumentException("The first day is after the last one");
+        if (to > CalendarSchedule.LocalDate(now, TimeZoneInfo.FindSystemTimeZoneById(schedule.TimeZoneId))) throw new ArgumentException("The range ends in the future");
+        if (to.DayNumber - from.DayNumber > 3660) throw new ArgumentException("The range is longer than ten years");
+        var calendar = await WorkCalendar.LoadAsync(db, schedule.HolidayCalendar, ct);
+        var changes = new List<RunDates.Change>();
+        RunDates.Resolve(schedule.Payload, from, calendar, changes);
+        // Without a changing date every run would do the same work.
+        if (changes.Count == 0) throw new ArgumentException("No parameter of this schedule changes with the day. Choose a changing date for a parameter and save first");
+        var days = RunDates.Days(schedule, from, to, every, calendar);
+        if (days.Count == 0) throw new ArgumentException("The schedule does not run on any of these days");
+        if (days.Count > MaxRangeDays) throw new ArgumentException($"These are {days.Count} runs; at most {MaxRangeDays} can be started at once");
+        return [.. days.Select(day => { var values = new List<RunDates.Change>(); RunDates.Resolve(schedule.Payload, day, calendar, values); return new RangeDay(day, values); })];
+    }
+
+    /// <summary>Queues one run for each day of a range; the scheduler starts them one after the other, oldest first.</summary>
+    public async Task<(ScheduleChange Change, int Days)> RunRangeAsync(Guid id, DateOnly from, DateOnly to, bool every, DateTime now, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        await using var tx = await db.Database.BeginTransactionAsync(ct);
+        await Admission.LockAsync(db, ct);
+        var schedule = await db.Schedules.AsNoTracking().SingleOrDefaultAsync(x => x.Id == id, ct);
+        if (schedule is null) return (ScheduleChange.NotFound, 0);
+        var days = await RangeAsync(db, schedule, from, to, every, now, ct);
+        if (await db.ScheduleRuns.AnyAsync(x => x.ScheduleId == id && x.Waiting, ct) || await RangeRunActiveAsync(db, id, ct)) return (ScheduleChange.Busy, 0);
+        // Milliseconds keep the rows in order and apart from each other.
+        db.ScheduleRuns.AddRange(days.Select((x, i) => new ScheduleRun { ScheduleId = id, DueUtc = now.AddMilliseconds(i), Manual = true, Day = x.Day, Waiting = true }));
+        await db.SaveChangesAsync(ct); await tx.CommitAsync(ct);
+        return (ScheduleChange.Done, days.Count);
+    }
+
+    /// <summary>Gives up the days that have not started; a day that is running is finished.</summary>
+    public async Task<int> StopRangeAsync(Guid id, CancellationToken ct)
+    {
+        await using var db = await factory.CreateDbContextAsync(ct);
+        return await db.ScheduleRuns.Where(x => x.ScheduleId == id && x.Waiting).ExecuteDeleteAsync(ct);
+    }
+
+    /// <summary>Whether a day of a range is running. Decide under <see cref="Admission.LockAsync"/>.</summary>
+    internal static Task<bool> RangeRunActiveAsync(RunnerDb db, Guid id, CancellationToken ct) =>
+        db.ScheduleRuns.AnyAsync(x => x.ScheduleId == id && x.Day != null && db.Jobs.Any(j => j.Id == x.JobId && (j.State == JobState.Pending || j.State == JobState.Running || j.State == JobState.Blocked)), ct);
 
     /// <summary>Whether the newest job of the schedule is unfinished (a retry that is still to come counts). Decide under <see cref="Admission.LockAsync"/>.</summary>
     internal static async Task<bool> PreviousRunActiveAsync(RunnerDb db, Guid id, CancellationToken ct) =>
@@ -168,6 +236,7 @@ public sealed class ScheduleService(IDbContextFactory<RunnerDb> factory, IOption
         if (await db.Schedules.Where(x => x.Id == id).ExecuteDeleteAsync(ct) == 0) return false;
         await db.ScheduleRuns.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await db.RunMeasurements.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
+        await db.RunBaselines.Where(x => x.ScheduleId == id).ExecuteDeleteAsync(ct);
         await tx.CommitAsync(ct);
         return true;
     }

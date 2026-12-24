@@ -40,6 +40,13 @@ public static class HostModules
     /// <summary>Runs every module validator that handles the job type; returns the first operator-facing error.</summary>
     public static async Task<string?> PayloadErrorAsync(IServiceProvider services, string type, System.Text.Json.JsonElement payload, RunnerDb db, CancellationToken ct)
     {
+        // Validators see what a job would receive: a changing date must be valid where it is used.
+        if (payload.GetRawText() is var text && RunDates.Any(text))
+        {
+            if (RunDates.Problem(text) is { } problem) return problem;
+            using var today = System.Text.Json.JsonDocument.Parse(RunDates.Resolve(text, DateOnly.FromDateTime(DateTime.UtcNow)));
+            payload = today.RootElement.Clone();
+        }
         foreach (var validator in services.GetServices<IJobPayloadValidator>().Where(v => v.Handles(type)))
             if (await validator.ValidateAsync(type, payload, db, ct) is { } error) return error;
         return null;

@@ -72,13 +72,17 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
     public Task<ProcessResult> RunAsync(string application, string[]? arguments = null, CancellationToken cancellationToken = default) =>
         RunAsync(new ProcessRequest(application, arguments), cancellationToken);
 
-    public Task<ProcessResult> RunAsync(ProcessRequest request, CancellationToken ct) => RunAsync(request, null, ct);
+    public Task<ProcessResult> RunAsync(ProcessRequest request, CancellationToken ct) => RunAsync(request, null, null, ct);
 
     /// <summary>Runs the application and sends its output to the job log while it runs.</summary>
     public async Task<ProcessResult> ExecuteAsync(ProcessRequest request, JobContext context, CancellationToken ct)
     {
         await using var log = new ApplicationLog(context.WriteLogAsync);
-        var result = await RunAsync(request, log, ct);
+        Task facts = Task.CompletedTask;
+        ProcessResult result;
+        // Read while the application runs, so that nothing waits for it.
+        try { result = await RunAsync(request, log, definition => facts = Task.Run(() => ReportFactsAsync(definition, context, ct), CancellationToken.None), ct); }
+        finally { try { await facts.WaitAsync(TimeSpan.FromSeconds(10)); } catch (TimeoutException) { } }
         await log.DisposeAsync();
         await ReportAsync(log, context, ct);
         if (result.ExitCode != 0) throw new JobExecutionException("process_exit_" + result.ExitCode.ToString(CultureInfo.InvariantCulture));
@@ -97,10 +101,23 @@ public sealed partial class ApplicationCommands(IOptions<OperationOptions> optio
         catch (RunnerOperationException) { }
     }
 
-    private async Task<ProcessResult> RunAsync(ProcessRequest request, ApplicationLog? log, CancellationToken ct)
+    /// <summary>Tells the worker which files and stored values this run uses. A problem here never changes the outcome of the job.</summary>
+    private static async Task ReportFactsAsync(ApplicationDefinition definition, JobContext context, CancellationToken ct)
+    {
+        if (context.InvokeHostAsync is not { } invoke) return;
+        try
+        {
+            var request = new RunFactsOperation.Request(ProgramFacts.Collect(definition, ct), [.. definition.SecretSettings.Values]);
+            await invoke(RunFactsOperation.OperationName, JsonSerializer.Serialize(request, JsonSerializerOptions.Web), ct);
+        }
+        catch (Exception) { } // An unreadable file or a closed connection: the comparison is left out.
+    }
+
+    private async Task<ProcessResult> RunAsync(ProcessRequest request, ApplicationLog? log, Action<ApplicationDefinition>? starting, CancellationToken ct)
     {
         var definition = await FindAsync(request.Application, ct);
         if (definition is null || !IsValid(request, definition)) throw new JobExecutionException("invalid_application_operation");
+        starting?.Invoke(definition);
         if (!File.Exists(definition.FileName) || (!string.IsNullOrEmpty(definition.WorkingDirectory) && !Directory.Exists(definition.WorkingDirectory)))
             throw new JobExecutionException("application_not_installed");
         var fileName = definition.FileName;

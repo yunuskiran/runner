@@ -96,7 +96,7 @@ public static class CalendarSchedule
     public static DateOnly LocalDate(DateTime utc, TimeZoneInfo zone) => DateOnly.FromDateTime(TimeZoneInfo.ConvertTimeFromUtc(DateTime.SpecifyKind(utc, DateTimeKind.Utc), zone));
 
     /// <summary>Like cron: a time that daylight saving skips becomes the first moment after the gap; a repeated one is its first occurrence.</summary>
-    private static DateTime ToUtc(DateOnly date, TimeOnly time, TimeZoneInfo zone)
+    internal static DateTime ToUtc(DateOnly date, TimeOnly time, TimeZoneInfo zone)
     {
         var local = date.ToDateTime(time);
         while (zone.IsInvalidTime(local)) local = local.AddMinutes(1);

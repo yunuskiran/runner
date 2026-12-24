@@ -49,6 +49,22 @@ const element=(tag,properties={},...children)=>{const node=Object.assign(documen
 const pairs=text=>text.split('\n').filter(x=>x.trim()).map(line=>{const at=line.indexOf('=');if(at<1)throw Error(`Write "Name=value" instead of "${line.trim()}".`);return [line.slice(0,at).trim(),line.slice(at+1).trim()];});
 const lines=text=>text.split('\n').map(x=>x.replace(/\r$/,'')).filter(x=>x!=='');
 
+// ---- Dates that change with the day of the run ----
+let runDates=null;
+const loadRunDates=async()=>{runDates=await api('/run-dates?timeZoneId='+encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC'));};
+// The input keeps the stored text, for example {date:yesterday|dd.MM.yyyy}; it is hidden while a date is chosen.
+function dateChooser(name,input) {
+  if(!runDates)return [];
+  const known=/^\{date:([a-z0-9-]+)(?:\|([^{}|]+))?\}$/.exec(input.value),chosen=known&&runDates.dates.some(x=>x.name===known[1])&&runDates.formats.includes(known[2]||runDates.formats[0])?known:null;
+  const kind=element('select',{},new Option('Fixed value',''),...runDates.dates.map(x=>new Option(x.title,x.name))),format=element('select'),example=element('small');
+  kind.dataset.date=name;kind.setAttribute('aria-label',name+': kind of value');format.dataset.format=name;format.setAttribute('aria-label',name+': date format');
+  const draw=()=>{const date=runDates.dates.find(x=>x.name===kind.value),at=format.value||runDates.formats[0];input.hidden=!!date;format.hidden=!date;example.hidden=!date;if(!date)return;
+    format.replaceChildren(...runDates.formats.map((x,i)=>new Option(`${date.examples[i]} (${x})`,x)));format.value=at;example.textContent=`A run today receives ${date.examples[runDates.formats.indexOf(at)]}`;};
+  const write=()=>{const fixed=!kind.value;draw();input.value=fixed?'':`{date:${kind.value}${format.value===runDates.formats[0]?'':'|'+format.value}}`;};
+  kind.value=chosen?chosen[1]:'';if(chosen){format.append(new Option('',chosen[2]||runDates.formats[0]));}draw();
+  kind.oninput=format.oninput=write;
+  return [kind,format,example];
+}
 // ---- Parameter fields of one application, used by the run form and the schedule editor ----
 // One field per allowed setting; a section (Report:*) gets a box for "Name=value" lines. Returns a function that reads them.
 function parameterFields(box,application,payload={}) {
@@ -56,7 +72,7 @@ function parameterFields(box,application,payload={}) {
   const take=name=>{const key=Object.keys(values).find(x=>x.toLowerCase()===name.toLowerCase());if(key===undefined)return '';const value=values[key];delete values[key];return String(value);};
   for(const name of (application?.settings||[]).filter(x=>!x.endsWith(':*'))) {
     const input=element('input',{maxLength:4096,placeholder:'Unchanged',value:take(name)});input.dataset.setting=name;
-    box.append(element('label',{},name,input));fields.push(()=>input.value===''?[]:[[name,input.value]]);
+    box.append(element('div',{className:'parameter'},element('label',{},name,input),...dateChooser(name,input)));fields.push(()=>input.value===''?[]:[[name,input.value]]);
   }
   for(const name of (application?.settings||[]).filter(x=>x.endsWith(':*'))) {
     const prefix=name.slice(0,-1),own=Object.keys(values).filter(x=>x.toLowerCase().startsWith(prefix.toLowerCase()));
@@ -68,6 +84,7 @@ function parameterFields(box,application,payload={}) {
     extra=element('textarea',{rows:2,spellcheck:false,value:(payload.arguments||[]).join('\n')});extra.dataset.arguments='';
     box.append(element('label',{},'Extra command-line arguments · one per line',extra));
   }
+  if(extra||box.querySelector('textarea'))box.append(element('p',{textContent:'A date that changes with the day can be written in these boxes too: {date:yesterday} or {date:yesterday|dd.MM.yyyy}.'}));
   return ()=>{const settings=Object.fromEntries(fields.flatMap(read=>read()));
     return {...(extra&&lines(extra.value).length?{arguments:lines(extra.value)}:{}),...(Object.keys(settings).length?{settings}:{})};};
 }
@@ -93,7 +110,7 @@ function timetable() {
   return `${minute} ${hour} ${kind==='monthly'?number('process-monthday',1,31):'*'} * ${kind==='weekdays'?'1-5':kind==='weekly'?$('process-weekday').value:'*'}`;
 }
 $('process-timezone').value=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
-$('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),payload:processPayload()}),'Application run queued.');};
+$('process-operation').onsubmit=e=>{e.preventDefault();act(()=>api('/jobs','POST',{type:'runner.process',maxAttempts:Number($('process-attempts').value),timeZoneId:Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC',payload:processPayload()}),'Application run queued.');};
 $('process-schedule').onclick=()=>act(()=>{
   if(!$('process-timeout').reportValidity()||!$('process-attempts').reportValidity())throw Error('Check the time limit and attempts.');
   return api('/schedules','POST',{type:'runner.process',payload:processPayload(),...(['day','week','workday'].includes($('process-repeat').value)?{rule:processRule.read()}:{cron:timetable()}),overlapPolicy:$('process-overlap').value,holidayCalendar:$('process-calendar').value||null,timeZoneId:$('process-timezone').value,maxAttempts:Number($('process-attempts').value),name:$('process-schedule-name').value||null,deadlineSeconds:minutes('process-deadline'),watchUnusual:$('process-unusual').checked});
@@ -238,7 +255,8 @@ $('application-form').onsubmit=attempt(async()=>{const name=$('application-name'
   await api('/applications/'+encodeURIComponent(name),'PUT',{revision:setup.revision,definition:editing()});
   await loadResources(name);$('application-dialog').close();status(`${name} is ready. Fill in its parameters and run it.`);});
 
-const loadResources=select=>api('/resources').then(r=>{
+// Without the dates the fields still work, as fixed values.
+const loadResources=select=>Promise.all([api('/resources'),loadRunDates().catch(()=>{})]).then(([r])=>{
   const current=select||$('process-application').value;resources=r;connectionOptions();
   $('process-application').innerHTML=r.applications.map(a=>`<option>${esc(a.name)}</option>`).join('');
   if(r.applications.some(a=>a.name===current))$('process-application').value=current;

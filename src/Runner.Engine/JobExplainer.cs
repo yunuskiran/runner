@@ -10,7 +10,11 @@ namespace Runner.Engine;
 public sealed record JobBlocker(string Code, string Message, IReadOnlyDictionary<string, object?> Detail);
 
 /// <summary>Why a job is (not) running: the first blocker in check order is <see cref="Code"/>; all are in <see cref="Blockers"/>.</summary>
-public sealed record JobExplanation(string State, string Code, string Message, IReadOnlyDictionary<string, object?> Detail, IReadOnlyList<JobBlocker> Blockers);
+public sealed record JobExplanation(string State, string Code, string Message, IReadOnlyDictionary<string, object?> Detail, IReadOnlyList<JobBlocker> Blockers)
+{
+    /// <summary>For a failed run of a schedule: what is different from its last successful run.</summary>
+    public RunChanges? Changes { get; init; }
+}
 
 /// <summary>
 /// Read-only diagnosis for one job. Each check mirrors one clause of the claim decision (<c>JobStore.Eligible</c> and the
@@ -26,6 +30,12 @@ public sealed class JobExplainer(IDbContextFactory<RunnerDb> factory, IOptions<R
     public async Task<JobExplanation?> ExplainAsync(Guid jobId, DateTime now, CancellationToken ct)
     {
         await using var db = await factory.CreateDbContextAsync(ct);
+        return await ExplainAsync(db, jobId, now, ct) is not { } why ? null
+            : await db.RunDifferences.AsNoTracking().SingleOrDefaultAsync(x => x.JobId == jobId, ct) is { } difference ? why with { Changes = RunChanges.From(difference) } : why;
+    }
+
+    private async Task<JobExplanation?> ExplainAsync(RunnerDb db, Guid jobId, DateTime now, CancellationToken ct)
+    {
         var job = await db.Jobs.AsNoTracking().Where(x => x.Id == jobId).Select(x => new
         {
             x.Id, x.Type, x.Queue, x.State, x.Attempts, x.MaxAttempts, x.AvailableUtc, x.LeaseUntilUtc, x.Worker, x.CancellationRequested,

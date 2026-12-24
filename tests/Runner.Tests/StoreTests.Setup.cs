@@ -226,8 +226,17 @@ public sealed partial class StoreTests
 
     /// <summary>Takes the database back to version 15.</summary>
 #pragma warning disable EF1002 // fixed names only
+    private static async Task UndoRunDaysAsync(RunnerDb db)
+    {
+        var mssql = db.Database.IsSqlServer();
+        await db.Database.ExecuteSqlRawAsync("DROP TABLE \"RunBaselines\"; DROP TABLE \"RunDifferences\""); await db.Database.ExecuteSqlRawAsync(mssql ? "DROP INDEX \"IX_ScheduleRuns_Waiting_DueUtc\" ON \"ScheduleRuns\"" : "DROP INDEX \"IX_ScheduleRuns_Waiting_DueUtc\"");
+        if (mssql) await db.Database.ExecuteSqlRawAsync("IF OBJECT_ID('DF_ScheduleRuns_Waiting') IS NOT NULL ALTER TABLE \"ScheduleRuns\" DROP CONSTRAINT \"DF_ScheduleRuns_Waiting\"");
+        foreach (var column in new[] { "Day", "Waiting" }) await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"ScheduleRuns\" DROP COLUMN \"{column}\"");
+    }
+
     private static async Task UndoSetupAsync(RunnerDb db)
     {
+        await UndoRunDaysAsync(db);
         foreach (var table in new[] { "HolidayCalendars", "Connections", "AlertRoutes", "AlertDeliveries" }) await db.Database.ExecuteSqlRawAsync($"DROP TABLE \"{table}\"");
         foreach (var (table, index) in new[] { ("Alerts", "IX_Alerts_Routed_CreatedUtc"), ("ScheduleRuns", "IX_ScheduleRuns_JobId") }) await db.Database.ExecuteSqlRawAsync(db.Database.IsSqlServer() ? $"DROP INDEX \"{index}\" ON \"{table}\"" : $"DROP INDEX \"{index}\"");
         foreach (var (table, column) in new[] { ("Alerts", "Routed"), ("ScheduleRuns", "Overlapped"), ("Schedules", "OverlapPolicy"), ("Schedules", "LastJobId"), ("Schedules", "Rule"), ("Schedules", "HolidayCalendar") }) await db.Database.ExecuteSqlRawAsync($"ALTER TABLE \"{table}\" DROP COLUMN \"{column}\"");
