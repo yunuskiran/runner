@@ -51,6 +51,8 @@ Database, mail and web connections, passwords for applications, alert recipients
 
 ## Quick start
 
+The shortest way is Docker: `./runner.sh`, or `runner.ps1` on Windows. See [Try it with Docker](#try-it-with-docker).
+
 Requirements: the .NET 11 SDK specified in `global.json`, Bash, and OpenSSL. Node.js is not required.
 
 ```bash
@@ -750,9 +752,41 @@ Use the runtime identity with DML access afterward; configure `Security__ApiKey`
 
 MSSQL versions of upgrades 2, 3, 4, 5 and 6 are included under `src/Runner.Engine/Migrations/`. Upgrades are explicit and repeatable with workers stopped and a backup available. Selecting a different storage provider points Runner at a different database; it does not transfer existing jobs or packages across providers. Plan and validate that data cutover separately. The supplied Compose preset still uses PostgreSQL; point a published host/container at your SQL Server using the settings above.
 
+## Try it with Docker
+
+You need [Docker Desktop](https://docs.docker.com/get-docker/), or Docker with Compose 2.24.4 or later, and access to `mcr.microsoft.com`, `api.nuget.org` and Docker Hub. Nothing else has to be installed.
+
+Linux, macOS:
+
+```bash
+./runner.sh
+```
+
+Windows:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\runner.ps1
+```
+
+It asks where Runner should keep its data (PostgreSQL, SQL Server or SQLite), builds and starts everything with Docker Compose, and shows the link and the operator key to sign in with. Run it again to start it later, or after an update of the source code.
+
+| Command | What it does |
+|---|---|
+| `runner.sh stop` | Stops everything; the data is kept |
+| `runner.sh status`, `runner.sh logs` | What is running; the log of Runner |
+| `runner.sh --database mssql --port 8090` | Does not ask. In PowerShell: `-Database mssql -Port 8090` |
+| `runner.sh remove` | Deletes Runner with its databases, after a question |
+
+- The containers run Linux, so **Windows programs (`.exe`) cannot run there**. Publish a .NET application for Linux with `dotnet publish -r linux-x64 --self-contained` and copy it to `data/docker/apps/<name>`; under **Set up applications** it is in `/apps`. To run your Windows programs, use the [Windows setup](deploy/README.md).
+- A database on the same computer is reached with the server name `host.docker.internal`.
+- Each database keeps its own data. Choosing another one starts with empty tables; choosing the first one again brings its jobs back.
+- Passwords are made by the script and kept in `data/docker/runner.settings`. Runner is open to this computer only, over plain HTTP. This is for trying it, not for a server.
+
 ## Cloud and on-premises deployment
 
 **Windows servers:** `deploy/setup.ps1` installs, updates and stops Runner without interrupting jobs, and there is an Azure DevOps pipeline for it. See [deploy/README.md](deploy/README.md).
+
+**Docker on your own computer:** see [Try it with Docker](#try-it-with-docker).
 
 The same host can run on Docker, Kubernetes, Linux systemd, or Azure Container Apps. The image is configured to run as the .NET non-root user. Deployment to a real cloud account has not been performed.
 

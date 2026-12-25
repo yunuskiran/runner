@@ -8,3 +8,10 @@ artifacts
 
 **/node_modules
 **/__pycache__
+.claude
+docs
+scripts
+compose*.yaml
+runner.sh
+runner.ps1
+Dockerfile

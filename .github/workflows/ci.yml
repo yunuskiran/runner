@@ -145,6 +145,11 @@ jobs:
             docs/images/calendar-schedules.png
             docs/images/audit-trail.png
             tests/Runner.Tests/TestResults/*.trx
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/docker_smoke.py
   windows:
     runs-on: windows-latest
     steps:

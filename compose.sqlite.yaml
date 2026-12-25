@@ -1,0 +1,13 @@
+# A single file instead of a database server, for one Runner only: docker compose -f compose.yaml -f compose.sqlite.yaml up -d
+# compose.yaml still asks for POSTGRES_PASSWORD; any text will do. Needs Docker Compose 2.24.4 or later.
+services:
+  postgres: !reset null
+  initialize:
+    environment: &storage
+      Storage__Provider: Sqlite
+      Storage__ConnectionString: Data Source=/data/files/runner.db;Default Timeout=30
+    depends_on: !reset null
+  runner:
+    environment: *storage
+volumes:
+  postgres: !reset null
