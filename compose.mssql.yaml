@@ -1,0 +1,31 @@
+# SQL Server instead of PostgreSQL: docker compose -f compose.yaml -f compose.mssql.yaml up -d
+# compose.yaml still asks for POSTGRES_PASSWORD; any text will do. Needs Docker Compose 2.24.4 or later. Developer edition: for development and tests, not for production.
+services:
+  postgres: !reset null
+  mssql:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+    platform: linux/amd64
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD}
+    volumes:
+      - mssql:/var/opt/mssql
+    healthcheck:
+      test: ["CMD-SHELL", "SQLCMDPASSWORD=\"$$MSSQL_SA_PASSWORD\" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -Q 'SELECT 1' >/dev/null"]
+      interval: 5s
+      timeout: 5s
+      retries: 40
+    restart: unless-stopped
+  initialize:
+    environment: &storage
+      Storage__Provider: Mssql
+      Storage__ConnectionString: Server=mssql,1433;Database=runner;User ID=sa;Password=${MSSQL_SA_PASSWORD:?Set MSSQL_SA_PASSWORD};Encrypt=True;TrustServerCertificate=True
+    depends_on: !override
+      mssql:
+        condition: service_healthy
+  runner:
+    environment: *storage
+volumes:
+  postgres: !reset null
+  mssql:

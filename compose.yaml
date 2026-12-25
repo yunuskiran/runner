@@ -15,23 +15,30 @@ services:
     restart: unless-stopped
   initialize:
     build: .
+    image: runner:local
     command: ["--initialize"]
     environment: &environment
       Storage__Provider: Postgres
       Storage__ConnectionString: Host=postgres;Database=runner;Username=runner;Password=${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}
       Security__ApiKey: ${RUNNER_API_KEY:?Set RUNNER_API_KEY to at least 32 characters}
       Security__KeyDirectory: /data/keys
+      # The container's own files are read-only.
+      Packages__CacheDirectory: /data/files/package-cache
+      Operations__VersionsFolder: /data/files/versions
       AllowedHosts: ${RUNNER_ALLOWED_HOSTS:-localhost;127.0.0.1}
     depends_on:
       postgres:
         condition: service_healthy
+    volumes: &volumes
+      - keys:/data/keys
+      - files:/data/files
   runner:
     build: .
+    image: runner:local
     environment: *environment
     ports:
-      - "127.0.0.1:8080:8080"
-    volumes:
-      - keys:/data/keys
+      - "127.0.0.1:${RUNNER_PORT:-8080}:8080"
+    volumes: *volumes
     read_only: true
     tmpfs:
       - /tmp:uid=1654,gid=1654,mode=1770
@@ -45,3 +52,4 @@ services:
 volumes:
   postgres:
   keys:
+  files:

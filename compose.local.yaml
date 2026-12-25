@@ -1,0 +1,12 @@
+# Used by runner.sh and runner.ps1 to try Runner on one computer. Not for servers: Development allows signing in over plain
+# HTTP, which is only acceptable because the port is open to this computer alone.
+services:
+  runner:
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+    volumes:
+      # Linux programs that Runner may start. They appear under /apps in "Set up applications".
+      - ./data/docker/apps:/apps:ro
+    extra_hosts:
+      # Reaches databases that run on this computer.
+      - host.docker.internal:host-gateway

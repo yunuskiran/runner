@@ -8,7 +8,7 @@ FROM mcr.microsoft.com/dotnet/aspnet:11.0 AS runtime
 WORKDIR /app
 COPY --from=build /app .
 USER root
-RUN mkdir -p /data/keys && chown -R app:app /data
+RUN mkdir -p /data/keys /data/files /app/data && chown -R app:app /data /app/data
 USER app
 ENV ASPNETCORE_HTTP_PORTS=8080
 EXPOSE 8080
